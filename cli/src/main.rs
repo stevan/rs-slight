@@ -1,6 +1,7 @@
 use std::io::{BufRead, Write};
 
 use slight::Vm;
+use slight_cli::tty;
 
 fn main() {
     let mut stats = false;
@@ -24,6 +25,13 @@ fn main() {
     }
     let mut vm = if prelude { Vm::with_prelude() } else { Vm::new() };
     vm.gc_stress = stress;
+    tty::install(&mut vm, tty::Mode::Real);
+    // Whatever goes wrong, give the terminal back before saying so.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tty::restore();
+        default_hook(info);
+    }));
     vm.set_argv(&script_args);
 
     let mut failed = false;
@@ -35,7 +43,10 @@ fn main() {
             let Ok(line) = line else { break };
             match vm.eval_named("<repl>", &line) {
                 Ok(value) => println!("{}", vm.show(value)),
-                Err(message) => println!("error: {message}"),
+                Err(message) => {
+                    tty::shutdown(&mut vm);
+                    println!("error: {message}")
+                }
             }
             print!("> ");
             let _ = std::io::stdout().flush();
@@ -50,7 +61,9 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        if let Err(message) = vm.eval_named(file, &source) {
+        let result = vm.eval_named(file, &source);
+        tty::shutdown(&mut vm);
+        if let Err(message) = result {
             eprintln!("{file}: {message}");
             failed = true;
             break;

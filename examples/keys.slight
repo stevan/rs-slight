@@ -1,0 +1,59 @@
+;; A small interactive screen: move the @ with the arrow keys, watch the
+;; clock tick on its own, press q to leave.
+;;
+;;   slight examples/keys.slight
+;;
+;; Three processes. One waits on the keyboard, one on a timer, and both
+;; send what happens to the third, which owns the picture and keeps its
+;; state in the arguments of its loop. Only that process draws.
+
+(defun keyboard (ui)
+    (send ui (tty/read))
+    (keyboard ui))
+
+(defun clock (ui)
+    (sleep 1000)
+    (send ui (list :tick))
+    (clock ui))
+
+(defun clamp (n low high) (max low (min n high)))
+
+(defun draw (x y seconds last size)
+    (let cols (car size))
+    (let rows (cadr size))
+    (tty/clear)
+    (tty/put 0 0 (pad-end " keys" cols " ") '(reverse))
+    (tty/put (- cols 12) 0 (concat "up " (format-num seconds 4) " s") '(reverse bold))
+    (tty/put 1 2 "arrows move, q quits" '(dim))
+    (tty/put 1 3 (concat "last event: " (ast->str last)))
+    (tty/put x y "@" '(bold (fg yellow)))
+    (tty/flush))
+
+(defun ui (x y seconds last size)
+    (draw x y seconds last size)
+    (let event (recv))
+    (let cols (car size))
+    (let rows (cadr size))
+    (case (car event)
+        (:tick   (ui x y (inc seconds) last size))
+        (:resize (ui (clamp x 0 (dec (cadr event))) (clamp y 5 (dec (caddr event)))
+                     seconds event (cdr event)))
+        (:key
+            (case (cadr event)
+                ("q"    :bye)
+                (:left  (ui (clamp (dec x) 0 (dec cols)) y seconds event size))
+                (:right (ui (clamp (inc x) 0 (dec cols)) y seconds event size))
+                (:up    (ui x (clamp (dec y) 5 (dec rows)) seconds event size))
+                (:down  (ui x (clamp (inc y) 5 (dec rows)) seconds event size))
+                (#true  (ui x y seconds event size))))
+        (#true (ui x y seconds event size))))
+
+(print (run (lambda ()
+    (tty/with (lambda ()
+        (let me (self))
+        (let k (fork (keyboard me)))
+        (let c (fork (clock me)))
+        (let result (ui 4 6 0 () (tty/size)))
+        (kill k)
+        (kill c)
+        result)))))

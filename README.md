@@ -2,8 +2,11 @@
 
 A small Lisp built around first-class, one-shot continuations, with a heap
 designed to stay small. It is the continuation-based core of
-[ts-slight](https://github.com/stevan/ts-slight), rebuilt in Rust with no
-dependencies.
+[ts-slight](https://github.com/stevan/ts-slight), rebuilt in Rust.
+
+The repository is two packages. The library at the root is the whole
+language and has no dependencies. `cli/` is the `slight` command: the
+library plus a terminal, built on Ratatui and crossterm.
 
 The machine has no built-in processes, scheduler or exceptions. It has three
 control primitives, and those other things are written in the language on top
@@ -14,6 +17,7 @@ of them: `try` is five lines of the Prelude, and the process scheduler is
 cargo run --release -- examples/ping-pong.slight
 cargo run --release -- examples/ring.slight -- 1000 100
 cargo run --release -- examples/io.slight
+cargo run --release -- examples/keys.slight
 cargo run --release -- --stats examples/fib.slight
 cargo run --release -- lib/Test.slight tests/slight/strings.slight
 cargo run --release                 # a line-at-a-time REPL
@@ -203,6 +207,75 @@ interpreter thread turns it into heap values, so the heap is never locked.
 `(now)` gives milliseconds since 1970 and `(localtime)` a UTC date string;
 both answer immediately.
 
+## The terminal
+
+The `slight` command adds a screen a program can draw on. Drawing goes into
+a buffer held by the host; `tty/flush` shows it, writing only the cells that
+changed since the last flush.
+
+| Call | Meaning |
+|---|---|
+| `(tty/open)`, `(tty/close)` | take over the screen and give it back |
+| `(tty/with thunk)` | run `thunk` with the screen open; closes it however that ends |
+| `(tty/size)` | `(cols rows)` |
+| `(tty/put col row text [style])` | write at a position; clipped at the edges |
+| `(tty/clear)`, `(tty/clear col row w h [style])` | blank the buffer, or a rectangle |
+| `(tty/cursor col row)`, `(tty/cursor ())` | show the cursor there, or hide it |
+| `(tty/flush)` | show what has been drawn |
+| `(tty/read)` | wait for the next event, while other processes run |
+
+A style is a list such as `(bold (fg red))` or `((fg 208) (bg (rgb 0 0 40)))`.
+Attributes are `bold dim italic underline reverse`; a colour is a name
+(`red`, `bright-blue`, ...), a number from 0 to 255, or `(rgb r g b)`.
+
+Events are data: `(key "a")`, `(key "c" ctrl)`, `(key enter)`,
+`(key up shift)`, `(resize cols rows)`. A character key is a string and a
+named key is a symbol.
+
+```
+(defun keyboard (ui) (send ui (tty/read)) (keyboard ui))
+
+(defun ui (count)
+    (tty/clear)
+    (tty/put 2 1 (concat "keys pressed: " count) '(bold))
+    (tty/flush)
+    (let event (recv))
+    (if (eq? event '(key "q")) count (ui (inc count))))
+
+(run (lambda ()
+    (tty/with (lambda ()
+        (let k (fork (keyboard (parent))))
+        (let n (ui 0))
+        (kill k)
+        n))))
+```
+
+`examples/keys.slight` is a fuller version, with a clock ticking in a third
+process.
+
+How it fits together:
+
+- **The program holds no handle to the screen.** It names positions and
+  passes data. The buffer persists between flushes, so a program may redraw
+  everything each time or only what changed; either way only differences
+  reach the terminal.
+- **Keys are a stream.** A host thread reads the keyboard and feeds an
+  event stream; `tty/read` is an I/O request like `sleep`, so it parks only
+  the process that calls it. Unread events are kept, and killing a process
+  that is waiting for a key does not lose the next one.
+- **Ctrl-c is an ordinary key**, since the terminal is in raw mode. Pressed
+  twice within half a second it stops the program with a stack trace,
+  which is the way out of a loop that never reads the keyboard.
+- **The terminal is restored** when the program ends, fails or panics.
+  Errors are printed after the screen has been given back; use `tty/with`
+  so that a process which dies does so on the normal screen.
+- **Widgets are not here yet.** The plan is for Ratatui widgets to render
+  into the same buffer before the same flush, so they can share a frame
+  with what the program draws by hand.
+
+A host adds builtins with `Vm::add_builtin` and event streams with
+`vm.io.stream(name)`; `cli/src/tty.rs` is the worked example.
+
 ## Stack traces
 
 An error nobody handles ends the run with a trace:
@@ -303,8 +376,8 @@ Release build on x86-64 Linux, one run each:
 
 | | |
 |---|---|
-| Binary | 536 KB |
-| Resident memory at an idle REPL, Prelude loaded | 2.6 MB |
+| Binary, with the terminal | 719 KB |
+| Resident memory at an idle REPL, Prelude loaded | 2.8 MB |
 | Prelude and process library | about 2,400 cells (21 KB) of permanent code |
 | `fib 25` (5.6M steps) | 0.06 s in a 15 KB heap, Prelude included |
 | 100,000 parked continuations | 10 cells (90 bytes) each |
@@ -329,7 +402,7 @@ the room the collector keeps free.
 ## Not here yet
 
 - Macros, `eval` and `slight/parse`.
-- The terminal: keys, cursor, screen. Sockets. Reading a file in pieces.
+- Widgets drawn by Ratatui. Mouse events. Sockets. Reading a file in pieces.
 - I/O outside `run`: top-level code is not a process, so it cannot `sleep`.
 - Selective receive, links and monitors, `recv` with a timeout.
 - Small strings stored inside the cell. A one-character string currently
@@ -342,5 +415,5 @@ the room the collector keeps free.
   `send` and `recv`.
 - Cloning a continuation (the explicit, pay-per-use route to multi-shot).
 - Heap shrinking, and a hard heap limit.
-- `no_std`, and a split into a dependency-free core and a host. The core
-  uses `Vec`, `HashMap` and `String`; `io.rs` uses threads and channels.
+- `no_std`, and a WebAssembly build. The library has no dependencies but
+  uses `Vec`, `HashMap` and `String`, and `io.rs` uses threads and channels.

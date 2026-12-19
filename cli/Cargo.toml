@@ -1,0 +1,17 @@
+[package]
+name = "slight-cli"
+version = "0.1.0"
+edition = "2021"
+description = "The slight command: the interpreter with a terminal attached"
+license = "MIT"
+
+[[bin]]
+name = "slight"
+path = "src/main.rs"
+
+[dependencies]
+crossterm = "0.29.0"
+# The buffer, styles and diffing terminal, without the widget set.
+ratatui-core = "0.1.2"
+ratatui-crossterm = "0.1.2"
+slight = { path = ".." }

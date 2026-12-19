@@ -7,6 +7,12 @@ license = "MIT"
 
 [dependencies]
 
+# The library above is the whole language and has no dependencies. The
+# command-line program, with the terminal, is a separate package.
+[workspace]
+members = ["cli"]
+default-members = [".", "cli"]
+
 [profile.release]
 opt-level = "s"
 lto = true

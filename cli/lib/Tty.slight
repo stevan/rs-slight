@@ -1,0 +1,35 @@
+;; The terminal. The builtins draw into a buffer that the host holds; only
+;; (tty/flush) touches the screen, and it writes just the cells that changed
+;; since the last flush.
+;;
+;;   (tty/open)                      take over the screen; gives (cols rows)
+;;   (tty/close)                     give it back
+;;   (tty/size)                      (cols rows)
+;;   (tty/put col row text [style])  write text; anything off screen is clipped
+;;   (tty/clear)                     blank the buffer
+;;   (tty/clear col row w h [style]) blank a rectangle
+;;   (tty/cursor col row)            show the cursor there; (tty/cursor ()) hides it
+;;   (tty/flush)                     show what has been drawn
+;;
+;; A style is a list of attributes and colours, for example
+;;
+;;   (bold (fg red))     (reverse)     ((fg 208) (bg (rgb 0 0 40)) italic)
+;;
+;; attributes: bold dim italic underline reverse
+;; colours:    black red green yellow blue magenta cyan gray white, each also
+;;             as bright-<name>; a number 0-255; or (rgb r g b)
+
+;; (tty/read) waits for the next terminal event, letting other processes
+;; run meanwhile:
+;;
+;;   (key "a")   (key "c" ctrl)   (key enter)   (key up shift)
+;;   (resize cols rows)
+(defun tty/read ()
+    (io '(next tty)))
+
+;; Run thunk with the screen open, and give the screen back however it ends.
+(defun tty/with (thunk)
+    (tty/open)
+    (let result (try thunk (lambda (e) (tty/close) (perform e))))
+    (tty/close)
+    result)

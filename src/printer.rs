@@ -34,7 +34,10 @@ impl Vm {
             out.push_str(&self.symbols[id as usize]);
         } else if let Some(id) = w.as_imm(SUB_BUILTIN) {
             out.push_str("#<builtin ");
-            out.push_str(BUILTINS[id as usize].0);
+            out.push_str(match BUILTINS.get(id as usize) {
+                Some(builtin) => builtin.0,
+                None => &self.host_fns[id as usize - BUILTINS.len()].0,
+            });
             out.push('>');
         } else if let Some(n) = w.as_imm(SUB_VAR) {
             out.push_str(&format!("#var:{n}"));

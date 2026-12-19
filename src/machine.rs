@@ -40,6 +40,10 @@ pub enum Fault {
 }
 pub type Step<T> = Result<T, Fault>;
 
+/// A builtin supplied by the program embedding the machine. It receives its
+/// arguments in order and gives a value, or `Err(vm.fail(kind, irritant))`.
+pub type HostFn = fn(&mut Vm, &[Word]) -> Step<Word>;
+
 #[derive(Clone, Copy)]
 pub struct Special {
     pub quote: u32,
@@ -92,7 +96,10 @@ pub struct Vm {
     /// The call being applied, while a builtin runs.
     pub(crate) fault_site: Word,
 
-    pub(crate) io: crate::io::Io,
+    pub io: crate::io::Io,
+    pub(crate) host_fns: Vec<(String, Option<usize>, HostFn)>,
+    /// State belonging to the host's builtins.
+    pub host: Option<Box<dyn std::any::Any>>,
 }
 
 impl Vm {
@@ -142,6 +149,8 @@ impl Vm {
             sources: Vec::new(),
             fault_site: Word::NIL,
             io: crate::io::Io::new(),
+            host_fns: Vec::new(),
+            host: None,
         };
         vm.special = Special {
             quote: vm.intern("quote"),
@@ -175,6 +184,56 @@ impl Vm {
         vm.eval_named("Prelude", PRELUDE).expect("the prelude loads");
         vm.eval_named("Process", PROCESS).expect("the process library loads");
         vm
+    }
+
+    // -- for hosts ------------------------------------------------------------
+
+    /// Add a builtin. `arity` of `None` accepts any number of arguments.
+    pub fn add_builtin(&mut self, name: &str, arity: Option<usize>, f: HostFn) {
+        let id = (BUILTINS.len() + self.host_fns.len()) as u32;
+        self.host_fns.push((name.to_string(), arity, f));
+        self.define_global(name, Word::builtin(id));
+    }
+
+    /// An error to return from a host builtin: (error kind irritant).
+    pub fn fail(&mut self, kind: &str, irritant: Word) -> Fault {
+        let kind = Word::sym(self.intern(kind));
+        Fault::Raise(self.list(PAIR, &[Word::sym(self.special.error), kind, irritant]))
+    }
+
+    pub fn make_list(&mut self, items: &[Word]) -> Word {
+        self.list(PAIR, items)
+    }
+    pub fn make_str(&mut self, text: &str) -> Word {
+        self.heap.alloc_str(text)
+    }
+    pub fn make_sym(&mut self, name: &str) -> Word {
+        Word::sym(self.intern(name))
+    }
+    pub fn as_str(&self, w: Word) -> Option<&str> {
+        self.heap.is(w, STR).then(|| self.heap.str(w))
+    }
+    pub fn as_sym(&self, w: Word) -> Option<&str> {
+        w.as_imm(SUB_SYM).map(|id| self.symbols[id as usize].as_str())
+    }
+    pub fn as_num(&self, w: Word) -> Option<f64> {
+        if w.is_int() {
+            Some(w.as_int() as f64)
+        } else {
+            self.heap.is(w, FLOAT).then(|| self.heap.float(w))
+        }
+    }
+    /// The items of a proper list.
+    pub fn as_list(&self, mut w: Word) -> Option<Vec<Word>> {
+        let mut items = Vec::new();
+        while w != Word::NIL {
+            if !self.heap.is(w, PAIR) {
+                return None;
+            }
+            items.push(self.heap.get(w, 0));
+            w = self.heap.get(w, 1);
+        }
+        Some(items)
     }
 
     /// Bind `@ARGV` to the arguments, numbers where they look like numbers.
@@ -345,6 +404,15 @@ impl Vm {
                 self.collect();
             }
             self.steps += 1;
+            if self.steps & 0xfff == 0 && self.io.interrupted() {
+                self.fault_site = Word::NIL;
+                let trace = self.trace(Word::NIL, self.k, self.m);
+                self.io.clear_interrupt();
+                self.k = Word::NIL;
+                self.m = Word::NIL;
+                self.ret(Word::NIL);
+                return Err(format!("interrupted{}", trace.join("")));
+            }
             let result = if self.returning { self.step_return() } else { self.step_eval() };
             match result {
                 Ok(None) => {}

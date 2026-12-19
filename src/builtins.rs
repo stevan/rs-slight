@@ -65,6 +65,25 @@ impl Vm {
     /// `rev` is the argument list in reverse. It has a single owner, so its
     /// cells are freed as they are read.
     pub(crate) fn call_builtin(&mut self, id: u32, rev: Word) -> Step<()> {
+        if id as usize >= BUILTINS.len() {
+            // a host builtin: arguments in order, as a slice
+            let (_, arity, f) = self.host_fns[id as usize - BUILTINS.len()];
+            let mut args = Vec::new();
+            let mut p = rev;
+            while p != Word::NIL {
+                args.push(self.heap.get(p, 0));
+                let next = self.heap.get(p, 1);
+                self.heap.free(p);
+                p = next;
+            }
+            args.reverse();
+            if arity.is_some_and(|n| n != args.len()) {
+                return self.raise("arity", Word::builtin(id));
+            }
+            let value = f(self, &args)?;
+            self.ret(value);
+            return Ok(());
+        }
         let (_, arity, which) = BUILTINS[id as usize];
         if which == B::List {
             // Reverse in place: each cell is freed and at once reused.
@@ -378,16 +397,19 @@ impl Vm {
                 } else {
                     Some(std::time::Duration::from_secs_f64(self.want_num(x)?.max(0.0) / 1000.0))
                 };
-                match self.io.poll(timeout) {
+                let polled = self.io.poll(timeout);
+                if self.io.interrupted() {
+                    // woken to stop, not because something finished
+                    self.io.clear_interrupt();
+                    let trace = self.trace(Word::NIL, self.k, self.m);
+                    return Err(Fault::Fatal(format!("interrupted{}", trace.join(""))));
+                }
+                match polled {
                     None => Word::NIL,
                     Some((ticket, outcome)) => {
                         let result = match outcome {
                             Ok(done) => {
-                                let value = match done {
-                                    Done::Unit => Word::TRUE,
-                                    Done::Nothing => Word::NIL,
-                                    Done::Text(text) => self.heap.alloc_str(&text),
-                                };
+                                let value = self.done_value(done);
                                 let ok = Word::sym(self.intern("ok"));
                                 self.list(PAIR, &[ok, value])
                             }
@@ -535,6 +557,20 @@ impl Vm {
 
     // -- input and output ----------------------------------------------------
 
+    fn done_value(&mut self, done: Done) -> Word {
+        match done {
+            Done::Unit => Word::TRUE,
+            Done::Nothing => Word::NIL,
+            Done::Text(text) => self.heap.alloc_str(&text),
+            Done::Symbol(name) => Word::sym(self.intern(&name)),
+            Done::Number(n) => self.number(n),
+            Done::List(items) => {
+                let items: Vec<Word> = items.into_iter().map(|d| self.done_value(d)).collect();
+                self.list(PAIR, &items)
+            }
+        }
+    }
+
     /// Read a request such as (sleep 100) or (slurp "path") into plain data
     /// that can be handed to another thread.
     fn io_request(&self, request: Word) -> Option<Request> {
@@ -566,6 +602,10 @@ impl Vm {
                 Some(Request::Spew(text(path)?, data))
             }
             ("read-line", []) => Some(Request::ReadLine),
+            ("next", [stream]) => {
+                let stream = &self.symbols[stream.as_imm(SUB_SYM)? as usize];
+                self.io.stream_id(stream).map(Request::Next)
+            }
             _ => None,
         }
     }
