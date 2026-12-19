@@ -45,6 +45,8 @@ impl Vm {
             out.push_str(&format!("#global:{}", self.symbols[self.global_syms[n as usize] as usize]));
         } else if let Some(n) = w.as_imm(SUB_OP) {
             out.push_str(&format!("#op:{n}"));
+        } else if let Some(n) = w.as_imm(SUB_SCHED) {
+            out.push_str(&format!("#<scheduler {n}>"));
         } else if !w.is_cell() {
             out.push_str("#<unbound>");
         } else {

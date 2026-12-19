@@ -60,6 +60,11 @@ pub struct Special {
     pub or: u32,
     pub fork: u32,
     pub spawn: u32,
+    pub proc_send: u32,
+    pub proc_recv: u32,
+    pub proc_yield: u32,
+    pub proc_self: u32,
+    pub poll: u32,
     pub eq: u32,
     pub error: u32,
 }
@@ -101,6 +106,7 @@ pub struct Vm {
 
     pub io: crate::io::Io,
     pub(crate) host_fns: Vec<(String, Option<usize>, HostFn)>,
+    pub(crate) scheds: Vec<Option<crate::sched::Sched>>,
     /// State belonging to the host's builtins.
     pub host: Option<Box<dyn std::any::Any>>,
 }
@@ -129,6 +135,11 @@ impl Vm {
                 or: 0,
                 fork: 0,
                 spawn: 0,
+                proc_send: 0,
+                proc_recv: 0,
+                proc_yield: 0,
+                proc_self: 0,
+                poll: 0,
                 eq: 0,
                 error: 0,
             },
@@ -154,6 +165,7 @@ impl Vm {
             fault_site: Word::NIL,
             io: crate::io::Io::new(),
             host_fns: Vec::new(),
+            scheds: Vec::new(),
             host: None,
         };
         vm.special = Special {
@@ -171,6 +183,11 @@ impl Vm {
             or: vm.intern("or"),
             fork: vm.intern("fork"),
             spawn: vm.intern("spawn"),
+            proc_send: vm.intern("proc/send"),
+            proc_recv: vm.intern("proc/recv"),
+            proc_yield: vm.intern("proc/yield"),
+            proc_self: vm.intern("proc/self"),
+            poll: vm.intern("poll"),
             eq: vm.intern("eq?"),
             error: vm.intern("error"),
         };
@@ -305,8 +322,8 @@ impl Vm {
         n
     }
 
-    /// The i-th element of a code list.
-    fn nth(&self, mut p: Word, i: usize) -> Word {
+    /// The i-th element of a list.
+    pub(crate) fn nth(&self, mut p: Word, i: usize) -> Word {
         for _ in 0..i {
             p = self.heap.get(p, 1);
         }
@@ -412,6 +429,7 @@ impl Vm {
     pub fn run(&mut self, code: Word) -> Result<Word, String> {
         self.k = Word::NIL;
         self.m = Word::NIL;
+        self.scheds.clear(); // none outlives the form that made it
         self.eval(code, Word::NIL);
         loop {
             // The only place collection happens: between steps, when every
@@ -456,7 +474,8 @@ impl Vm {
 
     pub fn collect(&mut self) {
         let registers = [self.c, self.e, self.k, self.m];
-        self.heap.collect(registers.into_iter().chain(self.globals.iter().copied()));
+        let scheduled = self.scheds.iter().flatten().flat_map(|s| s.roots());
+        self.heap.collect(registers.into_iter().chain(self.globals.iter().copied()).chain(scheduled));
         // If a collection frees little, the next one is close behind. Grow
         // so the collector's work stays proportional to allocation.
         let capacity = self.heap.dynamic_capacity();
@@ -582,7 +601,7 @@ impl Vm {
                     // its environment in place; a builtin's build a list.
                     let acc = if self.heap.is(value, CLOSURE) {
                         self.closure_env(value, self.list_len(next))?
-                    } else if value.as_imm(SUB_BUILTIN).is_some() {
+                    } else if value.as_imm(SUB_BUILTIN).is_some() || value.as_imm(SUB_SCHED).is_some() {
                         Word::NIL
                     } else {
                         return self.raise("not-callable", value);
@@ -630,6 +649,17 @@ impl Vm {
         if let Some(id) = callee.as_imm(SUB_BUILTIN) {
             return self.call_builtin(id, acc);
         }
+        if callee.as_imm(SUB_SCHED).is_some() {
+            // a scheduler called as a handler: (payload k), reversed
+            if self.list_len(acc) != 2 {
+                return self.raise("arity", callee);
+            }
+            let rest = self.heap.get(acc, 1);
+            let (k, payload) = (self.heap.get(acc, 0), self.heap.get(rest, 0));
+            self.heap.free(acc);
+            self.heap.free(rest);
+            return self.sched_dispatch(callee, payload, k);
+        }
         let code = self.heap.get(callee, 0);
         let flags = self.nth(code, 2).as_int();
         if flags & LAMBDA_REST != 0 {
@@ -671,7 +701,7 @@ impl Vm {
     pub(crate) fn apply_values(&mut self, callee: Word, args: &[Word]) -> Step<()> {
         let mut acc = if self.heap.is(callee, CLOSURE) {
             self.closure_env(callee, args.len())?
-        } else if callee.as_imm(SUB_BUILTIN).is_some() {
+        } else if callee.as_imm(SUB_BUILTIN).is_some() || callee.as_imm(SUB_SCHED).is_some() {
             Word::NIL
         } else {
             return self.raise("not-callable", callee);

@@ -11,7 +11,7 @@ library plus a terminal and widgets, built on Ratatui and crossterm.
 The machine has no built-in processes, scheduler or exceptions. It has three
 control primitives, and those other things are written in the language on top
 of them: `try` is five lines of the Prelude, and the process scheduler is
-`lib/Process.slight`.
+`lib/Process.slight`, with its busiest paths in Rust.
 
 ```
 cargo run --release -- examples/ping-pong.slight
@@ -123,8 +123,8 @@ Differences from ts-slight worth knowing:
 
 ## Processes
 
-`lib/Process.slight` is an Erlang-style process library written in the
-language. Nothing in the machine knows about it.
+`lib/Process.slight` is an Erlang-style process library built on the three
+control primitives.
 
 | Call | Meaning |
 |---|---|
@@ -181,9 +181,28 @@ How it behaves:
   raised in that process as `(error io "message")`. Killing a process that
   is waiting cancels its request. These calls only work inside `run`.
 
-The scheduler is a loop that carries a run queue and a process table as
-arguments. Running a process until its next effect is an ordinary call,
-`(resume k value)`, that returns `(effect k)`.
+The scheduler is in two parts.
+
+- **`lib/Process.slight`** decides what spawning, exiting, joining,
+  killing, failing and waiting for I/O mean. It is a loop that carries the
+  process table as an argument, and it is where a process's parent, joiners
+  and unclaimed children are kept.
+- **`src/sched.rs`** holds the run queue and the mailboxes, and handles
+  the four effects that are performed constantly: `send`, `recv`, `yield`
+  and `self`.
+
+They meet at one call. A scheduler value is callable and is installed as
+the handler of every process. When a process performs one of the four hot
+effects, the handler updates the queue and resumes the next process
+directly, and no Slight code runs. Any other effect comes back to the
+Slight loop as `(pid effect k)`, the value of `(sched/run s)`.
+
+The scheduler was first written entirely in Slight, and that version spent
+nine machine steps in ten on scheduling. Moving the hot path made the ring
+benchmark about ten times faster. The cost is that this one piece of state
+is mutable and outside the language: it lives beside the heap, programs
+reach it only through the `sched/` builtins, and the collector treats what
+it holds as roots.
 
 ## Input and output
 
@@ -438,7 +457,7 @@ Release build on x86-64 Linux, one run each:
 
 | | |
 |---|---|
-| Binary, with the terminal and widgets | 861 KB |
+| Binary, with the terminal and widgets | 882 KB |
 | Resident memory at an idle REPL, Prelude loaded | 3.0 MB |
 | Prelude and process library | about 2,400 cells (21 KB) of permanent code |
 | `fib 25` (5.6M steps) | 0.06 s in a 15 KB heap, Prelude included |
@@ -448,18 +467,18 @@ Release build on x86-64 Linux, one run each:
 | 10 MB of strings built and dropped | arena back under 64 KB (asserted in the tests) |
 
 The ring benchmark (`examples/ring.slight`) against the same program in
-ts-slight, whose scheduler is TypeScript inside the interpreter:
+ts-slight:
 
 | Actors, pings | Messages | rs-slight | ts-slight |
 |---|---|---|---|
-| 1,000, 100 | 100,000 | 1.7 s, 3 MB | 1.4 s, 142 MB |
-| 10,000, 100 | 1,000,000 | 16.6 s | 12.1 s, 223 MB |
-| 100,000, 10 | 1,000,000 | 30.3 s, 47 MB | 17.3 s, 902 MB |
+| 1,000, 100 | 100,000 | 0.15 s, 3.6 MB | 1.1 s, 139 MB |
+| 10,000, 100 | 1,000,000 | 1.5 s, 8 MB | 9.6 s, 237 MB |
+| 100,000, 10 | 1,000,000 | 3.3 s, 54 MB | 13.5 s, 898 MB |
 
-Memory is peak resident. Message passing is 1.2 to 1.75 times slower here,
-because every scheduling decision is interpreted: about 760 machine steps
-per message. A process in the ring costs roughly 450 bytes of heap, counting
-the room the collector keeps free.
+Memory is peak resident. A message costs about 90 machine steps, nearly
+all of them the program's own. A process in the ring costs roughly 500
+bytes, counting the room the collector keeps free. With the scheduler
+written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 
 ## Not here yet
 
@@ -478,6 +497,8 @@ the room the collector keeps free.
   only wants some effects must pass the rest on by hand, as `try` does. Each
   such handler between a process and the scheduler adds a hop to every
   `send` and `recv`.
+- A generational collector. Every collection re-marks everything live, so
+  a program with a great deal of long-lived data pays for it repeatedly.
 - Cloning a continuation (the explicit, pay-per-use route to multi-shot).
 - Heap shrinking, and a hard heap limit.
 - `no_std`, and a WebAssembly build. The library has no dependencies but

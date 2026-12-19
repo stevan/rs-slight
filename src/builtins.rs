@@ -57,6 +57,10 @@ builtins! {
     // utilities
     Print "print" ANY; Pprint "pprint" 1; AstToStr "ast->str" 1; Gensym "gensym" 0;
     Apply "apply" 2; Raise "raise" 1; Parse "parse" 1; Eval "eval" 1;
+    // the scheduler's hot path (see sched.rs); used by lib/Process.slight
+    SchedNew "sched/new" 0; SchedFree "sched/free" 1; SchedRun "sched/run" 1;
+    SchedSpawn "sched/spawn" 3; SchedWake "sched/wake" 4; SchedResume "sched/resume" 4;
+    SchedKill "sched/kill" 2;
     // control
     Handle "handle" 2; Perform "perform" 1; Resume "resume" 2; Trace "trace" 1;
 }
@@ -101,7 +105,7 @@ impl Vm {
         if arity != ANY && n != arity {
             return self.raise("arity", Word::builtin(id));
         }
-        let mut fixed = [Word::NIL; 3];
+        let mut fixed = [Word::NIL; 4];
         let mut many = if arity == ANY { vec![Word::NIL; n] } else { Vec::new() };
         let mut p = rev;
         while p != Word::NIL {
@@ -116,7 +120,7 @@ impl Vm {
             self.heap.free(p);
             p = next;
         }
-        let [x, y, z] = fixed;
+        let [x, y, z, w] = fixed;
         let value = match which {
             B::Add | B::Sub | B::Mul if x.is_int() && y.is_int() => {
                 let (i, j) = (x.as_int() as i64, y.as_int() as i64);
@@ -318,6 +322,10 @@ impl Vm {
                     "sym"
                 } else if x.as_imm(SUB_BUILTIN).is_some() {
                     "builtin"
+                } else if x.as_imm(SUB_SCHED).is_some() {
+                    "scheduler"
+                } else if !x.is_cell() {
+                    "unknown"
                 } else {
                     match self.heap.kind(x) {
                         PAIR => "cons",
@@ -504,6 +512,14 @@ impl Vm {
                 let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, x]);
                 return Err(Fault::Raise(payload));
             }
+
+            B::SchedNew => self.sched_new(),
+            B::SchedFree => self.sched_free(x)?,
+            B::SchedRun => return self.sched_run(x),
+            B::SchedSpawn => self.sched_spawn(x, y, z)?,
+            B::SchedWake => self.sched_enqueue(x, y, z, w, false)?,
+            B::SchedResume => self.sched_enqueue(x, y, z, w, true)?,
+            B::SchedKill => self.sched_kill(x, y)?,
 
             B::Handle => return self.handle(x, y),
             B::Perform => return self.perform(x),

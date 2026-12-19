@@ -17,6 +17,7 @@ pub const SUB_VAR: u32 = 5; // local variable: skip N environment cells
 pub const SUB_GLOBAL: u32 = 6; // index into the global table
 pub const SUB_OP: u32 = 7; // special-form opcode
 pub const SUB_UNBOUND: u32 = 8; // internal marker, never a user value
+pub const SUB_SCHED: u32 = 9; // a process scheduler: callable, as a handler
 
 impl Word {
     pub const NIL: Word = Word::imm(SUB_NIL, 0);
