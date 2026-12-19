@@ -1,0 +1,492 @@
+//! The evaluator.
+//!
+//! Two states:
+//!   Eval    c = expression, e = environment
+//!   Return  c = value
+//!
+//! plus two control registers:
+//!   k   the current segment: a chain of frames, each waiting for one value
+//!   m   the meta-stack: suspended segments, as a list of (handler . k)
+//!
+//! A frame of n fields is a chain of n cells: [f0 . ->] [f1 . ->] ... [fn . next].
+//! Frames have exactly one owner (continuations are one-shot), so a popped
+//! frame goes straight back on the free list.
+//!
+//! An environment is an immutable list of values. Calling a closure conses
+//! each argument onto the closure's captured environment as it is evaluated;
+//! when the last one arrives that list is the callee's environment.
+
+use std::collections::HashMap;
+use std::io::Write;
+
+use crate::builtins::BUILTINS;
+use crate::heap::*;
+use crate::reader::Reader;
+use crate::resolver::*;
+use crate::word::*;
+
+/// Free cells kept in hand at the start of every step. A step that needs
+/// more than this simply grows the heap.
+const RESERVE: usize = 32;
+
+pub enum Fault {
+    /// An error raised by the machine: delivered as a `perform`.
+    Raise(Word),
+    /// Nothing can handle it: the run ends.
+    Fatal(String),
+}
+pub type Step<T> = Result<T, Fault>;
+
+#[derive(Clone, Copy)]
+pub struct Special {
+    pub quote: u32,
+    pub if_: u32,
+    pub lambda: u32,
+    pub do_: u32,
+    pub let_: u32,
+    pub define: u32,
+    pub defun: u32,
+    pub error: u32,
+}
+
+pub struct Vm {
+    pub heap: Heap,
+    pub(crate) symbols: Vec<String>,
+    symbol_ids: HashMap<String, u32>,
+    pub(crate) globals: Vec<Word>,
+    pub(crate) global_syms: Vec<u32>,
+    global_ids: HashMap<u32, u32>,
+    pub(crate) special: Special,
+
+    returning: bool,
+    c: Word,
+    e: Word,
+    pub(crate) k: Word,
+    pub(crate) m: Word,
+
+    /// Collect before every step. Slow; flushes out rooting mistakes.
+    pub gc_stress: bool,
+    pub steps: u64,
+    pub out: Box<dyn Write>,
+}
+
+impl Vm {
+    pub fn new() -> Vm {
+        let mut vm = Vm {
+            heap: Heap::new(1024),
+            symbols: Vec::new(),
+            symbol_ids: HashMap::new(),
+            globals: Vec::new(),
+            global_syms: Vec::new(),
+            global_ids: HashMap::new(),
+            special: Special { quote: 0, if_: 0, lambda: 0, do_: 0, let_: 0, define: 0, defun: 0, error: 0 },
+            returning: true,
+            c: Word::NIL,
+            e: Word::NIL,
+            k: Word::NIL,
+            m: Word::NIL,
+            gc_stress: false,
+            steps: 0,
+            out: Box::new(std::io::stdout()),
+        };
+        vm.special = Special {
+            quote: vm.intern("quote"),
+            if_: vm.intern("if"),
+            lambda: vm.intern("lambda"),
+            do_: vm.intern("do"),
+            let_: vm.intern("let"),
+            define: vm.intern("define"),
+            defun: vm.intern("defun"),
+            error: vm.intern("error"),
+        };
+        for (i, (name, _)) in BUILTINS.iter().enumerate() {
+            let s = vm.intern(name);
+            let g = vm.global_id(s);
+            vm.globals[g as usize] = Word::builtin(i as u32);
+        }
+        vm
+    }
+
+    // -- symbols and globals --------------------------------------------------
+
+    pub fn intern(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.symbol_ids.get(name) {
+            return id;
+        }
+        let id = self.symbols.len() as u32;
+        self.symbols.push(name.to_string());
+        self.symbol_ids.insert(name.to_string(), id);
+        id
+    }
+
+    pub(crate) fn global_id(&mut self, sym: u32) -> u32 {
+        if let Some(&g) = self.global_ids.get(&sym) {
+            return g;
+        }
+        let g = self.globals.len() as u32;
+        self.globals.push(Word::UNBOUND);
+        self.global_syms.push(sym);
+        self.global_ids.insert(sym, g);
+        g
+    }
+
+    // -- small helpers --------------------------------------------------------
+
+    pub(crate) fn cons(&mut self, a: Word, b: Word) -> Word {
+        self.heap.alloc(PAIR, a, b)
+    }
+
+    pub(crate) fn list(&mut self, kind: u8, items: &[Word]) -> Word {
+        let mut out = Word::NIL;
+        for &it in items.iter().rev() {
+            out = self.heap.alloc(kind, it, out);
+        }
+        out
+    }
+
+    pub(crate) fn list_len(&self, mut p: Word) -> usize {
+        let mut n = 0;
+        while p != Word::NIL {
+            n += 1;
+            p = self.heap.get(p, 1);
+        }
+        n
+    }
+
+    /// The i-th element of a code list.
+    fn nth(&self, mut p: Word, i: usize) -> Word {
+        for _ in 0..i {
+            p = self.heap.get(p, 1);
+        }
+        self.heap.get(p, 0)
+    }
+
+    pub(crate) fn ret(&mut self, v: Word) {
+        self.returning = true;
+        self.c = v;
+        self.e = Word::NIL;
+    }
+
+    fn eval(&mut self, expr: Word, env: Word) {
+        self.returning = false;
+        self.c = expr;
+        self.e = env;
+    }
+
+    /// Build `(error kind irritant)` and raise it.
+    pub(crate) fn raise<T>(&mut self, kind: &str, irritant: Word) -> Step<T> {
+        let kind = Word::sym(self.intern(kind));
+        let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, irritant]);
+        Err(Fault::Raise(payload))
+    }
+
+    // -- frames ---------------------------------------------------------------
+
+    fn push_frame(&mut self, kind: u8, fields: &[Word]) {
+        let mut link = self.k;
+        for (i, &f) in fields.iter().enumerate().rev() {
+            link = self.heap.alloc(if i == 0 { kind } else { EXT }, f, link);
+        }
+        self.k = link;
+    }
+
+    /// The cell holding field i of the top frame.
+    fn field(&self, i: usize) -> Word {
+        let mut cell = self.k;
+        for _ in 0..i {
+            cell = self.heap.get(cell, 1);
+        }
+        cell
+    }
+
+    fn pop_frame(&mut self, cells: usize) {
+        let mut cell = self.k;
+        for _ in 0..cells {
+            let next = self.heap.get(cell, 1);
+            self.heap.free(cell);
+            cell = next;
+        }
+        self.k = cell;
+    }
+
+    // -- running --------------------------------------------------------------
+
+    /// Read, resolve and run each form in turn. Returns the last value, which
+    /// stays rooted until the next run.
+    pub fn eval_str(&mut self, src: &str) -> Result<Word, String> {
+        let mut reader = Reader::new(src);
+        let mut last = Word::NIL;
+        while let Some(datum) = reader.next(self)? {
+            let code = self.resolve_top(datum)?;
+            last = self.run(code)?;
+        }
+        Ok(last)
+    }
+
+    pub fn run(&mut self, code: Word) -> Result<Word, String> {
+        self.k = Word::NIL;
+        self.m = Word::NIL;
+        self.eval(code, Word::NIL);
+        loop {
+            // The only place collection happens: between steps, when every
+            // live reference is in a register or the global table.
+            if self.gc_stress || self.heap.free_count() < RESERVE {
+                self.collect();
+            }
+            self.steps += 1;
+            let result = if self.returning { self.step_return() } else { self.step_eval() };
+            match result {
+                Ok(None) => {}
+                Ok(Some(value)) => return Ok(value),
+                Err(mut fault) => loop {
+                    match fault {
+                        Fault::Raise(payload) => match self.perform(payload) {
+                            Ok(()) => break,
+                            Err(next) => fault = next,
+                        },
+                        Fault::Fatal(message) => {
+                            self.k = Word::NIL;
+                            self.m = Word::NIL;
+                            self.ret(Word::NIL);
+                            return Err(message);
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    pub fn collect(&mut self) {
+        let registers = [self.c, self.e, self.k, self.m];
+        self.heap.collect(registers.into_iter().chain(self.globals.iter().copied()));
+        // If a collection frees little, the next one is close behind. Grow
+        // so the collector's work stays proportional to allocation.
+        if !self.gc_stress && self.heap.free_count() < self.heap.capacity() / 4 {
+            self.heap.grow(self.heap.capacity() / 2);
+        }
+    }
+
+    fn step_eval(&mut self) -> Step<Option<Word>> {
+        let (expr, env) = (self.c, self.e);
+        if !expr.is_cell() {
+            if let Some(depth) = expr.as_imm(SUB_VAR) {
+                let mut cell = env;
+                for _ in 0..depth {
+                    cell = self.heap.get(cell, 1);
+                }
+                self.ret(self.heap.get(cell, 0));
+            } else if let Some(g) = expr.as_imm(SUB_GLOBAL) {
+                let value = self.globals[g as usize];
+                if value == Word::UNBOUND {
+                    return self.raise("unbound", Word::sym(self.global_syms[g as usize]));
+                }
+                self.ret(value);
+            } else {
+                self.ret(expr);
+            }
+            return Ok(None);
+        }
+        let head = self.heap.get(expr, 0);
+        let rest = self.heap.get(expr, 1);
+        match head.as_imm(SUB_OP) {
+            Some(OP_QUOTE) => self.ret(self.heap.get(rest, 0)),
+            Some(OP_IF) => {
+                self.push_frame(K_IF, &[self.heap.get(rest, 1), env]);
+                self.eval(self.heap.get(rest, 0), env);
+            }
+            Some(OP_LAMBDA) => {
+                let closure = self.heap.alloc(CLOSURE, expr, env);
+                self.ret(closure);
+            }
+            Some(OP_DO) => {
+                // Always at least two forms: the resolver unwraps shorter ones.
+                self.push_frame(K_SEQ, &[self.heap.get(rest, 1), env]);
+                self.eval(self.heap.get(rest, 0), env);
+            }
+            Some(OP_LET) => {
+                self.push_frame(K_LET, &[self.nth(rest, 1), env]);
+                self.eval(self.heap.get(rest, 0), env);
+            }
+            Some(OP_DEFINE) => {
+                self.push_frame(K_DEF, &[self.heap.get(rest, 0)]);
+                self.eval(self.nth(rest, 1), env);
+            }
+            Some(_) => return Err(Fault::Fatal("corrupt code: unknown opcode".into())),
+            None => {
+                // A call. The callee is evaluated first; UNBOUND marks that
+                // it has not arrived yet.
+                self.push_frame(K_ARGS, &[rest, Word::NIL, Word::UNBOUND, env]);
+                self.eval(head, env);
+            }
+        }
+        Ok(None)
+    }
+
+    fn step_return(&mut self) -> Step<Option<Word>> {
+        let value = self.c;
+        if self.k == Word::NIL {
+            // End of segment: fall through to the one below, or finish.
+            if self.m == Word::NIL {
+                return Ok(Some(value));
+            }
+            let entry = self.heap.get(self.m, 0);
+            let below = self.heap.get(self.m, 1);
+            self.k = self.heap.get(entry, 1);
+            self.heap.free(entry);
+            self.heap.free(self.m);
+            self.m = below;
+            return Ok(None);
+        }
+        match self.heap.kind(self.k) {
+            K_IF => {
+                let branches = self.heap.get(self.field(0), 0);
+                let env = self.heap.get(self.field(1), 0);
+                self.pop_frame(2);
+                let branch = self.nth(branches, if value.truthy() { 0 } else { 1 });
+                self.eval(branch, env);
+            }
+            K_SEQ => {
+                let remaining = self.heap.get(self.field(0), 0);
+                let env = self.heap.get(self.field(1), 0);
+                let more = self.heap.get(remaining, 1);
+                if more == Word::NIL {
+                    self.pop_frame(2); // the last form is in tail position
+                } else {
+                    self.heap.set(self.field(0), 0, more);
+                }
+                self.eval(self.heap.get(remaining, 0), env);
+            }
+            K_LET => {
+                let body = self.heap.get(self.field(0), 0);
+                let env = self.heap.get(self.field(1), 0);
+                self.pop_frame(2);
+                let env = self.cons(value, env);
+                self.eval(body, env);
+            }
+            K_DEF => {
+                let g = self.heap.get(self.field(0), 0).as_imm(SUB_GLOBAL).unwrap() as usize;
+                self.pop_frame(1);
+                self.globals[g] = value;
+                self.ret(Word::sym(self.global_syms[g]));
+            }
+            K_ARGS => {
+                let (pending_c, acc_c, callee_c, env_c) = (self.field(0), self.field(1), self.field(2), self.field(3));
+                let pending = self.heap.get(pending_c, 0);
+                if self.heap.get(callee_c, 0) == Word::UNBOUND {
+                    // The value is the callee. A closure's arguments build
+                    // its environment in place; a builtin's build a list.
+                    let acc = if self.heap.is(value, CLOSURE) {
+                        self.closure_env(value, self.list_len(pending))?
+                    } else if value.as_imm(SUB_BUILTIN).is_some() {
+                        Word::NIL
+                    } else {
+                        return self.raise("not-callable", value);
+                    };
+                    self.heap.set(callee_c, 0, value);
+                    self.heap.set(acc_c, 0, acc);
+                } else {
+                    let acc = self.cons(value, self.heap.get(acc_c, 0));
+                    self.heap.set(acc_c, 0, acc);
+                }
+                if pending == Word::NIL {
+                    let callee = self.heap.get(callee_c, 0);
+                    let acc = self.heap.get(acc_c, 0);
+                    self.pop_frame(4); // so every call is a tail call
+                    self.apply(callee, acc)?;
+                } else {
+                    self.heap.set(pending_c, 0, self.heap.get(pending, 1));
+                    self.eval(self.heap.get(pending, 0), self.heap.get(env_c, 0));
+                }
+            }
+            _ => return Err(Fault::Fatal("corrupt continuation".into())),
+        }
+        Ok(None)
+    }
+
+    /// Check arity and return the environment the arguments are consed onto.
+    fn closure_env(&mut self, closure: Word, nargs: usize) -> Step<Word> {
+        let code = self.heap.get(closure, 0);
+        let env = self.heap.get(closure, 1);
+        if self.nth(code, 1).as_int() as usize != nargs {
+            return self.raise("arity", closure);
+        }
+        Ok(if self.nth(code, 2) == Word::TRUE { self.cons(closure, env) } else { env })
+    }
+
+    /// `acc` is the finished environment (closure) or the reversed argument
+    /// list (builtin).
+    fn apply(&mut self, callee: Word, acc: Word) -> Step<()> {
+        if let Some(id) = callee.as_imm(SUB_BUILTIN) {
+            return self.call_builtin(id, acc);
+        }
+        let body = self.nth(self.heap.get(callee, 0), 3);
+        self.eval(body, acc);
+        Ok(())
+    }
+
+    /// Call something with values already in hand.
+    pub(crate) fn apply_values(&mut self, callee: Word, args: &[Word]) -> Step<()> {
+        let mut acc = if self.heap.is(callee, CLOSURE) {
+            self.closure_env(callee, args.len())?
+        } else if callee.as_imm(SUB_BUILTIN).is_some() {
+            Word::NIL
+        } else {
+            return self.raise("not-callable", callee);
+        };
+        for &a in args {
+            acc = self.cons(a, acc);
+        }
+        self.apply(callee, acc)
+    }
+
+    // -- control --------------------------------------------------------------
+
+    /// (handle thunk handler): run thunk in a new segment.
+    pub(crate) fn handle(&mut self, thunk: Word, handler: Word) -> Step<()> {
+        let entry = self.cons(handler, self.k);
+        self.m = self.cons(entry, self.m);
+        self.k = Word::NIL;
+        self.apply_values(thunk, &[])
+    }
+
+    /// (perform payload): detach the current segment as a continuation and
+    /// call the nearest handler with it, in the segment below.
+    pub(crate) fn perform(&mut self, payload: Word) -> Step<()> {
+        if self.m == Word::NIL {
+            return Err(Fault::Fatal(format!("unhandled: {}", self.show(payload))));
+        }
+        let entry = self.heap.get(self.m, 0);
+        let below = self.heap.get(self.m, 1);
+        let handler = self.heap.get(entry, 0);
+        let continuation = self.heap.alloc(CONT, self.k, handler);
+        self.k = self.heap.get(entry, 1);
+        self.heap.free(entry);
+        self.heap.free(self.m);
+        self.m = below;
+        self.apply_values(handler, &[payload, continuation])
+    }
+
+    /// (resume k value): put the segment back, under its handler, and hand
+    /// it the value. A continuation can be resumed once.
+    pub(crate) fn resume(&mut self, continuation: Word, value: Word) -> Step<()> {
+        if !self.heap.is(continuation, CONT) {
+            return self.raise("not-a-continuation", continuation);
+        }
+        let frames = self.heap.get(continuation, 0);
+        if frames == Word::UNBOUND {
+            return self.raise("dead-continuation", continuation);
+        }
+        self.heap.set(continuation, 0, Word::UNBOUND);
+        let entry = self.cons(self.heap.get(continuation, 1), self.k);
+        self.m = self.cons(entry, self.m);
+        self.k = frames;
+        self.ret(value);
+        Ok(())
+    }
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Vm::new()
+    }
+}

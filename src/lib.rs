@@ -1,0 +1,20 @@
+//! slight: a small Lisp built around first-class one-shot continuations.
+//!
+//! Layers, bottom up:
+//!   word      tagged 32-bit values
+//!   heap      fixed-size cells, free list, mark-sweep
+//!   reader    text -> data
+//!   resolver  data -> code (names become positions, forms become opcodes)
+//!   machine   the evaluator: two states, five frame kinds, segmented stack
+//!   builtins  primitives, including handle / perform / resume
+
+pub mod builtins;
+pub mod heap;
+pub mod machine;
+pub mod printer;
+pub mod reader;
+pub mod resolver;
+pub mod word;
+
+pub use machine::Vm;
+pub use word::Word;
