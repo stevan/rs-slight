@@ -19,6 +19,31 @@
 ;; colours:    black red green yellow blue magenta cyan gray white, each also
 ;;             as bright-<name>; a number 0-255; or (rgb r g b)
 
+;; Widgets are drawn by the host into the same buffer:
+;;
+;;   (tty/widget col row width height description)
+;;
+;; draws one in that rectangle and gives back the rectangle left inside its
+;; border, as (col row width height). A description is a kind and options:
+;;
+;;   (block     (title "T") (title-bottom "t") (borders all|none|top left ...)
+;;              (border-type plain|rounded|double|thick) (padding n)
+;;              (style S) (border-style S) (title-style S))
+;;   (paragraph (text "string" | ("line" ...)) (wrap #true) (scroll n)
+;;              (align left|center|right) (style S))
+;;   (list      (items (...)) (selected i) (highlight-style S)
+;;              (highlight-symbol "> ") (style S))
+;;   (table     (rows ((...) ...)) (header (...)) (selected i)
+;;              (widths (12 fill (percent 30) (min 5) (max 9)))
+;;              (column-spacing n) (highlight-style S) (header-style S) (style S))
+;;   (gauge     (ratio 0.0-1.0) (label "text") (style S) (gauge-style S))
+;;   (sparkline (data (1 2 3 ...)) (max n) (style S))
+;;   (tabs      (titles (...)) (selected i) (divider "|") (highlight-style S) (style S))
+;;
+;; Every kind but block also takes (block ...options) to put a border round
+;; itself. Widgets keep no state: the program passes the selected row or the
+;; scroll position each time it draws.
+
 ;; (tty/read) waits for the next terminal event, letting other processes
 ;; run meanwhile:
 ;;

@@ -48,7 +48,7 @@ enum Screen {
 pub struct Tty {
     mode: Mode,
     screen: Option<Screen>,
-    buffer: Buffer,
+    pub(crate) buffer: Buffer,
     cursor: Option<(u16, u16)>,
     stop: Arc<AtomicBool>,
 }
@@ -70,6 +70,7 @@ pub fn install(vm: &mut Vm, mode: Mode) {
     vm.add_builtin("tty/clear", None, clear);
     vm.add_builtin("tty/cursor", None, set_cursor);
     vm.add_builtin("tty/flush", Some(0), flush);
+    vm.add_builtin("tty/widget", Some(5), crate::widgets::widget);
     vm.eval_named("Tty", LIBRARY).expect("the terminal library loads");
 }
 
@@ -125,7 +126,7 @@ pub fn key(name: &str, text: bool, mods: &[&str]) -> Done {
 // -----------------------------------------------------------------------------
 
 /// Run `f` with both the machine and the terminal state in hand.
-fn with<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm, &mut Tty) -> T) -> T {
+pub(crate) fn with<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm, &mut Tty) -> T) -> T {
     let mut host = vm.host.take().expect("the terminal is installed");
     let result = f(vm, host.downcast_mut::<Tty>().expect("the host state is the terminal"));
     vm.host = Some(host);
@@ -345,7 +346,7 @@ fn flush(vm: &mut Vm, _: &[Word]) -> Step<Word> {
 }
 
 /// A coordinate: any whole number, including ones off the screen.
-fn coordinate(vm: &mut Vm, w: Word) -> Step<i64> {
+pub(crate) fn coordinate(vm: &mut Vm, w: Word) -> Step<i64> {
     match vm.as_num(w) {
         Some(n) if n.fract() == 0.0 => Ok(n as i64),
         _ => Err(vm.fail("not-a-coordinate", w)),
@@ -415,7 +416,7 @@ fn set_cursor(vm: &mut Vm, args: &[Word]) -> Step<Word> {
 }
 
 /// Read a style such as (bold (fg red) (bg 17)).
-fn style(vm: &mut Vm, spec: Word) -> Step<Style> {
+pub(crate) fn style(vm: &mut Vm, spec: Word) -> Step<Style> {
     let Some(items) = vm.as_list(spec) else {
         return Err(vm.fail("bad-style", spec));
     };

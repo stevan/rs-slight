@@ -1,0 +1,87 @@
+;; Widgets drawn by the host, sharing a frame with text drawn by hand.
+;;
+;;   slight examples/widgets.slight
+;;
+;; up and down move the selection, tab changes the tab, q quits.
+;;
+;; The widgets keep no state. This program holds the selected row, the tab
+;; and the progress in the arguments of its loop, and describes the whole
+;; screen from them each time something changes.
+
+(define planets (list
+    (list "Mercury"  58   0 "The smallest planet, and the fastest: a year lasts 88 days.")
+    (list "Venus"   108   0 "Hotter than Mercury, under a thick blanket of carbon dioxide.")
+    (list "Earth"   150   1 "The only place known to have text editors.")
+    (list "Mars"    228   2 "Home of the tallest volcano in the solar system, Olympus Mons.")
+    (list "Jupiter" 778  95 "More than twice the mass of all the other planets together.")
+    (list "Saturn" 1434 146 "Its rings are mostly water ice, and remarkably thin.")
+    (list "Uranus" 2871  28 "Tipped on its side, so its seasons last twenty years each.")
+    (list "Neptune" 4495 16 "Found by arithmetic before anyone saw it through a telescope.")))
+
+(defun keyboard (ui) (send ui (tty/read)) (keyboard ui))
+(defun clock    (ui) (sleep 100) (send ui (list :tick)) (clock ui))
+
+(defun draw (selected tab ticks size)
+    (let cols   (car size))
+    (let rows   (cadr size))
+    (let planet (nth selected planets))
+    (tty/clear)
+    (tty/widget 0 0 cols 1
+        (list :tabs (list :titles (list "Planets" "Table")) (list :selected tab)))
+
+    (if (== tab 0)
+        (do
+            (tty/widget 0 1 20 (- rows 4)
+                (list :list
+                    (list :items (map car planets))
+                    (list :selected selected)
+                    (list :highlight-symbol "> ")
+                    (list :block '(title "Planets") '(border-type rounded))))
+            (let inside
+                (tty/widget 20 1 (- cols 20) (- rows 4)
+                    (list :paragraph
+                        (list :text (cadddr planet))
+                        (list :wrap #true)
+                        (list :block (list :title (car planet)) '(padding 1)))))
+            ;; drawn by hand, inside the paragraph's border, in the same frame
+            (tty/put (car inside) (+ (cadr inside) (- (cadddr inside) 1))
+                (concat (cadr planet) " million km from the sun") '(dim)))
+        (tty/widget 0 1 cols (- rows 4)
+            (list :table
+                '(header ("Planet" "Distance" "Moons"))
+                (list :rows (map (lambda (p) (take 3 p)) planets))
+                '(widths (12 10 fill))
+                (list :selected selected)
+                '(block (title "Table")))))
+
+    (tty/widget 0 (- rows 3) cols 3
+        (list :gauge
+            (list :ratio (/ (% ticks 100) 100))
+            (list :label (concat (% ticks 100) "%"))
+            '(gauge-style ((fg cyan)))
+            '(block (title "a timer in another process"))))
+    (tty/flush))
+
+(defun cadddr (xs) (car (cdr (cddr xs))))
+
+(defun ui (selected tab ticks size)
+    (draw selected tab ticks size)
+    (let event (recv))
+    (let last  (dec (length planets)))
+    (cond
+        ((eq? event '(tick))        (ui selected tab (inc ticks) size))
+        ((eq? event '(key "q"))     :bye)
+        ((eq? event '(key up))      (ui (max 0 (dec selected)) tab ticks size))
+        ((eq? event '(key down))    (ui (min last (inc selected)) tab ticks size))
+        ((eq? event '(key tab))     (ui selected (- 1 tab) ticks size))
+        ((eq? (car event) :resize)  (ui selected tab ticks (cdr event)))
+        (#true                      (ui selected tab ticks size))))
+
+(run (lambda ()
+    (tty/with (lambda ()
+        (let me (self))
+        (let k (fork (keyboard me)))
+        (let c (fork (clock me)))
+        (ui 2 0 0 (tty/size))
+        (kill k)
+        (kill c)))))

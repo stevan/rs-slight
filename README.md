@@ -6,7 +6,7 @@ designed to stay small. It is the continuation-based core of
 
 The repository is two packages. The library at the root is the whole
 language and has no dependencies. `cli/` is the `slight` command: the
-library plus a terminal, built on Ratatui and crossterm.
+library plus a terminal and widgets, built on Ratatui and crossterm.
 
 The machine has no built-in processes, scheduler or exceptions. It has three
 control primitives, and those other things are written in the language on top
@@ -18,6 +18,7 @@ cargo run --release -- examples/ping-pong.slight
 cargo run --release -- examples/ring.slight -- 1000 100
 cargo run --release -- examples/io.slight
 cargo run --release -- examples/keys.slight
+cargo run --release -- examples/widgets.slight
 cargo run --release -- --stats examples/fib.slight
 cargo run --release -- lib/Test.slight tests/slight/strings.slight
 cargo run --release                 # a line-at-a-time REPL
@@ -221,6 +222,7 @@ changed since the last flush.
 | `(tty/put col row text [style])` | write at a position; clipped at the edges |
 | `(tty/clear)`, `(tty/clear col row w h [style])` | blank the buffer, or a rectangle |
 | `(tty/cursor col row)`, `(tty/cursor ())` | show the cursor there, or hide it |
+| `(tty/widget col row w h description)` | draw a widget; gives the rectangle inside its border |
 | `(tty/flush)` | show what has been drawn |
 | `(tty/read)` | wait for the next event, while other processes run |
 
@@ -269,9 +271,50 @@ How it fits together:
 - **The terminal is restored** when the program ends, fails or panics.
   Errors are printed after the screen has been given back; use `tty/with`
   so that a process which dies does so on the normal screen.
-- **Widgets are not here yet.** The plan is for Ratatui widgets to render
-  into the same buffer before the same flush, so they can share a frame
-  with what the program draws by hand.
+
+### Widgets
+
+`tty/widget` has Ratatui draw into the same buffer, so widgets and
+hand-drawn text share a frame. A widget is described as data, a kind
+followed by options:
+
+```
+(let inside
+    (tty/widget 0 0 30 8
+        '(list (items ("ant" "bee" "cat"))
+               (selected 1)
+               (highlight-symbol "> ")
+               (block (title "Pick one") (border-type rounded)))))
+
+(tty/put (car inside) (+ (cadr inside) 4) "drawn by hand" '(dim))
+(tty/flush)
+```
+
+| Kind | Options |
+|---|---|
+| `block` | `title` `title-bottom` `borders` `border-type` `padding` `style` `border-style` `title-style` |
+| `paragraph` | `text` (a string or a list of lines) `wrap` `scroll` `align` `style` |
+| `list` | `items` `selected` `highlight-style` `highlight-symbol` `style` |
+| `table` | `rows` `header` `selected` `widths` `column-spacing` `highlight-style` `header-style` `style` |
+| `gauge` | `ratio` `label` `style` `gauge-style` |
+| `sparkline` | `data` `max` `style` |
+| `tabs` | `titles` `selected` `divider` `highlight-style` `style` |
+
+- Every kind but `block` also takes `(block ...)` to put a border round
+  itself.
+- **Widgets keep no state.** The program holds the selected row or the
+  scroll position, in the arguments of its loop like everything else, and
+  passes it in each time it draws. A list scrolls as far as it must to keep
+  the selected row in view.
+- **The return value is the space inside the border**, as
+  `(col row width height)`, which is how a program draws inside a widget or
+  nests one in another.
+- A rectangle partly off the screen is not cut off: the widget is drawn
+  whole in the part that is on screen.
+- A misspelt option is an error, not ignored.
+
+`cli/lib/Tty.slight` lists every option; `examples/widgets.slight` uses
+most of the kinds.
 
 A host adds builtins with `Vm::add_builtin` and event streams with
 `vm.io.stream(name)`; `cli/src/tty.rs` is the worked example.
@@ -376,8 +419,8 @@ Release build on x86-64 Linux, one run each:
 
 | | |
 |---|---|
-| Binary, with the terminal | 719 KB |
-| Resident memory at an idle REPL, Prelude loaded | 2.8 MB |
+| Binary, with the terminal and widgets | 861 KB |
+| Resident memory at an idle REPL, Prelude loaded | 3.0 MB |
 | Prelude and process library | about 2,400 cells (21 KB) of permanent code |
 | `fib 25` (5.6M steps) | 0.06 s in a 15 KB heap, Prelude included |
 | 100,000 parked continuations | 10 cells (90 bytes) each |
@@ -402,7 +445,8 @@ the room the collector keeps free.
 ## Not here yet
 
 - Macros, `eval` and `slight/parse`.
-- Widgets drawn by Ratatui. Mouse events. Sockets. Reading a file in pieces.
+- Styled runs of text within a line, layout helpers, charts, scrollbars.
+- Mouse events. Sockets. Reading a file in pieces.
 - I/O outside `run`: top-level code is not a process, so it cannot `sleep`.
 - Selective receive, links and monitors, `recv` with a timeout.
 - Small strings stored inside the cell. A one-character string currently

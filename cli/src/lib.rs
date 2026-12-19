@@ -2,3 +2,4 @@
 //! beyond the language itself. At present that is the terminal.
 
 pub mod tty;
+pub mod widgets;
