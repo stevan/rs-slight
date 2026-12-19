@@ -32,6 +32,11 @@ const MARK: u8 = 0x80;
 
 const NONE: u32 = u32::MAX;
 
+/// Permanent cells are handed out from blocks appended to the heap, so code
+/// gets ever-increasing indices in the order it is allocated. The debug
+/// tables rely on that to describe code by index ranges.
+const PERM_BLOCK: usize = 256;
+
 pub struct Heap {
     cells: Vec<[Word; 2]>,
     meta: Vec<u8>,
@@ -41,6 +46,9 @@ pub struct Heap {
     text: Vec<u8>,
     text_live: usize,
     text_new: usize,
+    perm_next: usize,
+    perm_end: usize,
+    perm_cells: usize,
     /// While set, allocations are permanent (used by the resolver for code).
     pub perm: bool,
     pub collections: u64,
@@ -57,6 +65,9 @@ impl Heap {
             text: Vec::new(),
             text_live: 0,
             text_new: 0,
+            perm_next: 0,
+            perm_end: 0,
+            perm_cells: 0,
             perm: false,
             collections: 0,
         };
@@ -69,6 +80,14 @@ impl Heap {
     }
     pub fn free_count(&self) -> usize {
         self.free_count
+    }
+    /// Cells available to the collector: everything but code.
+    pub fn dynamic_capacity(&self) -> usize {
+        self.cells.len() - self.perm_cells
+    }
+    /// Every permanent cell allocated from now on has at least this index.
+    pub fn perm_mark(&self) -> u32 {
+        self.perm_next as u32
     }
     /// Bytes of cell storage (8 per cell plus 1 of metadata) and text.
     pub fn bytes(&self) -> usize {
@@ -127,6 +146,25 @@ impl Heap {
 
     /// Never collects. If the free list is empty the heap grows.
     pub fn alloc(&mut self, kind: u8, a: Word, b: Word) -> Word {
+        if self.perm {
+            if self.perm_next == self.perm_end {
+                let start = self.cells.len();
+                let end = start + PERM_BLOCK;
+                assert!(end < (1 << 30), "cell heap exceeds 30-bit index space");
+                self.cells.reserve_exact(PERM_BLOCK);
+                self.meta.reserve_exact(PERM_BLOCK);
+                self.cells.resize(end, [Word::NIL, Word::NIL]);
+                self.meta.resize(end, PERM | FREE);
+                self.perm_cells += PERM_BLOCK;
+                self.perm_next = start;
+                self.perm_end = end;
+            }
+            let i = self.perm_next;
+            self.perm_next += 1;
+            self.cells[i] = [a, b];
+            self.meta[i] = kind | PERM;
+            return Word::cell(i as u32);
+        }
         if self.free_head == NONE {
             self.grow((self.cells.len() / 2).max(256));
         }
@@ -134,7 +172,7 @@ impl Heap {
         self.free_head = self.cells[i][1].0;
         self.free_count -= 1;
         self.cells[i] = [a, b];
-        self.meta[i] = kind | if self.perm { PERM } else { 0 };
+        self.meta[i] = kind;
         Word::cell(i as u32)
     }
 

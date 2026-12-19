@@ -78,6 +78,16 @@ pub struct Vm {
     pub out: Box<dyn Write>,
     pub(crate) rng: u64,
     pub(crate) gensyms: u32,
+
+    // Debug tables, filled by the reader and resolver; see debug.rs.
+    pub(crate) datum_lines: HashMap<u32, u32>,
+    pub(crate) cur_line: u32,
+    pub(crate) noted_line: u32,
+    pub(crate) lines: Vec<(u32, u32)>,
+    pub(crate) functions: Vec<(u32, u32, u32)>,
+    pub(crate) sources: Vec<(u32, String)>,
+    /// The call being applied, while a builtin runs.
+    pub(crate) fault_site: Word,
 }
 
 impl Vm {
@@ -117,6 +127,13 @@ impl Vm {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0x9e3779b97f4a7c15, |d| d.as_nanos() as u64 | 1),
             gensyms: 0,
+            datum_lines: HashMap::new(),
+            cur_line: 0,
+            noted_line: u32::MAX,
+            lines: Vec::new(),
+            functions: Vec::new(),
+            sources: Vec::new(),
+            fault_site: Word::NIL,
         };
         vm.special = Special {
             quote: vm.intern("quote"),
@@ -145,7 +162,7 @@ impl Vm {
     /// A machine with the standard library loaded.
     pub fn with_prelude() -> Vm {
         let mut vm = Vm::new();
-        vm.eval_str(PRELUDE).expect("the prelude loads");
+        vm.eval_named("Prelude", PRELUDE).expect("the prelude loads");
         vm
     }
 
@@ -269,16 +286,28 @@ impl Vm {
 
     // -- running --------------------------------------------------------------
 
-    /// Read, resolve and run each form in turn. Returns the last value, which
-    /// stays rooted until the next run.
     pub fn eval_str(&mut self, src: &str) -> Result<Word, String> {
+        self.eval_named("<input>", src)
+    }
+
+    /// Read, resolve and run each form in turn. Returns the last value, which
+    /// stays rooted until the next run. `name` is what traces call this text.
+    ///
+    /// On failure the error's first line is the message; any further lines
+    /// are a stack trace.
+    pub fn eval_named(&mut self, name: &str, src: &str) -> Result<Word, String> {
+        self.begin_source(name);
         let mut reader = Reader::new(src);
         let mut last = Word::NIL;
-        while let Some(datum) = reader.next(self)? {
-            let code = self.resolve_top(datum)?;
-            last = self.run(code)?;
+        loop {
+            let datum = reader.next(self);
+            let code = datum.and_then(|d| d.map(|d| self.resolve_top(d)).transpose());
+            self.datum_lines.clear();
+            match code? {
+                Some(code) => last = self.run(code)?,
+                None => return Ok(last),
+            }
         }
-        Ok(last)
     }
 
     pub fn run(&mut self, code: Word) -> Result<Word, String> {
@@ -319,8 +348,9 @@ impl Vm {
         self.heap.collect(registers.into_iter().chain(self.globals.iter().copied()));
         // If a collection frees little, the next one is close behind. Grow
         // so the collector's work stays proportional to allocation.
-        if !self.gc_stress && self.heap.free_count() < self.heap.capacity() / 4 {
-            self.heap.grow(self.heap.capacity() / 2);
+        let capacity = self.heap.dynamic_capacity();
+        if !self.gc_stress && self.heap.free_count() < capacity / 4 {
+            self.heap.grow(capacity / 2);
         }
     }
 
@@ -352,22 +382,23 @@ impl Vm {
         let rest = self.heap.get(expr, 1);
         match head.as_imm(SUB_OP) {
             Some(OP_QUOTE) => self.ret(self.heap.get(rest, 0)),
-            Some(OP_IF) => {
-                self.push_frame(K_IF, &[self.heap.get(rest, 1), env]);
+            // Each frame's first field is the code cell of the expression
+            // it is waiting on. Besides driving evaluation, that is what a
+            // stack trace reads to say where the frame is.
+            Some(OP_IF) | Some(OP_DO) | Some(OP_LET) => {
+                // DO always has at least two forms: the resolver unwraps
+                // shorter ones.
+                let kind = match head.as_imm(SUB_OP) {
+                    Some(OP_IF) => K_IF,
+                    Some(OP_DO) => K_SEQ,
+                    _ => K_LET,
+                };
+                self.push_frame(kind, &[rest, env]);
                 self.eval(self.heap.get(rest, 0), env);
             }
             Some(OP_LAMBDA) => {
                 let closure = self.heap.alloc(CLOSURE, expr, env);
                 self.ret(closure);
-            }
-            Some(OP_DO) => {
-                // Always at least two forms: the resolver unwraps shorter ones.
-                self.push_frame(K_SEQ, &[self.heap.get(rest, 1), env]);
-                self.eval(self.heap.get(rest, 0), env);
-            }
-            Some(OP_LET) => {
-                self.push_frame(K_LET, &[self.nth(rest, 1), env]);
-                self.eval(self.heap.get(rest, 0), env);
             }
             Some(OP_DEFINE) => {
                 self.push_frame(K_DEF, &[self.heap.get(rest, 0)]);
@@ -377,7 +408,7 @@ impl Vm {
             None => {
                 // A call. The callee is evaluated first; UNBOUND marks that
                 // it has not arrived yet.
-                self.push_frame(K_ARGS, &[rest, Word::NIL, Word::UNBOUND, env]);
+                self.push_frame(K_ARGS, &[expr, Word::NIL, Word::UNBOUND, env]);
                 self.eval(head, env);
             }
         }
@@ -401,25 +432,25 @@ impl Vm {
         }
         match self.heap.kind(self.k) {
             K_IF => {
-                let branches = self.heap.get(self.field(0), 0);
+                let test = self.heap.get(self.field(0), 0);
                 let env = self.heap.get(self.field(1), 0);
                 self.pop_frame(2);
-                let branch = self.nth(branches, if value.truthy() { 0 } else { 1 });
+                let branch = self.nth(test, if value.truthy() { 1 } else { 2 });
                 self.eval(branch, env);
             }
             K_SEQ => {
-                let remaining = self.heap.get(self.field(0), 0);
+                let finished = self.heap.get(self.field(0), 0);
                 let env = self.heap.get(self.field(1), 0);
-                let more = self.heap.get(remaining, 1);
-                if more == Word::NIL {
+                let next = self.heap.get(finished, 1);
+                if self.heap.get(next, 1) == Word::NIL {
                     self.pop_frame(2); // the last form is in tail position
                 } else {
-                    self.heap.set(self.field(0), 0, more);
+                    self.heap.set(self.field(0), 0, next);
                 }
-                self.eval(self.heap.get(remaining, 0), env);
+                self.eval(self.heap.get(next, 0), env);
             }
             K_LET => {
-                let body = self.heap.get(self.field(0), 0);
+                let body = self.nth(self.heap.get(self.field(0), 0), 1);
                 let env = self.heap.get(self.field(1), 0);
                 self.pop_frame(2);
                 let env = self.cons(value, env);
@@ -432,13 +463,14 @@ impl Vm {
                 self.ret(Word::sym(self.global_syms[g]));
             }
             K_ARGS => {
-                let (pending_c, acc_c, callee_c, env_c) = (self.field(0), self.field(1), self.field(2), self.field(3));
-                let pending = self.heap.get(pending_c, 0);
+                let (at_c, acc_c, callee_c, env_c) = (self.field(0), self.field(1), self.field(2), self.field(3));
+                let at = self.heap.get(at_c, 0);
+                let next = self.heap.get(at, 1);
                 if self.heap.get(callee_c, 0) == Word::UNBOUND {
                     // The value is the callee. A closure's arguments build
                     // its environment in place; a builtin's build a list.
                     let acc = if self.heap.is(value, CLOSURE) {
-                        self.closure_env(value, self.list_len(pending))?
+                        self.closure_env(value, self.list_len(next))?
                     } else if value.as_imm(SUB_BUILTIN).is_some() {
                         Word::NIL
                     } else {
@@ -450,14 +482,18 @@ impl Vm {
                     let acc = self.cons(value, self.heap.get(acc_c, 0));
                     self.heap.set(acc_c, 0, acc);
                 }
-                if pending == Word::NIL {
+                if next == Word::NIL {
                     let callee = self.heap.get(callee_c, 0);
                     let acc = self.heap.get(acc_c, 0);
                     self.pop_frame(4); // so every call is a tail call
+                    // The frame is gone, so if a builtin fails this is the
+                    // only record of where it was called from.
+                    self.fault_site = at;
                     self.apply(callee, acc)?;
+                    self.fault_site = Word::NIL;
                 } else {
-                    self.heap.set(pending_c, 0, self.heap.get(pending, 1));
-                    self.eval(self.heap.get(pending, 0), self.heap.get(env_c, 0));
+                    self.heap.set(at_c, 0, next);
+                    self.eval(self.heap.get(next, 0), self.heap.get(env_c, 0));
                 }
             }
             _ => return Err(Fault::Fatal("corrupt continuation".into())),
@@ -548,8 +584,10 @@ impl Vm {
     /// (perform payload): detach the current segment as a continuation and
     /// call the nearest handler with it, in the segment below.
     pub(crate) fn perform(&mut self, payload: Word) -> Step<()> {
+        let site = std::mem::replace(&mut self.fault_site, Word::NIL);
         if self.m == Word::NIL {
-            return Err(Fault::Fatal(format!("unhandled: {}", self.show(payload))));
+            let trace = self.trace(site, self.k, Word::NIL);
+            return Err(Fault::Fatal(format!("unhandled: {}{}", self.show(payload), trace.join(""))));
         }
         let entry = self.heap.get(self.m, 0);
         let below = self.heap.get(self.m, 1);

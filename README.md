@@ -99,6 +99,33 @@ Differences from ts-slight worth knowing:
 - Errors raised by the machine (`unbound`, `not-a-pair`, `arity`, ...) are
   delivered as `(perform '(error kind irritant))`, so a handler catches them
   and may even resume with a replacement value.
+- `(trace k)` gives the stack of a continuation that has not been resumed,
+  as a list of strings, innermost first.
+
+## Stack traces
+
+An error nobody handles ends the run with a trace:
+
+```
+$ slight examples/trace.slight
+ada: 95
+examples/trace.slight: unhandled: (error not-a-number "eighty")
+    in fold/l (Prelude:19)
+    in average (examples/trace.slight:4)
+    in report (examples/trace.slight:7)
+    in report-all (examples/trace.slight:13)
+```
+
+Each line is a call still waiting for an answer, innermost first. Repeated
+entries are collapsed (`in count (t:4) x50000`), and a long trace is cut
+after 24 lines.
+
+A tail call is not waiting for anything, so it has no entry: in the trace
+above `sum` is missing because it tail-calls `fold/l`. That is the price of
+tail calls running in constant space.
+
+A handler receives the continuation, not a trace, so a supervisor that wants
+to log where a process died calls `(trace k)` before dropping it.
 
 Because the handler's return value becomes the value of the `handle` (or
 `resume`) call, the handler `list` turns an effect into plain data:
@@ -142,6 +169,13 @@ frame kinds (if, sequence, let, define, call). Frames are chains of cells on
 the heap, so recursion depth is limited by memory, not by the Rust stack.
 Every call pops its frame before the body runs, so tail calls take no space.
 
+**Debug information.** Traces cost nothing while a program runs. A frame
+already holds the code cell of the expression it is waiting on, because that
+is how evaluation continues. Code is allocated with ever-increasing cell
+indices, so three small tables sorted by index turn a cell into a function,
+a file and a line: one entry per source text, one each time the line
+changes, one per lambda. For the Prelude that is about 1 KB.
+
 **Segments.** The frame chain `k` is the current segment. The meta-stack `m`
 holds the suspended segments beneath it, each with its handler. `handle`
 pushes onto `m`, `perform` pops it and wraps `k` in a continuation cell, and
@@ -168,10 +202,10 @@ Release build on x86-64 Linux, one run each:
 
 | | |
 |---|---|
-| Binary | 438 KB |
-| Resident memory at an idle REPL, Prelude loaded | 2.5 MB |
+| Binary | 444 KB |
+| Resident memory at an idle REPL, Prelude loaded | 2.6 MB |
 | Prelude | about 520 cells (under 5 KB) of permanent code |
-| `fib 25` (5.6M steps) | 0.06 s in a 1536-cell (13 KB) heap |
+| `fib 25` (5.6M steps) | 0.06 s in a 15 KB heap, Prelude included |
 | 100,000 parked processes | 10 cells (90 bytes) each |
 | 1,000,000-iteration tail loop | heap stays at or under 2048 cells (asserted in the tests) |
 | 10 MB of strings built and dropped | arena back under 64 KB (asserted in the tests) |
@@ -190,7 +224,5 @@ Release build on x86-64 Linux, one run each:
   handlers is done by hand.
 - Cloning a continuation (the explicit, pay-per-use route to multi-shot).
 - Heap shrinking, and a hard heap limit.
-- Stack traces. Frames carry no names, so errors report what failed but not
-  where.
 - `no_std`. The core uses `Vec`, `HashMap` and `String` from the standard
   library for the heap arrays and the symbol table.

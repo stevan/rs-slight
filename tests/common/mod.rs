@@ -4,7 +4,8 @@ fn run_with(src: &str, stress: bool) -> Result<String, String> {
     let mut vm = Vm::new();
     vm.gc_stress = stress;
     vm.out = Box::new(std::io::sink());
-    let value = vm.eval_str(src)?;
+    // keep the message, drop the stack trace
+    let value = vm.eval_str(src).map_err(|e| e.lines().next().unwrap_or("").to_string())?;
     Ok(vm.show(value))
 }
 

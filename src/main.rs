@@ -25,7 +25,7 @@ fn main() {
         let _ = std::io::stdout().flush();
         for line in stdin.lock().lines() {
             let Ok(line) = line else { break };
-            match vm.eval_str(&line) {
+            match vm.eval_named("<repl>", &line) {
                 Ok(value) => println!("{}", vm.show(value)),
                 Err(message) => println!("error: {message}"),
             }
@@ -42,7 +42,7 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        if let Err(message) = vm.eval_str(&source) {
+        if let Err(message) = vm.eval_named(file, &source) {
             eprintln!("{file}: {message}");
             failed = true;
             break;
@@ -53,13 +53,14 @@ fn main() {
         vm.collect();
         let heap = &vm.heap;
         eprintln!(
-            "steps {}  collections {}  heap {} cells + {} text bytes ({} KB)  live {} cells",
+            "steps {}  collections {}  heap {} cells + {} text bytes ({} KB)  live {} cells  debug tables {} bytes",
             vm.steps,
             heap.collections,
             heap.capacity(),
             heap.text_bytes(),
             heap.bytes() / 1024,
             heap.capacity() - heap.free_count(),
+            vm.debug_bytes(),
         );
     }
     if failed {

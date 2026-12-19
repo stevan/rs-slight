@@ -8,11 +8,29 @@ use crate::word::Word;
 pub struct Reader<'a> {
     src: &'a [u8],
     pos: usize,
+    // line number of `counted`, kept so each lookup only scans forward
+    counted: usize,
+    line: u32,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(src: &'a str) -> Reader<'a> {
-        Reader { src: src.as_bytes(), pos: 0 }
+        Reader { src: src.as_bytes(), pos: 0, counted: 0, line: 1 }
+    }
+
+    fn line_here(&mut self) -> u32 {
+        self.line += self.src[self.counted..self.pos].iter().filter(|&&b| b == b'\n').count() as u32;
+        self.counted = self.pos;
+        self.line
+    }
+
+    /// Build a list and remember the line it started on, for the resolver.
+    fn located(&mut self, vm: &mut Vm, line: u32, items: &[Word]) -> Word {
+        let list = vm.list(PAIR, items);
+        if list != Word::NIL {
+            vm.datum_lines.insert(list.index() as u32, line);
+        }
+        list
     }
 
     fn skip_space(&mut self) {
@@ -43,6 +61,7 @@ impl<'a> Reader<'a> {
         let Some(&c) = self.src.get(self.pos) else {
             return Err("unexpected end of input".into());
         };
+        let line = self.line_here();
         match c {
             b'(' => {
                 self.pos += 1;
@@ -58,14 +77,14 @@ impl<'a> Reader<'a> {
                         Some(_) => items.push(self.form(vm)?),
                     }
                 }
-                Ok(vm.list(PAIR, &items))
+                Ok(self.located(vm, line, &items))
             }
             b')' => Err(format!("unexpected ')' at byte {}", self.pos)),
             b'\'' => {
                 self.pos += 1;
                 let quoted = self.form(vm)?;
                 let quote = Word::sym(vm.special.quote);
-                Ok(vm.list(PAIR, &[quote, quoted]))
+                Ok(self.located(vm, line, &[quote, quoted]))
             }
             b'"' => self.string(vm),
             b':' => {
@@ -73,7 +92,7 @@ impl<'a> Reader<'a> {
                 self.pos += 1;
                 let name = self.atom(vm)?;
                 let quote = Word::sym(vm.special.quote);
-                Ok(vm.list(PAIR, &[quote, name]))
+                Ok(self.located(vm, line, &[quote, name]))
             }
             _ => self.atom(vm),
         }

@@ -1,0 +1,19 @@
+;; What an uncaught error looks like.
+
+(defun average (xs)
+    (/ (sum xs) (length xs)))
+
+(defun report (name scores)
+    (let mean (average scores))
+    (print name ": " mean)
+    mean)
+
+(defun report-all (table)
+    (when (not (nil? table))
+        (report (car (car table)) (cadr (car table)))
+        (report-all (cdr table))))
+
+(report-all (list
+    (list "ada"   (list 90 95 100))
+    (list "brian" (list 70 "eighty" 90))
+    (list "carol" (list 85 85 85))))

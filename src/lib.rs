@@ -7,8 +7,10 @@
 //!   resolver  data -> code (names become positions, forms become opcodes)
 //!   machine   the evaluator: two states, five frame kinds, segmented stack
 //!   builtins  primitives, including handle / perform / resume
+//!   debug     source positions and stack traces
 
 pub mod builtins;
+pub mod debug;
 pub mod heap;
 pub mod machine;
 pub mod printer;

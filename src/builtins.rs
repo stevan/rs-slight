@@ -51,7 +51,7 @@ builtins! {
     Print "print" ANY; Pprint "pprint" 1; AstToStr "ast->str" 1; Gensym "gensym" 0;
     Apply "apply" 2; Raise "raise" 1;
     // control
-    Handle "handle" 2; Perform "perform" 1; Resume "resume" 2;
+    Handle "handle" 2; Perform "perform" 1; Resume "resume" 2; Trace "trace" 1;
 }
 
 impl Vm {
@@ -353,6 +353,20 @@ impl Vm {
             B::Handle => return self.handle(x, y),
             B::Perform => return self.perform(x),
             B::Resume => return self.resume(x, y),
+            B::Trace => {
+                // The frames of a continuation that has not been resumed,
+                // innermost first, as a list of strings.
+                if !self.heap.is(x, CONT) {
+                    return self.raise("not-a-continuation", x);
+                }
+                let frames = self.heap.get(x, 0);
+                if frames == Word::UNBOUND {
+                    return self.raise("dead-continuation", x);
+                }
+                let lines = self.trace_lines(Word::NIL, frames, Word::NIL);
+                let items: Vec<Word> = lines.iter().map(|l| self.heap.alloc_str(l)).collect();
+                self.list(PAIR, &items)
+            }
         };
         self.ret(value);
         Ok(())

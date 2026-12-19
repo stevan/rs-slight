@@ -23,6 +23,9 @@
 //!   (and a b ...), (or a b ...)   -> LET a, then IF on it
 //!
 //! Code is allocated permanent: the collector neither frees nor scans it.
+//!
+//! The resolver also fills in the debug tables (see debug.rs): which source
+//! line each stretch of code came from, and which function it belongs to.
 
 use crate::heap::{FLOAT, PAIR, STR};
 use crate::machine::Vm;
@@ -40,6 +43,9 @@ pub const LAMBDA_REST: i32 = 2;
 
 /// A scope entry no source symbol can match: a temporary made by sugar.
 const HIDDEN: u32 = u32::MAX;
+
+/// The trace label of a lambda with no name.
+pub const ANONYMOUS: u32 = u32::MAX;
 
 type Res = Result<Word, String>;
 
@@ -65,11 +71,28 @@ impl Vm {
         Ok(out)
     }
 
+    /// A code list, all on the current line.
     fn code(&mut self, items: &[Word]) -> Word {
+        self.note_line(self.cur_line);
         self.list(PAIR, items)
     }
 
+    fn line_of(&self, datum: Word) -> u32 {
+        match datum.is_cell().then(|| self.datum_lines.get(&(datum.index() as u32))) {
+            Some(Some(&line)) => line,
+            _ => self.cur_line,
+        }
+    }
+
     fn resolve(&mut self, d: Word, scope: &mut Vec<u32>, top: bool) -> Res {
+        let outer = self.cur_line;
+        self.cur_line = self.line_of(d);
+        let r = self.resolve_form(d, scope, top);
+        self.cur_line = outer;
+        r
+    }
+
+    fn resolve_form(&mut self, d: Word, scope: &mut Vec<u32>, top: bool) -> Res {
         if let Some(s) = d.as_imm(SUB_SYM) {
             return Ok(match scope.iter().rposition(|&x| x == s) {
                 Some(pos) => Word::var((scope.len() - 1 - pos) as u32),
@@ -109,10 +132,10 @@ impl Vm {
                     }
                     return match items[1].as_imm(SUB_SYM) {
                         Some(name) if items.len() >= 4 => {
-                            self.resolve_lambda(Some(name), items[2], &items[3..], scope)
+                            self.resolve_lambda(Some(name), name, items[2], &items[3..], scope)
                         }
                         Some(_) => bad(self, "lambda expects ([name] (params) body ...)"),
-                        None => self.resolve_lambda(None, items[1], &items[2..], scope),
+                        None => self.resolve_lambda(None, ANONYMOUS, items[1], &items[2..], scope),
                     };
                 }
                 if s == sp.when {
@@ -164,7 +187,7 @@ impl Vm {
                             return bad(self, "defun expects (defun name (params) body ...)");
                         }
                         // Recursion goes through the global table, so no self slot.
-                        self.resolve_lambda(None, items[2], &items[3..], scope)?
+                        self.resolve_lambda(None, name, items[2], &items[3..], scope)?
                     };
                     let g = Word::global(self.global_id(name));
                     return Ok(self.code(&[Word::op(OP_DEFINE), g, value]));
@@ -188,6 +211,14 @@ impl Vm {
             return Err(format!("clause is not a list: {}", self.show(clause)));
         }
         let items = self.items(clause)?;
+        let outer = self.cur_line;
+        self.cur_line = self.line_of(clause);
+        let r = self.resolve_clause(&items, rest, eq, scope);
+        self.cur_line = outer;
+        r
+    }
+
+    fn resolve_clause(&mut self, items: &[Word], rest: &[Word], eq: Option<Word>, scope: &mut Vec<u32>) -> Res {
         let mut test = self.resolve(items[0], scope, false)?;
         if let Some(eq) = eq {
             // A literal boolean is the test itself: (#true default ...)
@@ -222,7 +253,17 @@ impl Vm {
     /// Arguments are consed on in order at call time, so the last parameter
     /// is VAR(0). A final parameter written `...name` takes the remaining
     /// arguments as a list.
-    fn resolve_lambda(&mut self, name: Option<u32>, params: Word, body: &[Word], scope: &mut Vec<u32>) -> Res {
+    ///
+    /// `label` is the name traces show for it.
+    fn resolve_lambda(
+        &mut self,
+        name: Option<u32>,
+        label: u32,
+        params: Word,
+        body: &[Word],
+        scope: &mut Vec<u32>,
+    ) -> Res {
+        let first_cell = self.heap.perm_mark();
         let params = self.items(params)?;
         let outer = scope.len();
         if let Some(n) = name {
@@ -250,12 +291,18 @@ impl Vm {
         let body = self.resolve_seq(body, scope, false);
         scope.truncate(outer);
         let nfixed = Word::int(nfixed as i32).unwrap();
-        Ok(self.code(&[Word::op(OP_LAMBDA), nfixed, Word::int(flags).unwrap(), body?]))
+        let node = self.code(&[Word::op(OP_LAMBDA), nfixed, Word::int(flags).unwrap(), body?]);
+        self.functions.push((first_cell, self.heap.perm_mark(), label));
+        Ok(node)
     }
 
+    /// Each form of a sequence keeps its own line, so a frame waiting in
+    /// the middle of a body reports the statement it is waiting on.
     fn resolve_seq(&mut self, forms: &[Word], scope: &mut Vec<u32>, top: bool) -> Res {
         let mut out = Vec::new();
+        let mut lines = Vec::new();
         for (i, &form) in forms.iter().enumerate() {
+            lines.push(self.line_of(form));
             if let Some((name, value)) = self.as_let(form, scope)? {
                 let value = self.resolve(value, scope, false)?;
                 scope.push(name);
@@ -265,7 +312,10 @@ impl Vm {
                     self.resolve_seq(&forms[i + 1..], scope, false)
                 };
                 scope.pop();
+                let outer = self.cur_line;
+                self.cur_line = self.line_of(form);
                 out.push(self.code(&[Word::op(OP_LET), value, body?]));
+                self.cur_line = outer;
                 break;
             }
             out.push(self.resolve(form, scope, top)?);
@@ -274,8 +324,13 @@ impl Vm {
             0 => Word::NIL,
             1 => out[0],
             _ => {
-                out.insert(0, Word::op(OP_DO));
-                self.code(&out)
+                let mut list = Word::NIL;
+                for (&item, &line) in out.iter().zip(&lines).rev() {
+                    self.note_line(line);
+                    list = self.heap.alloc(PAIR, item, list);
+                }
+                self.note_line(self.cur_line);
+                self.heap.alloc(PAIR, Word::op(OP_DO), list)
             }
         })
     }

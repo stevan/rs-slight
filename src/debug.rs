@@ -1,0 +1,147 @@
+//! Source positions and stack traces.
+//!
+//! Nothing here costs anything while a program runs. A frame already holds
+//! the code cell of the expression it is waiting on, because that is how
+//! evaluation continues. Code cells are allocated with ever-increasing
+//! indices, so three small tables, each sorted by cell index, are enough to
+//! turn a cell into "function f, file x, line n":
+//!
+//!   sources    (first cell, name)       one entry per text evaluated
+//!   lines      (first cell, line)       one entry each time the line changes
+//!   functions  (first, end, name)       one entry per lambda
+//!
+//! Lambdas nest, and an inner one is finished (and recorded) before the one
+//! around it, so the first range that contains a cell is the innermost.
+//!
+//! A tail call leaves no frame, so a trace shows the calls that are still
+//! waiting for an answer, not every call that was made.
+
+use crate::heap::*;
+use crate::machine::Vm;
+use crate::resolver::ANONYMOUS;
+use crate::word::Word;
+
+/// A trace longer than this is cut, keeping the innermost entries.
+const MAX_LINES: usize = 24;
+
+impl Vm {
+    pub(crate) fn begin_source(&mut self, name: &str) {
+        if self.sources.last().is_none_or(|(_, last)| last != name) {
+            self.sources.push((self.heap.perm_mark(), name.to_string()));
+        }
+        self.noted_line = u32::MAX; // line numbers start over
+    }
+
+    /// Code allocated from here on is from `line`.
+    pub(crate) fn note_line(&mut self, line: u32) {
+        if line != self.noted_line {
+            self.lines.push((self.heap.perm_mark(), line));
+            self.noted_line = line;
+        }
+    }
+
+    /// "f (file:line)" for a code cell.
+    fn describe(&self, code: Word) -> String {
+        let cell = code.index() as u32;
+        let function = self
+            .functions
+            .iter()
+            .find(|&&(first, end, _)| first <= cell && cell < end)
+            .map_or("top level", |&(_, _, name)| {
+                if name == ANONYMOUS {
+                    "lambda"
+                } else {
+                    &self.symbols[name as usize]
+                }
+            });
+        let before = |table_cell: u32| table_cell <= cell;
+        let source = match self.sources.partition_point(|(c, _)| before(*c)) {
+            0 => "?",
+            i => &self.sources[i - 1].1,
+        };
+        let line = match self.lines.partition_point(|(c, _)| before(*c)) {
+            0 => 0,
+            i => self.lines[i - 1].1,
+        };
+        format!("{function} ({source}:{line})")
+    }
+
+    /// One description per waiting frame, innermost first, with runs of
+    /// identical entries collapsed. `site` is a call with no frame of its
+    /// own (a builtin being applied); `k` and `m` are the frames to walk.
+    pub(crate) fn trace_lines(&self, site: Word, k: Word, m: Word) -> Vec<String> {
+        let mut entries: Vec<(String, usize)> = Vec::new();
+        // The frame that made the failing call is often still waiting on
+        // the same line; say it once.
+        if site != Word::NIL {
+            entries.push((self.describe(site), 0));
+        }
+        let (mut frame, mut meta) = (k, m);
+        let mut above: Option<(String, Word)> = None;
+        loop {
+            while frame != Word::NIL {
+                let (cells, env_field) = match self.heap.kind(frame) {
+                    K_ARGS => (4, 3),
+                    K_DEF => (1, 0),
+                    _ => (2, 1),
+                };
+                let code = self.heap.get(frame, 0);
+                let mut env = Word::NIL;
+                for i in 0..cells {
+                    if i == env_field {
+                        env = self.heap.get(frame, 0);
+                    }
+                    frame = self.heap.get(frame, 1);
+                }
+                if cells == 1 || !code.is_cell() {
+                    continue;
+                }
+                let text = self.describe(code);
+                // Two frames at one place with one environment are the same
+                // activation (a statement and the call inside it, say), not
+                // two calls.
+                let same_activation = above.as_ref().is_some_and(|(t, e)| *t == text && *e == env);
+                above = Some((text.clone(), env));
+                if same_activation {
+                    continue;
+                }
+                match entries.last_mut() {
+                    Some((last, count)) if *last == text => *count += 1,
+                    _ => entries.push((text, 1)),
+                }
+            }
+            if meta == Word::NIL {
+                break;
+            }
+            // carry on into the segment below
+            frame = self.heap.get(self.heap.get(meta, 0), 1);
+            meta = self.heap.get(meta, 1);
+            above = None;
+        }
+        let total = entries.len();
+        let mut lines: Vec<String> = entries
+            .into_iter()
+            .take(MAX_LINES)
+            .map(|(text, count)| if count > 1 { format!("{text} x{count}") } else { text })
+            .collect();
+        if total > MAX_LINES {
+            lines.push(format!("... {} more", total - MAX_LINES));
+        }
+        lines
+    }
+
+    /// The trace as text to append to an error message.
+    pub(crate) fn trace(&self, site: Word, k: Word, m: Word) -> Vec<String> {
+        self.trace_lines(site, k, m)
+            .into_iter()
+            .map(|l| if l.starts_with("...") { format!("\n    {l}") } else { format!("\n    in {l}") })
+            .collect()
+    }
+
+    /// Bytes held by the debug tables.
+    pub fn debug_bytes(&self) -> usize {
+        self.lines.len() * 8
+            + self.functions.len() * 12
+            + self.sources.iter().map(|(_, name)| 4 + name.len()).sum::<usize>()
+    }
+}
