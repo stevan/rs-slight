@@ -7,6 +7,7 @@ fn main() {
     let mut stats = false;
     let mut stress = false;
     let mut prelude = true;
+    let mut profile = false;
     let mut files = Vec::new();
     let mut script_args = Vec::new();
     let mut rest = false;
@@ -20,6 +21,7 @@ fn main() {
             "--stats" => stats = true,
             "--gc-stress" => stress = true,
             "--no-prelude" => prelude = false,
+            "--profile" => profile = true,
             _ => files.push(arg),
         }
     }
@@ -33,6 +35,9 @@ fn main() {
         default_hook(info);
     }));
     vm.set_argv(&script_args);
+    if profile {
+        vm.profile = Some(Default::default());
+    }
 
     let mut failed = false;
     if files.is_empty() {
@@ -70,9 +75,26 @@ fn main() {
         }
     }
 
+    if let Some(counts) = vm.profile.take() {
+        let total: u64 = counts.values().sum();
+        let mut rows: Vec<_> = counts.into_iter().collect();
+        rows.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        eprintln!("steps by function ({total} in all):");
+        for (name, n) in rows.iter().take(25) {
+            eprintln!("  {:5.1}%  {:>12}  {}", *n as f64 * 100.0 / total as f64, n, name);
+        }
+    }
     if stats {
+        let (collections, collect_time, marked) = (vm.heap.collections, vm.heap.collect_time, vm.heap.cells_marked);
         vm.collect();
         let heap = &vm.heap;
+        eprintln!(
+            "collector: {} runs, {:.2} s, {} cells marked in all, peak live {} cells",
+            collections,
+            collect_time.as_secs_f64(),
+            marked,
+            heap.peak_live,
+        );
         eprintln!(
             "steps {}  collections {}  heap {} cells + {} text bytes ({} KB)  live {} cells  debug tables {} bytes",
             vm.steps,

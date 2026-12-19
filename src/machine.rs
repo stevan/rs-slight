@@ -82,6 +82,9 @@ pub struct Vm {
     /// Collect before every step. Slow; flushes out rooting mistakes.
     pub gc_stress: bool,
     pub steps: u64,
+    /// When set, counts machine steps by the function whose code is being
+    /// evaluated. Slow; for finding out where a program spends its steps.
+    pub profile: Option<HashMap<String, u64>>,
     pub out: Box<dyn Write>,
     pub(crate) rng: u64,
     pub(crate) gensyms: u32,
@@ -136,6 +139,7 @@ impl Vm {
             m: Word::NIL,
             gc_stress: false,
             steps: 0,
+            profile: None,
             out: Box::new(std::io::stdout()),
             rng: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -315,6 +319,13 @@ impl Vm {
         self.e = Word::NIL;
     }
 
+    pub(crate) fn returning_now(&self) -> bool {
+        self.returning
+    }
+    pub(crate) fn current(&self) -> Word {
+        self.c
+    }
+
     /// Continue by evaluating resolved code at top level.
     pub(crate) fn eval_code(&mut self, code: Word) {
         self.eval(code, Word::NIL);
@@ -417,6 +428,9 @@ impl Vm {
                 self.m = Word::NIL;
                 self.ret(Word::NIL);
                 return Err(format!("interrupted{}", trace.join("")));
+            }
+            if self.profile.is_some() {
+                self.profile_step();
             }
             let result = if self.returning { self.step_return() } else { self.step_eval() };
             match result {

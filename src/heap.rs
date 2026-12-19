@@ -53,6 +53,10 @@ pub struct Heap {
     /// While set, allocations are permanent (used by the resolver for code).
     pub perm: bool,
     pub collections: u64,
+    /// Time spent collecting, and the most cells ever found live.
+    pub collect_time: std::time::Duration,
+    pub peak_live: usize,
+    pub cells_marked: u64,
 }
 
 impl Heap {
@@ -71,6 +75,9 @@ impl Heap {
             perm_cells: 0,
             perm: false,
             collections: 0,
+            collect_time: std::time::Duration::ZERO,
+            peak_live: 0,
+            cells_marked: 0,
         };
         h.grow(initial_cells);
         h
@@ -204,6 +211,7 @@ impl Heap {
 
     pub fn collect(&mut self, roots: impl Iterator<Item = Word>) {
         self.collections += 1;
+        let started = std::time::Instant::now();
         for r in roots {
             self.mark(r);
         }
@@ -229,6 +237,10 @@ impl Heap {
                 self.free_count += 1;
             }
         }
+        let live = self.cells.len() - self.perm_cells - self.free_count;
+        self.peak_live = self.peak_live.max(live);
+        self.cells_marked += live as u64;
+        self.collect_time += started.elapsed();
     }
 
     /// Slide live strings to the front of the arena. Runs after marking and

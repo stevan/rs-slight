@@ -138,6 +138,30 @@ impl Vm {
             .collect()
     }
 
+    /// Charge this step to a function: the one whose code is being
+    /// evaluated, or for a value being returned, the one whose frame is
+    /// about to receive it.
+    pub(crate) fn profile_step(&mut self) {
+        let code = if !self.returning_now() && self.current().is_cell() && self.heap.kind(self.current()) == PAIR {
+            self.current()
+        } else if self.k != Word::NIL && self.heap.kind(self.k) != K_DEF {
+            self.heap.get(self.k, 0)
+        } else {
+            Word::NIL
+        };
+        let name = if code.is_cell() {
+            let cell = code.index() as u32;
+            match self.functions.iter().find(|&&(first, end, _)| first <= cell && cell < end) {
+                Some(&(_, _, name)) if name != ANONYMOUS => self.symbols[name as usize].clone(),
+                Some(_) => "(lambda)".to_string(),
+                None => "(top level)".to_string(),
+            }
+        } else {
+            "(other)".to_string()
+        };
+        *self.profile.as_mut().unwrap().entry(name).or_insert(0) += 1;
+    }
+
     /// Bytes held by the debug tables.
     pub fn debug_bytes(&self) -> usize {
         self.lines.len() * 8

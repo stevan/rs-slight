@@ -27,7 +27,8 @@ cargo test
 ```
 
 Flags: `--stats` prints heap figures on exit, `--gc-stress` collects before
-every step, `--no-prelude` starts without the standard library. Anything
+every step, `--no-prelude` starts without the standard library, and
+`--profile` counts machine steps by function (slowly) and prints the table. Anything
 after `--` is given to the program as the list `@ARGV`.
 
 ## The language
