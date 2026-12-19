@@ -1,0 +1,218 @@
+;; A small text editor.
+;;
+;;   slight examples/editor.slight -- path/to/file
+;;
+;;   arrows, home, end, page-up, page-down    move
+;;   enter, backspace, delete                 edit
+;;   ctrl-s                                   save
+;;   ctrl-e                                   evaluate the current line as Slight
+;;   ctrl-q                                   quit
+;;
+;; The document is a zipper: the lines above the cursor, nearest first; the
+;; line the cursor is on; and the lines below. Every edit happens at the
+;; split, so typing costs the same on line 5 as on line 50,000, and nothing
+;; is ever changed in place: each key press makes a new editor state that
+;; shares almost everything with the last.
+;;
+;; The state is the arguments of (editor ...):
+;;
+;;   path    file being edited, or ()
+;;   size    (cols rows) of the screen
+;;   above   lines before the cursor line, nearest first
+;;   line    the line the cursor is on
+;;   below   lines after it
+;;   row     how many lines are above
+;;   col     the column the cursor wants; it shows at (min col length)
+;;   top     the first line on screen
+;;   msg     what the message line says
+;;   dirty   whether there are unsaved changes
+
+(define gutter 6)
+
+(defun text-rows (size) (- (cadr size) 2))
+(defun text-cols (size) (- (car size) gutter))
+
+;; -----------------------------------------------------------------------------
+;; Moving through the zipper
+;; -----------------------------------------------------------------------------
+
+;; Step n lines down (or up, if n is negative), stopping at either end.
+;; Gives (above line below row).
+(defun travel (n above line below row)
+    (cond
+        ((and (> n 0) (not (nil? below)))
+            (travel (dec n) (cons line above) (car below) (cdr below) (inc row)))
+        ((and (< n 0) (not (nil? above)))
+            (travel (inc n) (cdr above) (car above) (cons line below) (dec row)))
+        (#true (list above line below row))))
+
+;; The first line to show, so that `row` is on screen.
+(defun scroll (top row size)
+    (cond
+        ((< row top)                       row)
+        ((>= row (+ top (text-rows size))) (inc (- row (text-rows size))))
+        (#true                             top)))
+
+;; -----------------------------------------------------------------------------
+;; Drawing
+;; -----------------------------------------------------------------------------
+
+;; The last part of a path.
+(defun file-name (path)
+    (substring path (inc (last-index-of path "/")) (str-len path)))
+
+;; The n nearest lines above, back in reading order.
+(defun nearest (n above acc)
+    (if (or (== n 0) (nil? above)) acc
+        (nearest (dec n) (cdr above) (cons (car above) acc))))
+
+(defun draw-lines (lines number screen-row shift size)
+    (when (< screen-row (text-rows size))
+        (if (nil? lines)
+            (tty/put 0 screen-row "~" '(dim))
+            (do
+                (tty/put 0 screen-row (format-num number 4) '(dim))
+                (tty/put gutter screen-row
+                    (substring (car lines) shift (+ shift (text-cols size))))))
+        (draw-lines (if (nil? lines) () (cdr lines)) (inc number) (inc screen-row) shift size)))
+
+(defun draw (path size above line below row col top msg dirty)
+    (let cols  (car size))
+    (let rows  (cadr size))
+    (let at    (min col (str-len line)))
+    ;; a long line slides left to keep the cursor in view
+    (let shift (max 0 (inc (- at (text-cols size)))))
+    (tty/clear)
+    (draw-lines (nearest (- row top) above (cons line below)) (inc top) 0 shift size)
+    (tty/put 0 (- rows 2) (str-repeat " " cols) '(reverse))
+    (let where (concat " line " (inc row) ", column " (inc at) " "))
+    (let name  (concat (if (nil? path) "[no name]" (file-name path)) (if dirty " [modified]" "")))
+    (tty/put 1 (- rows 2) (substring name 0 (dec (- cols (str-len where)))) '(reverse bold))
+    (tty/put (- cols (str-len where)) (- rows 2) where '(reverse))
+    (tty/put 1 (- rows 1) msg)
+    (tty/cursor (+ gutter (- at shift)) (- row top))
+    (tty/flush))
+
+;; -----------------------------------------------------------------------------
+;; Files
+;; -----------------------------------------------------------------------------
+
+;; The lines of a file. A final newline ends the last line; it does not
+;; start an empty one.
+(defun split-lines (text)
+    (let lines (str-split text "\n"))
+    (cond
+        ((nil? lines)                  (list ""))
+        ((ends-with text "\n")         (take (dec (length lines)) lines))
+        (#true                         lines)))
+
+(defun all-lines (above line below)
+    (append (reverse above) (cons line below)))
+
+(defun save (path above line below)
+    (if (nil? path)
+        "no file name: start the editor with one to save"
+        (try
+            (lambda ()
+                (let lines (all-lines above line below))
+                (spew path (concat (str-join "\n" lines) "\n"))
+                (concat "wrote " (length lines) " lines to " path))
+            (lambda (e) (concat "could not save: " (caddr e))))))
+
+(defun evaluate (line)
+    (try
+        (lambda () (concat ">>> " (ast->str (eval (parse line)))))
+        (lambda (e) (concat "!!! " (ast->str (cdr e))))))
+
+;; -----------------------------------------------------------------------------
+;; The editor
+;; -----------------------------------------------------------------------------
+
+(defun editor (path size above line below row col top msg dirty)
+    (draw path size above line below row col top msg dirty)
+    (let event (tty/read))
+    (let key   (cadr event))
+    (let at    (min col (str-len line)))
+
+    ;; to another line, n away
+    (defun go (n)
+        (let moved (travel n above line below row))
+        (editor path size (car moved) (cadr moved) (caddr moved) (cadr (cddr moved))
+            col (scroll top (cadr (cddr moved)) size) "" dirty))
+
+    ;; to another column of this line
+    (defun column (c)
+        (editor path size above line below row c top "" dirty))
+
+    ;; a change to this line only
+    (defun rewrite (text c)
+        (editor path size above text below row c top "" #true))
+
+    (cond
+        ((eq? (car event) :resize)
+            (editor path (cdr event) above line below row col
+                (scroll top row (cdr event)) msg dirty))
+
+        ((member? :ctrl (cddr event))
+            (case key
+                ("q" :quit)
+                ("s" (let report (save path above line below))
+                     (editor path size above line below row col top report
+                        (and dirty (not (starts-with report "wrote")))))
+                ("e" (editor path size above line below row col top (evaluate line) dirty))
+                (#true (editor path size above line below row col top msg dirty))))
+
+        ((str? key)
+            (rewrite (str-splice-at line at key) (inc at)))
+
+        (#true
+            (case key
+                (:up        (go -1))
+                (:down      (go 1))
+                (:page-up   (go (- 0 (text-rows size))))
+                (:page-down (go (text-rows size)))
+                (:left      (column (max 0 (dec at))))
+                (:right     (column (min (str-len line) (inc at))))
+                (:home      (column 0))
+                (:end       (column (str-len line)))
+
+                (:enter
+                    (editor path size
+                        (cons (substring line 0 at) above)
+                        (substring line at (str-len line))
+                        below (inc row) 0 (scroll top (inc row) size) "" #true))
+
+                (:backspace
+                    (cond
+                        ((> at 0)     (rewrite (str-splice-at line at ()) (dec at)))
+                        ((nil? above) (column 0))
+                        ;; at the start of a line: join it to the one above
+                        (#true
+                            (editor path size (cdr above) (~ (car above) line) below
+                                (dec row) (str-len (car above)) (scroll top (dec row) size) "" #true))))
+
+                (:delete
+                    (cond
+                        ((< at (str-len line)) (rewrite (str-splice-at line (inc at) ()) at))
+                        ((nil? below)          (column at))
+                        ;; at the end of a line: join the one below to it
+                        (#true
+                            (editor path size above (~ line (car below)) (cdr below)
+                                row at top "" #true))))
+
+                (:tab   (rewrite (str-splice-at line at "    ") (+ at 4)))
+                ;; a key that means nothing here
+                (#true  (editor path size above line below row col top msg dirty))))))
+
+(defun start (path)
+    (let loaded
+        (if (nil? path)
+            (list "" "a new, unnamed buffer")
+            (try
+                (lambda () (let text (slurp path)) (list text (concat "read " path)))
+                (lambda (e) (list "" (concat path " is a new file"))))))
+    (let lines (split-lines (car loaded)))
+    (tty/with (lambda ()
+        (editor path (tty/size) () (car lines) (cdr lines) 0 0 0 (cadr loaded) #false))))
+
+(run (lambda () (start (if (nil? @ARGV) () (car @ARGV)))))

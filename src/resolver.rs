@@ -13,7 +13,9 @@
 //!
 //! `(let x v)` binds x for the rest of the enclosing sequence, so
 //! `(do a (let x v) b c)` becomes `(DO a (LET v (DO b c)))`. Environments
-//! are never mutated.
+//! are never mutated. A `defun` that is not at top level is the same thing
+//! with a named lambda as the value: a local function that can call itself
+//! and sees the bindings before it.
 //!
 //! Sugar is rewritten here and never reaches the machine:
 //!
@@ -44,6 +46,12 @@ pub const LAMBDA_REST: i32 = 2;
 
 /// A scope entry no source symbol can match: a temporary made by sugar.
 const HIDDEN: u32 = u32::MAX;
+
+/// What a binding form binds its name to.
+enum Bound {
+    Value(Word),
+    Function(Word, Vec<Word>),
+}
 
 /// The trace label of a lambda with no name.
 pub const ANONYMOUS: u32 = u32::MAX;
@@ -178,9 +186,13 @@ impl Vm {
                 if s == sp.let_ {
                     return self.resolve_seq(&[d], scope, false);
                 }
+                if s == sp.defun && !top {
+                    // a local function: bound like a let, for the rest of the sequence
+                    return self.resolve_seq(&[d], scope, false);
+                }
                 if s == sp.define || s == sp.defun {
                     if !top {
-                        return bad(self, "definitions are only allowed at top level");
+                        return bad(self, "define is only allowed at top level");
                     }
                     let name = items.get(1).and_then(|n| n.as_imm(SUB_SYM));
                     let (Some(name), true) = (name, items.len() >= 3) else {
@@ -312,8 +324,18 @@ impl Vm {
         let mut lines = Vec::new();
         for (i, &form) in forms.iter().enumerate() {
             lines.push(self.line_of(form));
-            if let Some((name, value)) = self.as_let(form, scope)? {
-                let value = self.resolve(value, scope, false)?;
+            if let Some((name, value)) = self.as_binding(form, scope, top)? {
+                let value = match value {
+                    Bound::Value(datum) => self.resolve(datum, scope, false)?,
+                    // named, so that it can call itself
+                    Bound::Function(params, body) => {
+                        let outer = self.cur_line;
+                        self.cur_line = self.line_of(form);
+                        let lambda = self.resolve_lambda(Some(name), name, params, &body, scope);
+                        self.cur_line = outer;
+                        lambda?
+                    }
+                };
                 scope.push(name);
                 let body = if i + 1 == forms.len() {
                     Ok(Word::var(0))
@@ -344,18 +366,28 @@ impl Vm {
         })
     }
 
-    fn as_let(&self, form: Word, scope: &[u32]) -> Result<Option<(u32, Word)>, String> {
+    /// Is this form a binding for the rest of its sequence? That is
+    /// `(let name value)` anywhere, or `(defun name (params) body ...)`
+    /// anywhere but top level, where defun makes a global instead.
+    fn as_binding(&self, form: Word, scope: &[u32], top: bool) -> Result<Option<(u32, Bound)>, String> {
         if !self.heap.is(form, PAIR) {
             return Ok(None);
         }
-        match self.heap.get(form, 0).as_imm(SUB_SYM) {
-            Some(s) if s == self.special.let_ && !scope.contains(&s) => {}
+        let head = match self.heap.get(form, 0).as_imm(SUB_SYM) {
+            Some(s) if !scope.contains(&s) => s,
             _ => return Ok(None),
+        };
+        let is_let = head == self.special.let_;
+        if !is_let && !(head == self.special.defun && !top) {
+            return Ok(None);
         }
         let items = self.items(form)?;
-        match (items.len(), items.get(1).and_then(|n| n.as_imm(SUB_SYM))) {
-            (3, Some(name)) => Ok(Some((name, items[2]))),
-            _ => Err(format!("let expects (let name value): {}", self.show(form))),
+        let name = items.get(1).and_then(|n| n.as_imm(SUB_SYM));
+        match (is_let, items.len(), name) {
+            (true, 3, Some(name)) => Ok(Some((name, Bound::Value(items[2])))),
+            (true, _, _) => Err(format!("let expects (let name value): {}", self.show(form))),
+            (false, n, Some(name)) if n >= 4 => Ok(Some((name, Bound::Function(items[2], items[3..].to_vec())))),
+            (false, _, _) => Err(format!("defun expects (defun name (params) body ...): {}", self.show(form))),
         }
     }
 

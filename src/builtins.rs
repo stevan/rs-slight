@@ -56,7 +56,7 @@ builtins! {
     Now "now" 0; Localtime "localtime" 0;
     // utilities
     Print "print" ANY; Pprint "pprint" 1; AstToStr "ast->str" 1; Gensym "gensym" 0;
-    Apply "apply" 2; Raise "raise" 1;
+    Apply "apply" 2; Raise "raise" 1; Parse "parse" 1; Eval "eval" 1;
     // control
     Handle "handle" 2; Perform "perform" 1; Resume "resume" 2; Trace "trace" 1;
 }
@@ -465,6 +465,39 @@ impl Vm {
             B::Apply => {
                 let args = self.want_list(y)?;
                 return self.apply_values(x, &args);
+            }
+            B::Parse => {
+                // The first form in a string, as data; () if there is none.
+                let text = self.want_str(x)?;
+                let datum = crate::reader::Reader::new(&text).next(self);
+                self.datum_lines.clear();
+                match datum {
+                    Ok(datum) => datum.unwrap_or(Word::NIL),
+                    Err(message) => {
+                        let message = self.heap.alloc_str(&message);
+                        return self.raise("syntax", message);
+                    }
+                }
+            }
+            B::Eval => {
+                // Evaluate data as a top-level form, so it may define things.
+                // The code this makes is permanent: it is never reclaimed.
+                let current = self.sources.last().map(|(_, name)| name.clone());
+                self.begin_source("<eval>");
+                let code = self.resolve_top(x);
+                if let Some(name) = current {
+                    self.begin_source(&name);
+                }
+                match code {
+                    Ok(code) => {
+                        self.eval_code(code);
+                        return Ok(());
+                    }
+                    Err(message) => {
+                        let message = self.heap.alloc_str(&message);
+                        return self.raise("syntax", message);
+                    }
+                }
             }
             B::Raise => {
                 let kind = Word::sym(self.intern("raised"));

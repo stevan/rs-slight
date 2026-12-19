@@ -315,6 +315,11 @@ impl Vm {
         self.e = Word::NIL;
     }
 
+    /// Continue by evaluating resolved code at top level.
+    pub(crate) fn eval_code(&mut self, code: Word) {
+        self.eval(code, Word::NIL);
+    }
+
     fn eval(&mut self, expr: Word, env: Word) {
         self.returning = false;
         self.c = expr;

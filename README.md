@@ -19,6 +19,7 @@ cargo run --release -- examples/ring.slight -- 1000 100
 cargo run --release -- examples/io.slight
 cargo run --release -- examples/keys.slight
 cargo run --release -- examples/widgets.slight
+cargo run --release -- examples/editor.slight -- some-file.txt
 cargo run --release -- --stats examples/fib.slight
 cargo run --release -- lib/Test.slight tests/slight/strings.slight
 cargo run --release                 # a line-at-a-time REPL
@@ -40,7 +41,8 @@ after `--` is given to the program as the list `@ARGV`.
 | `(lambda (a b ...rest) body ...)` | extra arguments arrive as a list |
 | `(do e1 e2 ...)` | sequence |
 | `(let x value)` | binds `x` for the rest of the enclosing sequence |
-| `(define name value)`, `(defun name (params) body ...)` | top level only |
+| `(define name value)` | a global; top level only |
+| `(defun name (params) body ...)` | at top level, a global function; inside a body, a local one that can call itself |
 | `(when test body ...)` | sugar for `if` with no else |
 | `(cond (test body ...) ...)` | first true test wins |
 | `(case topic (value body ...) ... (#true default ...))` | compares with `eq?` |
@@ -81,6 +83,9 @@ integer overflow becomes a float instead of an error.
   `dict-put` gives a new dictionary that shares all but one path with the old
 - Utilities: `print` (any number of arguments, strings shown raw), `pprint`,
   `ast->str`, `gensym`, `apply`, `raise`
+- Code as data: `(parse string)` gives the first form in a string;
+  `(eval datum)` evaluates data as a top-level form, so it can define and
+  redefine globals while a program runs
 - Control: `handle perform resume`
 
 **Prelude** (`lib/Prelude.slight`, written in the language): `try error? inc
@@ -254,6 +259,19 @@ named key is a symbol.
 
 `examples/keys.slight` is a fuller version, with a clock ticking in a third
 process.
+
+### A text editor
+
+`examples/editor.slight` is a working editor in about 200 lines: it loads
+and saves files, scrolls in both directions, and evaluates the line under
+the cursor as Slight with ctrl-e.
+
+The document is a zipper: the lines above the cursor, the current line, and
+the lines below. Every edit happens at the split, so a key press costs the
+same anywhere in the file, and each one makes a new editor state that shares
+nearly everything with the last. On a 50,000-line, 3.3 MB file a character
+typed takes about 5,000 machine steps, most of them redrawing the screen,
+and the whole program peaks at 20 MB resident.
 
 How it fits together:
 
@@ -444,7 +462,9 @@ the room the collector keeps free.
 
 ## Not here yet
 
-- Macros, `eval` and `slight/parse`.
+- Macros.
+- Reclaiming code. What `eval` compiles is permanent, like all code, so a
+  program that evaluates fresh text forever grows.
 - Styled runs of text within a line, layout helpers, charts, scrollbars.
 - Mouse events. Sockets. Reading a file in pieces.
 - I/O outside `run`: top-level code is not a process, so it cannot `sleep`.

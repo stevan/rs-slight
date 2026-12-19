@@ -96,6 +96,7 @@ fn uncaught_errors_end_the_run() {
     assert_eq!(run("(5 5)"), Err("unhandled: (error not-callable 5)".into()));
     assert!(run("((lambda (x) x))").unwrap_err().starts_with("unhandled: (error arity"));
     assert!(run("(lambda (x) (define y 1))").unwrap_err().contains("top level"));
+    assert!(run("(lambda (x) (defun y))").unwrap_err().contains("defun expects"));
     assert!(run("(+ 1").unwrap_err().contains("unclosed"));
 }
 
