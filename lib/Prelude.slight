@@ -10,6 +10,23 @@
         (dotimes (+ start 1) end f)))
 
 ;; -----------------------------------------------------------------------------
+;; Errors
+;; -----------------------------------------------------------------------------
+
+;; An error payload is (error kind irritant).
+(defun error? (x) (and (cons? x) (eq? (car x) :error)))
+
+;; (try thunk on-error) gives thunk's value, or (on-error payload) if it
+;; raises. Effects that are not errors are passed on to the handler outside,
+;; so a try around (recv) or (join pid) does not get in the scheduler's way.
+(defun try (thunk on-error)
+    (handle thunk
+        (lambda (eff k)
+            (if (error? eff)
+                (on-error eff)
+                (resume k (perform eff))))))
+
+;; -----------------------------------------------------------------------------
 ;; Folds
 ;; -----------------------------------------------------------------------------
 

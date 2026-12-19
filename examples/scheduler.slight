@@ -1,3 +1,5 @@
+;; A minimal scheduler, to show the idea. The real one is lib/Process.slight.
+;;
 ;; A round-robin scheduler with no mutation: the run queue and the log are
 ;; arguments of the loop. Each queue entry is a thunk that runs a process
 ;; until its next effect and returns that effect as (payload k), or (done).

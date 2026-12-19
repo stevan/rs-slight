@@ -5,12 +5,14 @@ designed to stay small. It is the continuation-based core of
 [ts-slight](https://github.com/stevan/ts-slight), rebuilt in Rust with no
 dependencies.
 
-The language has no built-in processes, scheduler or exceptions. It has three
+The machine has no built-in processes, scheduler or exceptions. It has three
 control primitives, and those other things are written in the language on top
-of them (see `examples/`).
+of them: `try` is five lines of the Prelude, and the process scheduler is
+`lib/Process.slight`.
 
 ```
-cargo run --release -- examples/scheduler.slight
+cargo run --release -- examples/ping-pong.slight
+cargo run --release -- examples/ring.slight -- 1000 100
 cargo run --release -- --stats examples/fib.slight
 cargo run --release -- lib/Test.slight tests/slight/strings.slight
 cargo run --release                 # a line-at-a-time REPL
@@ -18,7 +20,8 @@ cargo test
 ```
 
 Flags: `--stats` prints heap figures on exit, `--gc-stress` collects before
-every step, `--no-prelude` starts without the standard library.
+every step, `--no-prelude` starts without the standard library. Anything
+after `--` is given to the program as the list `@ARGV`.
 
 ## The language
 
@@ -36,8 +39,9 @@ every step, `--no-prelude` starts without the standard library.
 | `(cond (test body ...) ...)` | first true test wins |
 | `(case topic (value body ...) ... (#true default ...))` | compares with `eq?` |
 | `(and a b ...)`, `(or a b ...)` | short-circuit; give the deciding value |
+| `(fork body ...)` | `(spawn (lambda () body ...))` |
 
-The last four are rewritten by the resolver into `if` and `let`; the machine
+The last five are rewritten by the resolver into `if` and `let`; the machine
 never sees them.
 
 **Values.** Numbers, strings, symbols, booleans (`#true`, `#false`), `()`,
@@ -66,12 +70,15 @@ integer overflow becomes a float instead of an error.
 - Predicates: `nil? atom? list? cons? sym? str? num? bool? literal? lambda?
   builtin? callable? true? false? not type-of`
 - Lists: `cons car cdr cadr cddr caddr head tail list`
+- Dictionaries: `dict-get dict-put dict-del dict-has? dict-keys`. Immutable
+  maps keyed by integers, symbols or booleans; `()` is the empty one, and
+  `dict-put` gives a new dictionary that shares all but one path with the old
 - Utilities: `print` (any number of arguments, strings shown raw), `pprint`,
   `ast->str`, `gensym`, `apply`, `raise`
 - Control: `handle perform resume`
 
-**Prelude** (`lib/Prelude.slight`, written in the language): `inc dec dotimes
-fold/l fold/r length reverse append concat-list sum product map grep filter
+**Prelude** (`lib/Prelude.slight`, written in the language): `try error? inc
+dec dotimes fold/l fold/r length reverse append concat-list sum product map grep filter
 skip take nth find member? range assoc lookup`.
 
 **Tests** (`lib/Test.slight`): `run-tests`, `ok`, `is`, `diag`, producing TAP.
@@ -101,6 +108,63 @@ Differences from ts-slight worth knowing:
   and may even resume with a replacement value.
 - `(trace k)` gives the stack of a continuation that has not been resumed,
   as a list of strings, innermost first.
+
+## Processes
+
+`lib/Process.slight` is an Erlang-style process library written in the
+language. Nothing in the machine knows about it.
+
+| Call | Meaning |
+|---|---|
+| `(run thunk)` | run `thunk` as process 1, with everything it spawns; gives its value |
+| `(spawn thunk)`, `(fork body ...)` | start a process; gives its pid |
+| `(self)`, `(parent)` | this process's pid, and its parent's |
+| `(send pid msg)` | put a message in a mailbox; never blocks |
+| `(recv)` | take the next message, waiting if there is none |
+| `(yield)` | let the other runnable processes go first |
+| `(join pid)` | wait for a process; gives its value or raises its error |
+| `(kill pid)` | end a process, which may be the caller |
+
+```
+(defun counter (n)
+    (let msg (recv))
+    (case (car msg)
+        (:add  (counter (+ n (cadr msg))))
+        (:get  (send (cadr msg) n) (counter n))
+        (:stop n)))
+
+(run (lambda ()
+    (let c (fork (counter 0)))
+    (send c (list :add 5))
+    (send c (list :get (self)))
+    (print (recv))                  ; 5
+    (send c (list :stop))
+    (join c)))                      ; 5
+```
+
+How it behaves:
+
+- **Scheduling is cooperative.** A process runs until it performs an
+  effect. `send`, `recv` and `yield` each give the other processes a turn,
+  so processes that communicate share time fairly; one that loops without
+  doing any of these holds everything up.
+- **State lives in the loop.** There is no mutation, so a process keeps its
+  state in the arguments of its own recursion, as `counter` does.
+- **Errors.** An uncaught error ends the process. Whoever joins it has the
+  error raised in turn; if nobody is waiting, the process prints the error
+  and its stack trace. An error in process 1 is raised by `run`.
+- **Results.** A finished process's result goes to whoever is joining it.
+  If nobody is, its parent holds it until the parent joins or exits, so a
+  result can be collected once, and only a parent can collect it late.
+- **Ending.** `run` returns when nothing is left to run. Processes still
+  waiting in `recv` are dropped if process 1 has finished; if process 1 is
+  itself stuck, `run` raises `(error deadlock pids)`.
+- **Other effects pass through.** An effect the scheduler does not know is
+  performed again outside `run`, and the answer is handed back.
+
+The scheduler is a loop that carries a run queue and a process table as
+arguments. Running a process until its next effect is an ordinary call,
+`(resume k value)`, that returns `(effect k)`.
 
 ## Stack traces
 
@@ -202,26 +266,41 @@ Release build on x86-64 Linux, one run each:
 
 | | |
 |---|---|
-| Binary | 444 KB |
+| Binary | 464 KB |
 | Resident memory at an idle REPL, Prelude loaded | 2.6 MB |
-| Prelude | about 520 cells (under 5 KB) of permanent code |
+| Prelude and process library | about 2,400 cells (21 KB) of permanent code |
 | `fib 25` (5.6M steps) | 0.06 s in a 15 KB heap, Prelude included |
-| 100,000 parked processes | 10 cells (90 bytes) each |
+| 100,000 parked continuations | 10 cells (90 bytes) each |
 | 1,000,000-iteration tail loop | heap stays at or under 2048 cells (asserted in the tests) |
 | 10 MB of strings built and dropped | arena back under 64 KB (asserted in the tests) |
+
+The ring benchmark (`examples/ring.slight`) against the same program in
+ts-slight, whose scheduler is TypeScript inside the interpreter:
+
+| Actors, pings | Messages | rs-slight | ts-slight |
+|---|---|---|---|
+| 1,000, 100 | 100,000 | 1.7 s, 3 MB | 1.4 s, 142 MB |
+| 10,000, 100 | 1,000,000 | 16.6 s | 12.1 s, 223 MB |
+| 100,000, 10 | 1,000,000 | 30.3 s, 47 MB | 17.3 s, 902 MB |
+
+Memory is peak resident. Message passing is 1.2 to 1.75 times slower here,
+because every scheduling decision is interpreted: about 760 machine steps
+per message. A process in the ring costs roughly 450 bytes of heap, counting
+the room the collector keeps free.
 
 ## Not here yet
 
 - Macros, `eval` and `slight/parse`.
 - I/O beyond `print`: files, the terminal, timers, anything asynchronous.
-- Processes as a library (`fork`, `send`, `recv`, `join`, `kill`). The
-  pieces are there; see `examples/scheduler.slight`.
+- Selective receive, links and monitors, timeouts.
 - Small strings stored inside the cell. A one-character string currently
   costs 14 bytes.
 - Preemption. A scheduler written in the language is cooperative; preempting
   would mean the host forcing a `perform` after a step budget.
-- Tagged effects. With one untagged `perform`, forwarding through several
-  handlers is done by hand.
+- Tagged effects. `perform` goes to the nearest handler, so a handler that
+  only wants some effects must pass the rest on by hand, as `try` does. Each
+  such handler between a process and the scheduler adds a hop to every
+  `send` and `recv`.
 - Cloning a continuation (the explicit, pay-per-use route to multi-shot).
 - Heap shrinking, and a hard heap limit.
 - `no_std`. The core uses `Vec`, `HashMap` and `String` from the standard

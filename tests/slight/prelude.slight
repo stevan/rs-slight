@@ -1,4 +1,12 @@
 (run-tests (list
+    (is (try (lambda () (car 5)) (lambda (e) e)) (list :error :not-a-pair 5) "try catches an error")
+    (is (try (lambda () 1) (lambda (e) e)) 1 "try gives the value when nothing is raised")
+    (is (try (lambda () (raise :oops)) caddr) :oops "raise")
+    (is (handle (lambda () (try (lambda () (+ 1 (perform :ask))) (lambda (e) :wrong)))
+                (lambda (eff k) (resume k 1)))
+        2 "try passes other effects outward and comes back")
+    (ok (error? (list :error :x 1)) "error?")
+    (ok (not (error? (list 1 2))) "error?, negative")
     (is (inc 1) 2 "inc")
     (is (dec 1) 0 "dec")
     (is (length (list 1 2 3)) 3 "length")

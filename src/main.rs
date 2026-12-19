@@ -7,8 +7,15 @@ fn main() {
     let mut stress = false;
     let mut prelude = true;
     let mut files = Vec::new();
+    let mut script_args = Vec::new();
+    let mut rest = false;
     for arg in std::env::args().skip(1) {
+        if rest {
+            script_args.push(arg);
+            continue;
+        }
         match arg.as_str() {
+            "--" => rest = true,
             "--stats" => stats = true,
             "--gc-stress" => stress = true,
             "--no-prelude" => prelude = false,
@@ -17,6 +24,7 @@ fn main() {
     }
     let mut vm = if prelude { Vm::with_prelude() } else { Vm::new() };
     vm.gc_stress = stress;
+    vm.set_argv(&script_args);
 
     let mut failed = false;
     if files.is_empty() {

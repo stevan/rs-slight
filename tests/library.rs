@@ -63,6 +63,59 @@ fn language() {
 }
 
 #[test]
+fn process() {
+    check("process", false);
+}
+
+#[test]
+fn a_process_that_dies_unobserved_reports_itself() {
+    let capture = Capture::default();
+    let mut vm = Vm::with_prelude();
+    vm.out = Box::new(capture.clone());
+    let v = vm
+        .eval_named(
+            "t",
+            "(defun worker (x)
+               (+ 1 (car x)))
+             (run (lambda () (fork (worker 5)) (yield) :main-carries-on))",
+        )
+        .unwrap();
+    assert_eq!(vm.show(v), "main-carries-on");
+    let output = String::from_utf8(capture.0.borrow().clone()).unwrap();
+    assert_eq!(output, "process 2 died: (error not-a-pair 5)\n    in worker (t:2)\n");
+}
+
+#[test]
+fn processes_survive_the_collector() {
+    // A ring of processes passing a token, collecting before every step.
+    let mut vm = Vm::with_prelude();
+    vm.gc_stress = true;
+    let v = vm
+        .eval_str(
+            "(defun node (next) (let n (recv)) (send next (+ n 1)) (node next))
+             (defun ring (n next) (if (== n 0) next (ring (dec n) (fork (node next)))))
+             (run (lambda () (send (ring 5 (self)) 0) (recv)))",
+        )
+        .unwrap();
+    assert_eq!(vm.show(v), "5");
+}
+
+#[test]
+fn finished_processes_leave_nothing_behind() {
+    // 20,000 children spawned and joined in turn: the heap must not grow
+    // with the number of processes that have ever existed.
+    let mut vm = Vm::with_prelude();
+    let v = vm
+        .eval_str(
+            "(defun churn (n acc) (if (== n 0) acc (churn (dec n) (+ acc (join (fork 1))))))
+             (run (lambda () (churn 20000 0)))",
+        )
+        .unwrap();
+    assert_eq!(vm.show(v), "20000");
+    assert!(vm.heap.capacity() < 8192, "heap grew to {} cells", vm.heap.capacity());
+}
+
+#[test]
 fn prelude() {
     check("prelude", false);
 }

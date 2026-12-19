@@ -21,6 +21,7 @@
 //!   (cond (test body ...) ...)    -> nested IFs
 //!   (case topic (value body ...)) -> LET topic, then IFs on (eq? topic value)
 //!   (and a b ...), (or a b ...)   -> LET a, then IF on it
+//!   (fork body ...)               -> (spawn (lambda () body ...))
 //!
 //! Code is allocated permanent: the collector neither frees nor scans it.
 //!
@@ -159,6 +160,14 @@ impl Vm {
                     let chain = self.resolve_clauses(&items[2..], Some(eq), scope);
                     scope.pop();
                     return Ok(self.code(&[Word::op(OP_LET), topic, chain?]));
+                }
+                if s == sp.fork {
+                    if items.len() < 2 {
+                        return bad(self, "fork expects (fork body ...)");
+                    }
+                    let spawn = Word::global(self.global_id(sp.spawn));
+                    let thunk = self.resolve_lambda(None, sp.fork, Word::NIL, &items[1..], scope)?;
+                    return Ok(self.code(&[spawn, thunk]));
                 }
                 if s == sp.and || s == sp.or {
                     return self.resolve_logic(s == sp.and, &items[1..], scope);

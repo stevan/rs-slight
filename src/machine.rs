@@ -30,6 +30,7 @@ use crate::word::*;
 const RESERVE: usize = 32;
 
 pub const PRELUDE: &str = include_str!("../lib/Prelude.slight");
+pub const PROCESS: &str = include_str!("../lib/Process.slight");
 
 pub enum Fault {
     /// An error raised by the machine: delivered as a `perform`.
@@ -53,6 +54,8 @@ pub struct Special {
     pub case: u32,
     pub and: u32,
     pub or: u32,
+    pub fork: u32,
+    pub spawn: u32,
     pub eq: u32,
     pub error: u32,
 }
@@ -112,6 +115,8 @@ impl Vm {
                 case: 0,
                 and: 0,
                 or: 0,
+                fork: 0,
+                spawn: 0,
                 eq: 0,
                 error: 0,
             },
@@ -148,6 +153,8 @@ impl Vm {
             case: vm.intern("case"),
             and: vm.intern("and"),
             or: vm.intern("or"),
+            fork: vm.intern("fork"),
+            spawn: vm.intern("spawn"),
             eq: vm.intern("eq?"),
             error: vm.intern("error"),
         };
@@ -163,7 +170,21 @@ impl Vm {
     pub fn with_prelude() -> Vm {
         let mut vm = Vm::new();
         vm.eval_named("Prelude", PRELUDE).expect("the prelude loads");
+        vm.eval_named("Process", PROCESS).expect("the process library loads");
         vm
+    }
+
+    /// Bind `@ARGV` to the arguments, numbers where they look like numbers.
+    pub fn set_argv(&mut self, args: &[String]) {
+        let items: Vec<Word> = args
+            .iter()
+            .map(|a| match a.parse::<f64>() {
+                Ok(n) => self.number(n),
+                Err(_) => self.heap.alloc_str(a),
+            })
+            .collect();
+        let list = self.list(PAIR, &items);
+        self.define_global("@ARGV", list);
     }
 
     pub fn define_global(&mut self, name: &str, value: Word) {

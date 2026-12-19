@@ -25,6 +25,7 @@ pub const K_DEF: u8 = 8; // fields: global
 pub const K_ARGS: u8 = 9; // fields: pending exprs, acc, callee, env
 pub const FLOAT: u8 = 10; // the two halves of an f64; not references
 pub const STR: u8 = 11; // (arena offset . byte length); not references
+pub const DICT: u8 = 12; // (value-or-UNBOUND . kids); kids is () or an EXT (zero . one)
 
 const KIND_MASK: u8 = 0x0f;
 const PERM: u8 = 0x40; // resolved code: never collected, never traversed

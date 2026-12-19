@@ -1,7 +1,7 @@
 //! Values back to text.
 
 use crate::builtins::BUILTINS;
-use crate::heap::{CLOSURE, CONT, FLOAT, PAIR, STR};
+use crate::heap::{CLOSURE, CONT, DICT, FLOAT, PAIR, STR};
 use crate::machine::Vm;
 use crate::word::*;
 
@@ -82,6 +82,7 @@ impl Vm {
                 }
                 CLOSURE => out.push_str("#<lambda>"),
                 CONT => out.push_str("#<continuation>"),
+                DICT => out.push_str("#<dict>"),
                 _ => out.push_str("#<frame>"),
             }
         }

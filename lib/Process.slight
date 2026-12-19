@@ -1,0 +1,261 @@
+;; Processes, written on top of handle / perform / resume.
+;;
+;;   (run thunk)        run thunk as process 1, and everything it spawns
+;;   (spawn thunk)      start a process; gives its pid
+;;   (fork body ...)    sugar for (spawn (lambda () body ...))
+;;   (self) (parent)    this process's pid, and its parent's
+;;   (send pid msg)     put msg in a mailbox; never blocks; gives msg
+;;   (recv)             take the next message, waiting for one if need be
+;;   (yield)            let the other runnable processes go first
+;;   (join pid)         wait for a process to finish; gives its result, or
+;;                      raises its error here
+;;   (kill pid)         end a process; joining it raises (error killed pid)
+;;
+;; A process is a continuation. Each of the calls above performs an effect;
+;; the scheduler is the handler. Because the handler is `list`, running a
+;; process until its next effect is an ordinary call that returns
+;; (effect k), so the scheduler is a plain loop. Nothing is mutated: the run
+;; queue and the process table are arguments of that loop.
+;;
+;; Scheduling is cooperative. A process runs until it performs an effect;
+;; send, recv and yield all let other processes take a turn.
+
+(defun spawn  (thunk)   (perform (list :proc/spawn thunk)))
+(defun self   ()        (perform '(proc/self)))
+(defun parent ()        (perform '(proc/parent)))
+(defun send   (pid msg) (perform (list :proc/send pid msg)))
+(defun recv   ()        (perform '(proc/recv)))
+(defun yield  ()        (perform '(proc/yield)))
+(defun kill   (pid)     (perform (list :proc/kill pid)))
+
+(defun join (pid)
+    (let result (perform (list :proc/join pid)))
+    (if (eq? (car result) :ok)
+        (cadr result)
+        (perform (cadr result))))
+
+;; -----------------------------------------------------------------------------
+;; A queue is () or (front . back): take from front, add to back.
+;; -----------------------------------------------------------------------------
+
+(defun proc/rev (xs acc)
+    (if (nil? xs) acc (proc/rev (cdr xs) (cons (car xs) acc))))
+
+(defun proc/push (q x)
+    (if (nil? q)
+        (cons (list x) ())
+        (cons (car q) (cons x (cdr q)))))
+
+(defun proc/rest (q)
+    (let front (cdr (car q)))
+    (cond
+        ((not (nil? front)) (cons front (cdr q)))
+        ((nil? (cdr q))     ())
+        (#true              (cons (proc/rev (cdr q) ()) ()))))
+
+;; -----------------------------------------------------------------------------
+;; The process table is a dict from pid to a record:
+;;
+;;   (mailbox receiver parent joiners zombies)
+;;
+;;   mailbox    queue of messages not yet received
+;;   receiver   the continuation, while the process waits in (recv)
+;;   parent     pid of the process that spawned it
+;;   joiners    list of (pid . continuation) waiting in (join) on this one
+;;   zombies    dict of finished children nobody has joined: pid -> result
+;;
+;; A pid is alive exactly while it has a record. The fields that change
+;; most come first, so the common updates rebuild one or two cells.
+;;
+;; A result is (:ok value) or (:error payload).
+;; -----------------------------------------------------------------------------
+
+(defun proc/joiners (rec) (car (cdr (cddr rec))))
+(defun proc/zombies (rec) (car (cddr (cddr rec))))
+
+;; Remove a process and pass on its result: to whoever is joining it, or
+;; failing that to its parent to hold. Gives (queue . procs).
+(defun proc/reap (pid result queue procs)
+    (let rec     (dict-get procs pid ()))
+    (let procs   (dict-del procs pid))
+    (let joiners (proc/joiners rec))
+    (let ppid    (caddr rec))
+    (let prec    (dict-get procs ppid ()))
+    (cond
+        ((not (nil? joiners))
+            (cons (proc/wake joiners result queue procs) procs))
+        ((nil? prec)
+            (cons queue procs))
+        (#true
+            (cons queue
+                (dict-put procs ppid
+                    (list (car prec) (cadr prec) (caddr prec) (proc/joiners prec)
+                          (dict-put (proc/zombies prec) pid result)))))))
+
+(defun proc/wake (joiners result queue procs)
+    (cond
+        ((nil? joiners) queue)
+        ((dict-has? procs (car (car joiners)))
+            (proc/wake (cdr joiners) result
+                (proc/push queue (list (car (car joiners)) (cdr (car joiners)) result))
+                procs))
+        (#true (proc/wake (cdr joiners) result queue procs))))
+
+;; A process that dies of an error nobody is waiting to hear about says so.
+(defun proc/report (pid payload k rec)
+    (when (nil? (proc/joiners rec))
+        (print "process " pid " died: " (ast->str payload))
+        (proc/print-trace (trace k))))
+
+;; Every process's outermost frame is the scheduler's own wrapper; leave it out.
+(defun proc/print-trace (lines)
+    (when (not (nil? (cdr lines)))
+        (print "    in " (car lines))
+        (proc/print-trace (cdr lines))))
+
+;; -----------------------------------------------------------------------------
+;; The scheduler
+;;
+;;   queue   runnable processes, each (pid k value) or (pid start thunk)
+;;   procs   the process table
+;;   next    the next pid to hand out
+;;   main    () until process 1 finishes, then its result
+;; -----------------------------------------------------------------------------
+
+(defun run (main)
+    (proc/loop
+        (proc/push () (list 1 :start main))
+        (dict-put () 1 (list () () 0 () ()))
+        2
+        ()))
+
+(defun proc/loop (queue procs next main)
+    (if (nil? queue)
+        (proc/done procs main)
+        (do
+            (let entry (car (car queue)))
+            (let queue (proc/rest queue))
+            (if (dict-has? procs (car entry))
+                (proc/event (car entry) (proc/step entry) queue procs next main)
+                ;; killed while it was waiting its turn
+                (proc/loop queue procs next main)))))
+
+;; Run one process until its next effect. Gives (effect k), or a
+;; three-element (exit value exit) when the process returns.
+(defun proc/step (entry)
+    (if (eq? (cadr entry) :start)
+        (handle (lambda () (list :exit ((caddr entry)) :exit)) list)
+        (resume (cadr entry) (caddr entry))))
+
+(defun proc/event (pid event queue procs next main)
+    (if (nil? (cddr event))
+        (proc/effect pid (car event) (cadr event) queue procs next main)
+        (proc/exit pid (list :ok (cadr event)) queue procs next main)))
+
+(defun proc/exit (pid result queue procs next main)
+    (let reaped (proc/reap pid result queue procs))
+    (proc/loop (car reaped) (cdr reaped) next (if (== pid 1) result main)))
+
+(defun proc/effect (pid eff k queue procs next main)
+    (let rec (dict-get procs pid ()))
+    (case (if (cons? eff) (car eff) ())
+        (:proc/recv
+            (if (nil? (car rec))
+                ;; nothing waiting: park until a send arrives
+                (proc/loop queue
+                    (dict-put procs pid (cons () (cons k (cddr rec))))
+                    next main)
+                (proc/loop
+                    (proc/push queue (list pid k (car (car (car rec)))))
+                    (dict-put procs pid (cons (proc/rest (car rec)) (cdr rec)))
+                    next main)))
+
+        (:proc/send
+            (let to   (cadr eff))
+            (let msg  (caddr eff))
+            (let trec (dict-get procs to ()))
+            (let queue (proc/push queue (list pid k msg)))
+            (cond
+                ;; sending to a process that is gone is not an error
+                ((nil? trec)
+                    (proc/loop queue procs next main))
+                ;; it is waiting in recv: hand the message straight over
+                ((not (nil? (cadr trec)))
+                    (proc/loop
+                        (proc/push queue (list to (cadr trec) msg))
+                        (dict-put procs to (cons (car trec) (cons () (cddr trec))))
+                        next main))
+                (#true
+                    (proc/loop queue
+                        (dict-put procs to (cons (proc/push (car trec) msg) (cdr trec)))
+                        next main))))
+
+        (:proc/yield
+            (proc/loop (proc/push queue (list pid k ())) procs next main))
+
+        (:proc/spawn
+            (proc/event pid (resume k next)
+                (proc/push queue (list next :start (cadr eff)))
+                (dict-put procs next (list () () pid () ()))
+                (+ next 1) main))
+
+        (:proc/self
+            (proc/event pid (resume k pid) queue procs next main))
+
+        (:proc/parent
+            (proc/event pid (resume k (caddr rec)) queue procs next main))
+
+        (:proc/join
+            (let to   (cadr eff))
+            (let trec (dict-get procs to ()))
+            (let held (dict-get (proc/zombies rec) to ()))
+            (cond
+                ;; still running: wait with the other joiners
+                ((not (nil? trec))
+                    (proc/loop queue
+                        (dict-put procs to
+                            (list (car trec) (cadr trec) (caddr trec)
+                                  (cons (cons pid k) (proc/joiners trec))
+                                  (proc/zombies trec)))
+                        next main))
+                ;; a finished child of ours: collect its result
+                ((not (nil? held))
+                    (proc/loop
+                        (proc/push queue (list pid k held))
+                        (dict-put procs pid
+                            (list (car rec) (cadr rec) (caddr rec) (proc/joiners rec)
+                                  (dict-del (proc/zombies rec) to)))
+                        next main))
+                (#true
+                    (proc/event pid
+                        (resume k (list :error (list :error :no-process to)))
+                        queue procs next main))))
+
+        (:proc/kill
+            (let to (cadr eff))
+            (if (dict-has? procs to)
+                (do
+                    (let result (list :error (list :error :killed to)))
+                    (let reaped (proc/reap to result queue procs))
+                    (let main   (if (== to 1) result main))
+                    (if (== to pid)
+                        (proc/loop (car reaped) (cdr reaped) next main)
+                        (proc/loop (proc/push (car reaped) (list pid k to)) (cdr reaped) next main)))
+                (proc/loop (proc/push queue (list pid k to)) procs next main)))
+
+        ;; an error nothing inside the process handled: the process dies
+        (:error
+            (proc/report pid eff k rec)
+            (proc/exit pid (list :error eff) queue procs next main))
+
+        ;; not ours: pass it to whatever handler is outside (run ...)
+        (#true
+            (proc/event pid (resume k (perform eff)) queue procs next main))))
+
+;; Nothing left to run. Processes still waiting when the main one has
+;; finished are dropped; if the main one is among them, that is a deadlock.
+(defun proc/done (procs main)
+    (cond
+        ((nil? main)           (perform (list :error :deadlock (dict-keys procs))))
+        ((eq? (car main) :ok)  (cadr main))
+        (#true                 (perform (cadr main)))))

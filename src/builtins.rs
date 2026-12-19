@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::io::Write;
 
-use crate::heap::{CLOSURE, CONT, FLOAT, PAIR, STR};
+use crate::heap::{CLOSURE, CONT, DICT, EXT, FLOAT, PAIR, STR};
 use crate::machine::{Fault, Step, Vm};
 use crate::word::*;
 
@@ -47,6 +47,9 @@ builtins! {
     // pairs and lists
     Cons "cons" 2; Car "car" 1; Cdr "cdr" 1; Head "head" 1; Tail "tail" 1;
     Cadr "cadr" 1; Cddr "cddr" 1; Caddr "caddr" 1; List "list" ANY;
+    // dictionaries: immutable maps from integers, symbols or booleans
+    DictGet "dict-get" 3; DictPut "dict-put" 3; DictDel "dict-del" 2;
+    DictHas "dict-has?" 2; DictKeys "dict-keys" 1;
     // utilities
     Print "print" ANY; Pprint "pprint" 1; AstToStr "ast->str" 1; Gensym "gensym" 0;
     Apply "apply" 2; Raise "raise" 1;
@@ -297,6 +300,7 @@ impl Vm {
                         STR => "str",
                         CLOSURE => "lambda",
                         CONT => "continuation",
+                        DICT => "dict",
                         _ => "unknown",
                     }
                 };
@@ -321,6 +325,33 @@ impl Vm {
                 self.want_pair(rest, 0)?
             }
             B::List => unreachable!(),
+
+            B::DictGet => {
+                let key = self.want_key(x, y)?;
+                match self.dict_find(x, key) {
+                    Word::UNBOUND => z,
+                    found => found,
+                }
+            }
+            B::DictHas => {
+                let key = self.want_key(x, y)?;
+                Word::bool(self.dict_find(x, key) != Word::UNBOUND)
+            }
+            B::DictPut => {
+                let key = self.want_key(x, y)?;
+                self.dict_put(x, key, z)
+            }
+            B::DictDel => {
+                let key = self.want_key(x, y)?;
+                self.dict_del(x, key)
+            }
+            B::DictKeys => {
+                self.want_key(x, Word::NIL)?;
+                let mut keys = Vec::new();
+                self.dict_keys(x, 0, 0, &mut keys);
+                keys.sort_by_key(|w| w.0);
+                self.list(PAIR, &keys)
+            }
 
             B::Print => {
                 let text: String = many.iter().map(|&w| self.display(w)).collect();
@@ -431,6 +462,105 @@ impl Vm {
             p = self.heap.get(p, 1);
         }
         Ok(out)
+    }
+
+    // -- dictionaries --------------------------------------------------------
+    //
+    // A persistent binary trie over the bits of the key word, low bit first.
+    // The empty dictionary is (). A node is a DICT cell (value . kids), where
+    // value is UNBOUND if no key ends here and kids is () or an EXT cell
+    // (zero-branch . one-branch). An update copies the path to the key, at
+    // most 32 nodes, and shares everything else with the old dictionary.
+
+    /// Check the dictionary and key arguments; return the key's bits.
+    fn want_key(&mut self, dict: Word, key: Word) -> Step<u32> {
+        if dict != Word::NIL && !self.heap.is(dict, DICT) {
+            return self.raise("not-a-dict", dict);
+        }
+        if key.is_cell() {
+            return self.raise("not-a-key", key);
+        }
+        Ok(key.0)
+    }
+
+    fn dict_find(&self, mut node: Word, mut key: u32) -> Word {
+        while node != Word::NIL {
+            if key == 0 {
+                return self.heap.get(node, 0);
+            }
+            let kids = self.heap.get(node, 1);
+            if kids == Word::NIL {
+                break;
+            }
+            node = self.heap.get(kids, (key & 1) as usize);
+            key >>= 1;
+        }
+        Word::UNBOUND
+    }
+
+    fn dict_parts(&self, node: Word) -> (Word, Word, Word) {
+        if node == Word::NIL {
+            return (Word::UNBOUND, Word::NIL, Word::NIL);
+        }
+        let kids = self.heap.get(node, 1);
+        if kids == Word::NIL {
+            return (self.heap.get(node, 0), Word::NIL, Word::NIL);
+        }
+        (self.heap.get(node, 0), self.heap.get(kids, 0), self.heap.get(kids, 1))
+    }
+
+    fn dict_node(&mut self, value: Word, zero: Word, one: Word) -> Word {
+        if zero == Word::NIL && one == Word::NIL {
+            if value == Word::UNBOUND {
+                return Word::NIL; // nothing left below here
+            }
+            return self.heap.alloc(DICT, value, Word::NIL);
+        }
+        let kids = self.heap.alloc(EXT, zero, one);
+        self.heap.alloc(DICT, value, kids)
+    }
+
+    fn dict_put(&mut self, node: Word, key: u32, value: Word) -> Word {
+        let (here, zero, one) = self.dict_parts(node);
+        if key == 0 {
+            self.dict_node(value, zero, one)
+        } else if key & 1 == 0 {
+            let zero = self.dict_put(zero, key >> 1, value);
+            self.dict_node(here, zero, one)
+        } else {
+            let one = self.dict_put(one, key >> 1, value);
+            self.dict_node(here, zero, one)
+        }
+    }
+
+    fn dict_del(&mut self, node: Word, key: u32) -> Word {
+        if self.dict_find(node, key) == Word::UNBOUND {
+            return node; // absent: share the whole thing
+        }
+        let (here, zero, one) = self.dict_parts(node);
+        if key == 0 {
+            self.dict_node(Word::UNBOUND, zero, one)
+        } else if key & 1 == 0 {
+            let zero = self.dict_del(zero, key >> 1);
+            self.dict_node(here, zero, one)
+        } else {
+            let one = self.dict_del(one, key >> 1);
+            self.dict_node(here, zero, one)
+        }
+    }
+
+    fn dict_keys(&self, node: Word, bits: u32, depth: u32, out: &mut Vec<Word>) {
+        if node == Word::NIL {
+            return;
+        }
+        let (here, zero, one) = self.dict_parts(node);
+        if here != Word::UNBOUND {
+            out.push(Word(bits));
+        }
+        if depth < 32 {
+            self.dict_keys(zero, bits, depth + 1, out);
+            self.dict_keys(one, bits | 1 << depth, depth + 1, out);
+        }
     }
 
     // -- comparison -----------------------------------------------------------

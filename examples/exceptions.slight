@@ -1,7 +1,9 @@
-;; try/catch is a handler that does not resume.
-
-(defun try (thunk on-error)
-  (handle thunk (lambda (eff k) (on-error eff))))
+;; try/catch is a handler that does not resume. It is in the Prelude:
+;;
+;;   (defun try (thunk on-error)
+;;     (handle thunk
+;;       (lambda (eff k)
+;;         (if (error? eff) (on-error eff) (resume k (perform eff))))))
 
 ;; Errors raised by the machine are performs too.
 (pprint (try (lambda () (+ 1 (car 5)))
