@@ -116,7 +116,7 @@
             (lambda ()
                 (let lines (all-lines above line below))
                 (spew path (concat (str-join "\n" lines) "\n"))
-                (concat "wrote " (length lines) " lines to " path))
+                (concat "wrote " (length lines) " lines to " (file-name path)))
             (lambda (e) (concat "could not save: " (caddr e))))))
 
 (defun evaluate (line)
@@ -209,8 +209,8 @@
         (if (nil? path)
             (list "" "a new, unnamed buffer")
             (try
-                (lambda () (let text (slurp path)) (list text (concat "read " path)))
-                (lambda (e) (list "" (concat path " is a new file"))))))
+                (lambda () (let text (slurp path)) (list text (concat "read " (file-name path))))
+                (lambda (e) (list "" (concat (file-name path) " is a new file"))))))
     (let lines (split-lines (car loaded)))
     (tty/with (lambda ()
         (editor path (tty/size) () (car lines) (cdr lines) 0 0 0 (cadr loaded) #false))))
