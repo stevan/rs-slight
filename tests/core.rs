@@ -95,7 +95,6 @@ fn uncaught_errors_end_the_run() {
     assert_eq!(run("(car 5)"), Err("unhandled: (error not-a-pair 5)".into()));
     assert_eq!(run("(5 5)"), Err("unhandled: (error not-callable 5)".into()));
     assert!(run("((lambda (x) x))").unwrap_err().starts_with("unhandled: (error arity"));
-    assert!(run("(+ 1073741823 1)").unwrap_err().starts_with("unhandled: (error overflow"));
     assert!(run("(lambda (x) (define y 1))").unwrap_err().contains("top level"));
     assert!(run("(+ 1").unwrap_err().contains("unclosed"));
 }

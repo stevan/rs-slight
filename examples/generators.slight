@@ -4,14 +4,15 @@
 (defun start (thunk) (handle (lambda () (do (thunk) '(done))) list))
 (defun next (k) (resume k '()))
 
-(defun take (n event)
-  (if (= n 0) '()
-  (if (eq? (car event) 'done) '()
-      (cons (car (cdr (car event)))
-            (take (- n 1) (next (car (cdr event))))))))
+(defun gen-take (n event)
+  (cond
+    ((== n 0)                 ())
+    ((eq? (car event) :done)  ())
+    (#true (cons (cadr (car event))
+                 (gen-take (dec n) (next (cadr event)))))))
 
 (defun count-from (i)
   (do (perform (list 'yield i))
       (count-from (+ i 1))))
 
-(print (take 10 (start (lambda () (count-from 1)))))
+(pprint (gen-take 10 (start (lambda () (count-from 1)))))

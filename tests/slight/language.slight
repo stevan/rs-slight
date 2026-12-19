@@ -1,0 +1,69 @@
+(defun classify (n)
+    (cond
+        ((< n 0)  :negative)
+        ((== n 0) :zero)
+        (#true    :positive)))
+
+(defun describe (x)
+    (case x
+        (:a   "the letter a")
+        (1    "the number one")
+        ("s"  "the string s")
+        (#true "something else")))
+
+(defun count-args (...args) (length args))
+(defun head-and-rest (first ...others) (list first others))
+
+(run-tests (list
+    (diag "keywords")
+    (is :foo 'foo ":name is a quoted symbol")
+
+    (diag "when")
+    (is (when #true 1 2 3) 3 "when runs its body")
+    (is (when #false 1) () "when gives () otherwise")
+
+    (diag "cond")
+    (is (classify -5) :negative "first clause")
+    (is (classify 0) :zero "middle clause")
+    (is (classify 5) :positive "default clause")
+    (is (cond (#false 1)) () "no clause matches")
+
+    (diag "case")
+    (is (describe :a) "the letter a" "symbol")
+    (is (describe 1) "the number one" "number")
+    (is (describe "s") "the string s" "string")
+    (is (describe :zzz) "something else" "default")
+    (is (case (+ 1 1) (2 (let x 10) (* x 2))) 20 "a clause body is a sequence")
+
+    (diag "and / or")
+    (is (and 1 2 3) 3 "and gives the last value")
+    (is (and 1 #false 3) #false "and stops at the first false")
+    (is (and) #true "empty and")
+    (is (or #false () 3) 3 "or gives the first true value")
+    (is (or #false ()) () "or gives the last value when none is true")
+    (is (or) #false "empty or")
+    (is (do (let x 5) (and (> x 1) (or #false (* x 2)))) 10 "nested, with locals in scope")
+
+    (diag "rest parameters")
+    (is (count-args) 0 "no arguments")
+    (is (count-args 1 2 3) 3 "all arguments are collected")
+    (is (head-and-rest 1) (list 1 ()) "fixed only")
+    (is (head-and-rest 1 2 3) (list 1 (list 2 3)) "fixed then rest, in order")
+    (is ((lambda loop (n ...acc) (if (== n 0) acc (apply loop (cons (dec n) (cons n acc))))) 3)
+        (list 1 2 3) "named, variadic and recursive at once")
+
+    (diag "apply")
+    (is (apply + (list 1 2)) 3 "a builtin")
+    (is (apply (lambda (a b) (list b a)) (list 1 2)) (list 2 1) "a lambda")
+    (is (map (lambda (f) (f 4)) (list inc dec sqrt)) (list 5 3 2) "builtins are ordinary values")
+
+    (diag "predicates")
+    (is (map type-of (list 1 1.5 "s" :s () #true (list 1) car inc))
+        (list :num :num :str :sym :nil :bool :cons :builtin :lambda) "type-of")
+    (ok (and (nil? ()) (list? ()) (list? (list 1)) (cons? (list 1)) (atom? 1)) "list predicates")
+    (ok (and (callable? car) (callable? inc) (lambda? inc) (builtin? car)) "callable predicates")
+    (ok (and (true? #true) (false? #false) (not (true? 1))) "true? and false? are strict")
+    (ok (eq? (list 1 (list "a" 2.5)) (list 1 (list "a" 2.5))) "eq? is structural")
+    (ok (sym? (gensym)) "gensym")
+    (ok (ne? (gensym) (gensym)) "gensyms differ")
+))

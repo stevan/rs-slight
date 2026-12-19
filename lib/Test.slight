@@ -1,0 +1,54 @@
+;; A small TAP-style test library.
+;;
+;;   (run-tests (list
+;;       (is (+ 1 2) 3 "addition")
+;;       (ok (nil? ()) "nil is nil")))
+;;
+;; Each test is a function from the counts so far to the new counts, so the
+;; runner needs no mutable state.
+
+(defun pass ($passed $failed msg)
+    (print "ok " (+ $passed 1) " - " msg)
+    (list (+ $passed 1) $failed))
+
+(defun fail ($passed $failed msg)
+    (print "not ok " (+ $passed 1) " - " msg)
+    (list (+ $passed 1) (+ $failed 1)))
+
+(defun done-testing ($passed $failed)
+    (print "1.." $passed)
+    (when (> $failed 0)
+        (print "# looks like you failed " $failed " test(s) of " $passed))
+    (== $failed 0))
+
+(defun test-runner ($passed $failed tests)
+    (if (nil? tests)
+        (done-testing $passed $failed)
+        (do
+            (let result ((car tests) $passed $failed))
+            (test-runner (car result) (cadr result) (cdr tests)))))
+
+;; Returns #true when every test passed.
+(defun run-tests (tests)
+    (test-runner 0 0 tests))
+
+(defun diag (msg)
+    (lambda ($passed $failed)
+        (print "# " msg)
+        (list $passed $failed)))
+
+(defun ok (test msg)
+    (lambda ($passed $failed)
+        (if test
+            (pass $passed $failed msg)
+            (fail $passed $failed msg))))
+
+(defun is (got expected msg)
+    (lambda ($passed $failed)
+        (if (eq? got expected)
+            (pass $passed $failed msg)
+            (do
+                (print "# Failed test " msg)
+                (print "#        got: " (ast->str got))
+                (print "#   expected: " (ast->str expected))
+                (fail $passed $failed msg)))))

@@ -1,0 +1,104 @@
+//! Runs the test files in tests/slight, which are written in the language
+//! using lib/Test.slight, and checks their TAP output.
+
+use std::cell::RefCell;
+use std::io::Write;
+use std::rc::Rc;
+
+use slight::Vm;
+
+#[derive(Clone, Default)]
+struct Capture(Rc<RefCell<Vec<u8>>>);
+
+impl Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn run_file(name: &str, stress: bool) -> String {
+    let path = format!("{}/tests/slight/{name}.slight", env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(&path).unwrap();
+    let capture = Capture::default();
+    let mut vm = Vm::with_prelude();
+    vm.eval_str(include_str!("../lib/Test.slight")).unwrap();
+    vm.gc_stress = stress;
+    vm.out = Box::new(capture.clone());
+    let result = vm.eval_str(&source);
+    let output = String::from_utf8(capture.0.borrow().clone()).unwrap();
+    let value = result.unwrap_or_else(|e| panic!("{name}: {e}\n{output}"));
+    assert_eq!(vm.show(value), "#t", "{name} reported failures:\n{output}");
+    assert!(!output.contains("not ok"), "{name}:\n{output}");
+    output
+}
+
+fn check(name: &str, stress: bool) {
+    let normal = run_file(name, false);
+    assert!(normal.lines().filter(|l| l.starts_with("ok ")).count() > 5);
+    if stress {
+        assert_eq!(normal, run_file(name, true), "{name} changed under gc stress");
+    }
+}
+
+#[test]
+fn numbers() {
+    // Not compared under stress: (rand) differs between runs only in value,
+    // but run it anyway to exercise the collector.
+    check("numbers", false);
+    run_file("numbers", true);
+}
+
+#[test]
+fn strings() {
+    check("strings", true);
+}
+
+#[test]
+fn language() {
+    check("language", true);
+}
+
+#[test]
+fn prelude() {
+    check("prelude", false);
+}
+
+#[test]
+fn text_is_reclaimed() {
+    // Build and drop a megabyte of strings a hundred times over; the arena
+    // must not keep it all.
+    let mut vm = Vm::with_prelude();
+    let v = vm
+        .eval_str(
+            "(defun churn (n) (when (> n 0) (str-repeat \"0123456789\" 1000) (churn (dec n))))
+             (churn 10000)
+             (str-len (str-repeat \"ab\" 5))",
+        )
+        .unwrap();
+    assert_eq!(vm.show(v), "10");
+    vm.collect();
+    assert!(vm.heap.text_bytes() < 64 * 1024, "arena holds {} bytes", vm.heap.text_bytes());
+    assert!(vm.heap.collections > 100);
+}
+
+#[test]
+fn strings_survive_compaction() {
+    // Live strings interleaved with garbage must keep their contents as the
+    // arena slides them down.
+    let mut vm = Vm::with_prelude();
+    vm.gc_stress = true;
+    let v = vm
+        .eval_str(
+            "(defun build (n acc)
+               (if (== n 0) acc
+                   (do (concat \"garbage-\" n)
+                       (build (dec n) (cons (concat \"keep-\" n) acc)))))
+             (str-join \" \" (build 6 ()))",
+        )
+        .unwrap();
+    assert_eq!(vm.show(v), "\"keep-1 keep-2 keep-3 keep-4 keep-5 keep-6\"");
+}

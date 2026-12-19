@@ -10,31 +10,79 @@ control primitives, and those other things are written in the language on top
 of them (see `examples/`).
 
 ```
-cargo run --release -- examples/scheduler.sl
-cargo run --release -- --stats examples/fib.sl
+cargo run --release -- examples/scheduler.slight
+cargo run --release -- --stats examples/fib.slight
+cargo run --release -- lib/Test.slight tests/slight/strings.slight
 cargo run --release                 # a line-at-a-time REPL
 cargo test
 ```
+
+Flags: `--stats` prints heap figures on exit, `--gc-stress` collects before
+every step, `--no-prelude` starts without the standard library.
 
 ## The language
 
 | Form | Meaning |
 |---|---|
-| `(quote x)`, `'x` | data |
-| `(if test then [else])` | only `#f` and `()` are false |
+| `(quote x)`, `'x`, `:name` | data; `:name` is a quoted symbol |
+| `(if test then [else])` | only `#false` and `()` are false |
 | `(lambda (params) body ...)` | a closure |
 | `(lambda name (params) body ...)` | a closure that can call itself as `name` |
+| `(lambda (a b ...rest) body ...)` | extra arguments arrive as a list |
 | `(do e1 e2 ...)` | sequence |
 | `(let x value)` | binds `x` for the rest of the enclosing sequence |
 | `(define name value)`, `(defun name (params) body ...)` | top level only |
+| `(when test body ...)` | sugar for `if` with no else |
+| `(cond (test body ...) ...)` | first true test wins |
+| `(case topic (value body ...) ... (#true default ...))` | compares with `eq?` |
+| `(and a b ...)`, `(or a b ...)` | short-circuit; give the deciding value |
 
-Values are integers (31-bit), symbols, booleans, `()`, pairs, closures,
-builtins and continuations. There is no mutation: `let` extends the
-environment, it never changes one. The global table is the only thing that
-is ever overwritten.
+The last four are rewritten by the resolver into `if` and `let`; the machine
+never sees them.
 
-Builtins: `+ - * < = eq? cons car cdr null? pair? not list print`, and the
-three control primitives.
+**Values.** Numbers, strings, symbols, booleans (`#true`, `#false`), `()`,
+pairs, closures, builtins and continuations. There is no mutation: `let`
+extends the environment, it never changes one. The global table is the only
+thing that is ever overwritten.
+
+**Numbers** are one type to a program. A whole value that fits in 31 bits is
+stored inside the word itself; anything else is a boxed 64-bit float. Results
+move between the two as needed, so `(/ 6 3)` is `2`, `(/ 1 2)` is `0.5`, and
+integer overflow becomes a float instead of an error.
+
+**Strings** are immutable UTF-8, indexed by character. Literals understand
+`\n \t \r \e \" \\`.
+
+**Builtins**
+
+- Numbers: `+ - * / % max min pow abs sqrt exp sin cos tan floor ceil round
+  trunc rand hex format-num PI`
+- Strings: `~ concat str-join str-len substring str-split str-split-at
+  str-splice-at str-repeat index-of last-index-of starts-with ends-with
+  pad-start pad-end uc lc`
+- Ordering: `== != < <= > >=` on two numbers, two strings or two booleans
+  (`=` is the same as `==`)
+- Equality: `eq? ne?`, structural
+- Predicates: `nil? atom? list? cons? sym? str? num? bool? literal? lambda?
+  builtin? callable? true? false? not type-of`
+- Lists: `cons car cdr cadr cddr caddr head tail list`
+- Utilities: `print` (any number of arguments, strings shown raw), `pprint`,
+  `ast->str`, `gensym`, `apply`, `raise`
+- Control: `handle perform resume`
+
+**Prelude** (`lib/Prelude.slight`, written in the language): `inc dec dotimes
+fold/l fold/r length reverse append concat-list sum product map grep filter
+skip take nth find member? range assoc lookup`.
+
+**Tests** (`lib/Test.slight`): `run-tests`, `ok`, `is`, `diag`, producing TAP.
+
+Differences from ts-slight worth knowing:
+
+- `if` accepts any value as its test; ts-slight required a boolean.
+- A closure does not see `let` bindings made after it was created.
+- `fold/l` and `fold/r` are ordinary functions, so they can be passed around.
+- `type-of` gives a symbol (`:num`, `:str`, `:cons`, ...), not a string.
+- `apply` is a builtin and needs no `eval`.
 
 ## Control
 
@@ -55,7 +103,7 @@ three control primitives.
 Because the handler's return value becomes the value of the `handle` (or
 `resume`) call, the handler `list` turns an effect into plain data:
 `(payload k)`. A scheduler is then an ordinary loop that carries its run
-queue as an argument. `examples/scheduler.sl` is 30 lines.
+queue as an argument. `examples/scheduler.slight` is 30 lines.
 
 ## How it works
 
@@ -67,9 +115,17 @@ text --reader--> data --resolver--> code --machine--> value
 immediate (symbol, boolean, `()`, builtin), or the index of a heap cell.
 
 **Cells.** The heap is an array of two-word cells plus one metadata byte
-each, nine bytes per cell. Pairs, environment links, closures, continuations
-and frames are all built from them. One size means a free list with no
-fragmentation and no compaction.
+each, nine bytes per cell. Pairs, environment links, closures, continuations,
+frames and boxed floats are all built from them. One size means a free list
+with no fragmentation and no compaction.
+
+**Text.** Strings are the one variable-size value. Their bytes live in a
+separate arena, and a string cell holds an offset and a length. Each arena
+entry is a 4-byte owner index followed by the text, so a string costs its
+bytes plus 13. The cell is the only thing that points at its bytes, which
+lets the collector slide live text to the front of the arena and fix up one
+cell per string. A burst of string allocation triggers a collection even
+when cells are not short.
 
 **Resolver.** Before anything runs, names are replaced by positions and
 special forms by opcodes. No names exist at runtime. Resolved code is
@@ -112,16 +168,22 @@ Release build on x86-64 Linux, one run each:
 
 | | |
 |---|---|
-| Binary | 348 KB |
-| Resident memory at an idle REPL | 2.0 MB |
-| `fib 25` (5.6M steps) | 0.06 s in a 1024-cell (9 KB) heap |
-| 100,000 parked processes | 10 cells (90 bytes) each; 15.6 MB peak resident |
+| Binary | 438 KB |
+| Resident memory at an idle REPL, Prelude loaded | 2.5 MB |
+| Prelude | about 520 cells (under 5 KB) of permanent code |
+| `fib 25` (5.6M steps) | 0.06 s in a 1536-cell (13 KB) heap |
+| 100,000 parked processes | 10 cells (90 bytes) each |
 | 1,000,000-iteration tail loop | heap stays at or under 2048 cells (asserted in the tests) |
+| 10 MB of strings built and dropped | arena back under 64 KB (asserted in the tests) |
 
 ## Not here yet
 
-- Strings, floats, variadic lambdas, macros, `eval`.
-- I/O beyond `print`; anything asynchronous.
+- Macros, `eval` and `slight/parse`.
+- I/O beyond `print`: files, the terminal, timers, anything asynchronous.
+- Processes as a library (`fork`, `send`, `recv`, `join`, `kill`). The
+  pieces are there; see `examples/scheduler.slight`.
+- Small strings stored inside the cell. A one-character string currently
+  costs 14 bytes.
 - Preemption. A scheduler written in the language is cooperative; preempting
   would mean the host forcing a `perform` after a step budget.
 - Tagged effects. With one untagged `perform`, forwarding through several

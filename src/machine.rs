@@ -29,6 +29,8 @@ use crate::word::*;
 /// more than this simply grows the heap.
 const RESERVE: usize = 32;
 
+pub const PRELUDE: &str = include_str!("../lib/Prelude.slight");
+
 pub enum Fault {
     /// An error raised by the machine: delivered as a `perform`.
     Raise(Word),
@@ -46,6 +48,12 @@ pub struct Special {
     pub let_: u32,
     pub define: u32,
     pub defun: u32,
+    pub when: u32,
+    pub cond: u32,
+    pub case: u32,
+    pub and: u32,
+    pub or: u32,
+    pub eq: u32,
     pub error: u32,
 }
 
@@ -68,6 +76,8 @@ pub struct Vm {
     pub gc_stress: bool,
     pub steps: u64,
     pub out: Box<dyn Write>,
+    pub(crate) rng: u64,
+    pub(crate) gensyms: u32,
 }
 
 impl Vm {
@@ -79,7 +89,22 @@ impl Vm {
             globals: Vec::new(),
             global_syms: Vec::new(),
             global_ids: HashMap::new(),
-            special: Special { quote: 0, if_: 0, lambda: 0, do_: 0, let_: 0, define: 0, defun: 0, error: 0 },
+            special: Special {
+                quote: 0,
+                if_: 0,
+                lambda: 0,
+                do_: 0,
+                let_: 0,
+                define: 0,
+                defun: 0,
+                when: 0,
+                cond: 0,
+                case: 0,
+                and: 0,
+                or: 0,
+                eq: 0,
+                error: 0,
+            },
             returning: true,
             c: Word::NIL,
             e: Word::NIL,
@@ -88,6 +113,10 @@ impl Vm {
             gc_stress: false,
             steps: 0,
             out: Box::new(std::io::stdout()),
+            rng: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0x9e3779b97f4a7c15, |d| d.as_nanos() as u64 | 1),
+            gensyms: 0,
         };
         vm.special = Special {
             quote: vm.intern("quote"),
@@ -97,14 +126,33 @@ impl Vm {
             let_: vm.intern("let"),
             define: vm.intern("define"),
             defun: vm.intern("defun"),
+            when: vm.intern("when"),
+            cond: vm.intern("cond"),
+            case: vm.intern("case"),
+            and: vm.intern("and"),
+            or: vm.intern("or"),
+            eq: vm.intern("eq?"),
             error: vm.intern("error"),
         };
-        for (i, (name, _)) in BUILTINS.iter().enumerate() {
-            let s = vm.intern(name);
-            let g = vm.global_id(s);
-            vm.globals[g as usize] = Word::builtin(i as u32);
+        for (i, (name, _, _)) in BUILTINS.iter().enumerate() {
+            vm.define_global(name, Word::builtin(i as u32));
         }
+        let pi = vm.heap.alloc_float(std::f64::consts::PI);
+        vm.define_global("PI", pi);
         vm
+    }
+
+    /// A machine with the standard library loaded.
+    pub fn with_prelude() -> Vm {
+        let mut vm = Vm::new();
+        vm.eval_str(PRELUDE).expect("the prelude loads");
+        vm
+    }
+
+    pub fn define_global(&mut self, name: &str, value: Word) {
+        let s = self.intern(name);
+        let g = self.global_id(s);
+        self.globals[g as usize] = value;
     }
 
     // -- symbols and globals --------------------------------------------------
@@ -173,6 +221,16 @@ impl Vm {
         self.e = env;
     }
 
+    /// Any number that is a whole value in range is stored as an immediate
+    /// integer; everything else is a boxed float. Programs see one type.
+    pub fn number(&mut self, f: f64) -> Word {
+        if f.fract() == 0.0 && f >= Word::INT_MIN as f64 && f <= Word::INT_MAX as f64 {
+            Word::int(f as i32).unwrap()
+        } else {
+            self.heap.alloc_float(f)
+        }
+    }
+
     /// Build `(error kind irritant)` and raise it.
     pub(crate) fn raise<T>(&mut self, kind: &str, irritant: Word) -> Step<T> {
         let kind = Word::sym(self.intern(kind));
@@ -230,7 +288,7 @@ impl Vm {
         loop {
             // The only place collection happens: between steps, when every
             // live reference is in a register or the global table.
-            if self.gc_stress || self.heap.free_count() < RESERVE {
+            if self.gc_stress || self.heap.free_count() < RESERVE || self.heap.text_pressure() {
                 self.collect();
             }
             self.steps += 1;
@@ -284,6 +342,10 @@ impl Vm {
             } else {
                 self.ret(expr);
             }
+            return Ok(None);
+        }
+        if self.heap.kind(expr) != PAIR {
+            self.ret(expr); // a string or float literal
             return Ok(None);
         }
         let head = self.heap.get(expr, 0);
@@ -407,21 +469,55 @@ impl Vm {
     fn closure_env(&mut self, closure: Word, nargs: usize) -> Step<Word> {
         let code = self.heap.get(closure, 0);
         let env = self.heap.get(closure, 1);
-        if self.nth(code, 1).as_int() as usize != nargs {
+        let nfixed = self.nth(code, 1).as_int() as usize;
+        let flags = self.nth(code, 2).as_int();
+        if nargs < nfixed || (nargs > nfixed && flags & LAMBDA_REST == 0) {
             return self.raise("arity", closure);
         }
-        Ok(if self.nth(code, 2) == Word::TRUE { self.cons(closure, env) } else { env })
+        Ok(if flags & LAMBDA_SELF != 0 { self.cons(closure, env) } else { env })
     }
 
     /// `acc` is the finished environment (closure) or the reversed argument
     /// list (builtin).
-    fn apply(&mut self, callee: Word, acc: Word) -> Step<()> {
+    fn apply(&mut self, callee: Word, mut acc: Word) -> Step<()> {
         if let Some(id) = callee.as_imm(SUB_BUILTIN) {
             return self.call_builtin(id, acc);
         }
-        let body = self.nth(self.heap.get(callee, 0), 3);
-        self.eval(body, acc);
+        let code = self.heap.get(callee, 0);
+        let flags = self.nth(code, 2).as_int();
+        if flags & LAMBDA_REST != 0 {
+            acc = self.gather_rest(callee, acc, self.nth(code, 1).as_int() as usize, flags);
+        }
+        self.eval(self.nth(code, 3), acc);
         Ok(())
+    }
+
+    /// Move the arguments beyond the fixed ones off the environment and
+    /// into a list, which becomes the last binding.
+    fn gather_rest(&mut self, closure: Word, acc: Word, nfixed: usize, flags: i32) -> Word {
+        // Count the argument cells: they sit above the closure's own
+        // environment (or above the self cell that points at it).
+        let base = self.heap.get(closure, 1);
+        let is_base = |vm: &Vm, cell: Word| {
+            if flags & LAMBDA_SELF != 0 {
+                vm.heap.get(cell, 1) == base && vm.heap.get(cell, 0) == closure
+            } else {
+                cell == base
+            }
+        };
+        let (mut nargs, mut cell) = (0, acc);
+        while !is_base(self, cell) {
+            nargs += 1;
+            cell = self.heap.get(cell, 1);
+        }
+        let (mut rest, mut cell) = (Word::NIL, acc);
+        for _ in nfixed..nargs {
+            let (item, next) = (self.heap.get(cell, 0), self.heap.get(cell, 1));
+            self.heap.free(cell); // not yet visible to anyone else
+            rest = self.cons(item, rest);
+            cell = next;
+        }
+        self.cons(rest, cell)
     }
 
     /// Call something with values already in hand.

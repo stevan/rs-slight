@@ -3,6 +3,12 @@
 //! Fixed-size cells mean a free list with no fragmentation and no compaction.
 //! Collection is mark-sweep. It is only ever started by the machine between
 //! steps, so nothing here has to worry about references held in Rust locals.
+//!
+//! Strings are the one variable-size value. Their bytes live in a separate
+//! arena; a STR cell holds (offset . length) and is the sole owner of its
+//! bytes. Each arena entry is a 4-byte owner index followed by the UTF-8
+//! text, so the collector can slide live entries down and fix up the one
+//! cell that points at each.
 
 use crate::word::Word;
 
@@ -17,6 +23,8 @@ pub const K_SEQ: u8 = 6; // fields: remaining exprs, env
 pub const K_LET: u8 = 7; // fields: body, env
 pub const K_DEF: u8 = 8; // fields: global
 pub const K_ARGS: u8 = 9; // fields: pending exprs, acc, callee, env
+pub const FLOAT: u8 = 10; // the two halves of an f64; not references
+pub const STR: u8 = 11; // (arena offset . byte length); not references
 
 const KIND_MASK: u8 = 0x0f;
 const PERM: u8 = 0x40; // resolved code: never collected, never traversed
@@ -30,6 +38,9 @@ pub struct Heap {
     free_head: u32,
     free_count: usize,
     work: Vec<u32>,
+    text: Vec<u8>,
+    text_live: usize,
+    text_new: usize,
     /// While set, allocations are permanent (used by the resolver for code).
     pub perm: bool,
     pub collections: u64,
@@ -43,6 +54,9 @@ impl Heap {
             free_head: NONE,
             free_count: 0,
             work: Vec::new(),
+            text: Vec::new(),
+            text_live: 0,
+            text_new: 0,
             perm: false,
             collections: 0,
         };
@@ -56,9 +70,44 @@ impl Heap {
     pub fn free_count(&self) -> usize {
         self.free_count
     }
-    /// Bytes of cell storage (8 per cell plus 1 of metadata).
+    /// Bytes of cell storage (8 per cell plus 1 of metadata) and text.
     pub fn bytes(&self) -> usize {
-        self.cells.len() * 9
+        self.cells.len() * 9 + self.text.len()
+    }
+    pub fn text_bytes(&self) -> usize {
+        self.text.len()
+    }
+
+    /// True when enough text has been allocated since the last collection
+    /// that it is worth collecting even though cells are not short.
+    pub fn text_pressure(&self) -> bool {
+        self.text_new > self.text_live.max(64 * 1024)
+    }
+
+    pub fn alloc_str(&mut self, s: &str) -> Word {
+        let offset = self.text.len();
+        assert!(offset + 4 + s.len() < u32::MAX as usize, "text arena exceeds 4 GB");
+        let cell = self.alloc(STR, Word(offset as u32), Word(s.len() as u32));
+        self.text.extend_from_slice(&(cell.index() as u32).to_le_bytes());
+        self.text.extend_from_slice(s.as_bytes());
+        self.text_new += 4 + s.len();
+        cell
+    }
+
+    pub fn str(&self, w: Word) -> &str {
+        let [offset, len] = self.cells[w.index()];
+        let start = offset.0 as usize + 4;
+        std::str::from_utf8(&self.text[start..start + len.0 as usize]).expect("text arena holds UTF-8")
+    }
+
+    pub fn alloc_float(&mut self, f: f64) -> Word {
+        let bits = f.to_bits();
+        self.alloc(FLOAT, Word(bits as u32), Word((bits >> 32) as u32))
+    }
+
+    pub fn float(&self, w: Word) -> f64 {
+        let [lo, hi] = self.cells[w.index()];
+        f64::from_bits(lo.0 as u64 | (hi.0 as u64) << 32)
     }
 
     pub fn grow(&mut self, n: usize) {
@@ -123,6 +172,7 @@ impl Heap {
             self.mark(Word::cell(i));
         }
         self.work.shrink_to(64);
+        self.compact_text();
 
         self.free_head = NONE;
         self.free_count = 0;
@@ -142,6 +192,30 @@ impl Heap {
         }
     }
 
+    /// Slide live strings to the front of the arena. Runs after marking and
+    /// before the sweep, while dead STR cells still hold their lengths.
+    fn compact_text(&mut self) {
+        let (mut from, mut to) = (0, 0);
+        while from < self.text.len() {
+            let owner = u32::from_le_bytes(self.text[from..from + 4].try_into().unwrap()) as usize;
+            let size = 4 + self.cells[owner][1].0 as usize;
+            if self.meta[owner] & (MARK | PERM) != 0 {
+                if from != to {
+                    self.text.copy_within(from..from + size, to);
+                    self.cells[owner][0] = Word(to as u32);
+                }
+                to += size;
+            }
+            from += size;
+        }
+        self.text.truncate(to);
+        if self.text.capacity() > to * 2 + 4096 {
+            self.text.shrink_to(to + to / 2);
+        }
+        self.text_live = to;
+        self.text_new = 0;
+    }
+
     /// Follows the second word in a loop (lists, environments and frame
     /// chains all link through it) and queues the first, so the worklist
     /// stays small for long chains.
@@ -154,6 +228,9 @@ impl Heap {
             }
             debug_assert!(m & KIND_MASK != FREE, "live reference to a free cell");
             self.meta[i] = m | MARK;
+            if matches!(m & KIND_MASK, FLOAT | STR) {
+                return; // leaves: their words are raw bits
+            }
             let first = self.cells[i][0];
             if first.is_cell() {
                 self.work.push(first.index() as u32);

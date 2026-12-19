@@ -2,41 +2,65 @@
 //! state and not only return a value: `handle`, `perform` and `resume` are
 //! ordinary first-class values, not special forms.
 
+use std::cmp::Ordering;
 use std::io::Write;
 
-use crate::heap::PAIR;
-use crate::machine::{Step, Vm};
-use crate::word::Word;
+use crate::heap::{CLOSURE, CONT, FLOAT, PAIR, STR};
+use crate::machine::{Fault, Step, Vm};
+use crate::word::*;
 
-const VARIADIC: usize = usize::MAX;
+/// Arity of a builtin that takes any number of arguments.
+const ANY: usize = usize::MAX;
 
-/// (name, arity). The position is the builtin's id.
-pub const BUILTINS: &[(&str, usize)] = &[
-    ("+", 2),
-    ("-", 2),
-    ("*", 2),
-    ("<", 2),
-    ("=", 2),
-    ("eq?", 2),
-    ("cons", 2),
-    ("car", 1),
-    ("cdr", 1),
-    ("null?", 1),
-    ("pair?", 1),
-    ("not", 1),
-    ("print", 1),
-    ("list", VARIADIC),
-    ("handle", 2),
-    ("perform", 1),
-    ("resume", 2),
-];
+macro_rules! builtins {
+    ($( $variant:ident $name:literal $arity:expr; )*) => {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum B { $( $variant ),* }
+        /// (name, arity, which). The position is the builtin's id.
+        pub const BUILTINS: &[(&str, usize, B)] = &[ $( ($name, $arity, B::$variant) ),* ];
+    };
+}
+
+builtins! {
+    // numbers
+    Add "+" 2; Sub "-" 2; Mul "*" 2; Div "/" 2; Rem "%" 2;
+    Max "max" 2; Min "min" 2; Pow "pow" 2;
+    Abs "abs" 1; Cos "cos" 1; Sin "sin" 1; Tan "tan" 1; Exp "exp" 1; Sqrt "sqrt" 1;
+    Ceil "ceil" 1; Floor "floor" 1; Round "round" 1; Trunc "trunc" 1;
+    Rand "rand" 1; Hex "hex" 1; FormatNum "format-num" ANY;
+    // strings
+    Tilde "~" 2; Uc "uc" 1; Lc "lc" 1; Concat "concat" ANY; StrJoin "str-join" 2;
+    Substring "substring" 3; StrSpliceAt "str-splice-at" 3; StrSplitAt "str-split-at" 2;
+    IndexOf "index-of" 2; LastIndexOf "last-index-of" 2;
+    StartsWith "starts-with" 2; EndsWith "ends-with" 2;
+    PadEnd "pad-end" 3; PadStart "pad-start" 3; StrRepeat "str-repeat" 2;
+    StrSplit "str-split" 2; StrLen "str-len" 1;
+    // ordering and equality
+    NumEq "==" 2; NumEqAlias "=" 2; NumNe "!=" 2; Le "<=" 2; Lt "<" 2; Ge ">=" 2; Gt ">" 2;
+    Eq "eq?" 2; Ne "ne?" 2;
+    // predicates
+    IsNil "nil?" 1; IsNull "null?" 1; IsAtom "atom?" 1; IsList "list?" 1;
+    IsCons "cons?" 1; IsPair "pair?" 1; IsSym "sym?" 1; IsStr "str?" 1; IsNum "num?" 1;
+    IsBool "bool?" 1; IsLiteral "literal?" 1; IsLambda "lambda?" 1; IsBuiltin "builtin?" 1;
+    IsCallable "callable?" 1; IsTrue "true?" 1; IsFalse "false?" 1; TypeOf "type-of" 1;
+    Not "not" 1;
+    // pairs and lists
+    Cons "cons" 2; Car "car" 1; Cdr "cdr" 1; Head "head" 1; Tail "tail" 1;
+    Cadr "cadr" 1; Cddr "cddr" 1; Caddr "caddr" 1; List "list" ANY;
+    // utilities
+    Print "print" ANY; Pprint "pprint" 1; AstToStr "ast->str" 1; Gensym "gensym" 0;
+    Apply "apply" 2; Raise "raise" 1;
+    // control
+    Handle "handle" 2; Perform "perform" 1; Resume "resume" 2;
+}
 
 impl Vm {
     /// `rev` is the argument list in reverse. It has a single owner, so its
     /// cells are freed as they are read.
     pub(crate) fn call_builtin(&mut self, id: u32, rev: Word) -> Step<()> {
-        let (name, arity) = BUILTINS[id as usize];
-        if arity == VARIADIC {
+        let (_, arity, which) = BUILTINS[id as usize];
+        if which == B::List {
+            // Reverse in place: each cell is freed and at once reused.
             let (mut out, mut p) = (Word::NIL, rev);
             while p != Word::NIL {
                 let (item, next) = (self.heap.get(p, 0), self.heap.get(p, 1));
@@ -48,64 +72,408 @@ impl Vm {
             return Ok(());
         }
         let mut n = self.list_len(rev);
-        if n != arity {
+        if arity != ANY && n != arity {
             return self.raise("arity", Word::builtin(id));
         }
-        let mut a = [Word::NIL; 2];
+        let mut fixed = [Word::NIL; 3];
+        let mut many = if arity == ANY { vec![Word::NIL; n] } else { Vec::new() };
         let mut p = rev;
         while p != Word::NIL {
             n -= 1;
-            a[n] = self.heap.get(p, 0);
+            let item = self.heap.get(p, 0);
+            if arity == ANY {
+                many[n] = item;
+            } else {
+                fixed[n] = item;
+            }
             let next = self.heap.get(p, 1);
             self.heap.free(p);
             p = next;
         }
-        let [x, y] = a;
-        match name {
-            "+" | "-" | "*" | "<" | "=" => {
-                if !x.is_int() {
-                    return self.raise("not-a-number", x);
-                }
-                if !y.is_int() {
-                    return self.raise("not-a-number", y);
-                }
-                let (i, j) = (x.as_int(), y.as_int());
-                let result = match name {
-                    "+" => i.checked_add(j).and_then(Word::int),
-                    "-" => i.checked_sub(j).and_then(Word::int),
-                    "*" => i.checked_mul(j).and_then(Word::int),
-                    "<" => Some(Word::bool(i < j)),
-                    _ => Some(Word::bool(i == j)),
+        let [x, y, z] = fixed;
+        let value = match which {
+            B::Add | B::Sub | B::Mul if x.is_int() && y.is_int() => {
+                let (i, j) = (x.as_int() as i64, y.as_int() as i64);
+                let r = match which {
+                    B::Add => i + j,
+                    B::Sub => i - j,
+                    _ => i * j,
                 };
-                match result {
-                    Some(v) => self.ret(v),
-                    None => return self.raise("overflow", Word::builtin(id)),
+                self.number(r as f64) // a result too big for an integer becomes a float
+            }
+            B::Add | B::Sub | B::Mul | B::Div | B::Rem | B::Max | B::Min | B::Pow => {
+                let (a, b) = (self.want_num(x)?, self.want_num(y)?);
+                self.number(match which {
+                    B::Add => a + b,
+                    B::Sub => a - b,
+                    B::Mul => a * b,
+                    B::Div => a / b,
+                    B::Rem => a % b,
+                    B::Max => a.max(b),
+                    B::Min => a.min(b),
+                    _ => a.powf(b),
+                })
+            }
+            B::Abs | B::Cos | B::Sin | B::Tan | B::Exp | B::Sqrt | B::Ceil | B::Floor | B::Round | B::Trunc => {
+                let a = self.want_num(x)?;
+                self.number(match which {
+                    B::Abs => a.abs(),
+                    B::Cos => a.cos(),
+                    B::Sin => a.sin(),
+                    B::Tan => a.tan(),
+                    B::Exp => a.exp(),
+                    B::Sqrt => a.sqrt(),
+                    B::Ceil => a.ceil(),
+                    B::Floor => a.floor(),
+                    B::Round => (a + 0.5).floor(),
+                    _ => a.trunc(),
+                })
+            }
+            B::Rand => {
+                let a = self.want_num(x)?;
+                // xorshift64
+                self.rng ^= self.rng << 13;
+                self.rng ^= self.rng >> 7;
+                self.rng ^= self.rng << 17;
+                let unit = (self.rng >> 11) as f64 / (1u64 << 53) as f64;
+                self.number((unit * a).floor())
+            }
+            B::Hex => {
+                let s = self.want_str(x)?;
+                match i64::from_str_radix(&s, 16) {
+                    Ok(n) => self.number(n as f64),
+                    Err(_) => return self.raise("not-hex", x),
                 }
             }
-            "eq?" => self.ret(Word::bool(x == y)),
-            "cons" => {
-                let pair = self.cons(x, y);
-                self.ret(pair);
-            }
-            "car" | "cdr" => {
-                if !self.heap.is(x, PAIR) {
-                    return self.raise("not-a-pair", x);
+            B::FormatNum => {
+                // (format-num n width [fill])
+                if many.len() < 2 || many.len() > 3 {
+                    return self.raise("arity", Word::builtin(id));
                 }
-                self.ret(self.heap.get(x, if name == "car" { 0 } else { 1 }));
+                self.want_num(many[0])?;
+                let width = self.want_index(many[1])?;
+                let fill = if many.len() == 3 { self.want_str(many[2])? } else { " ".into() };
+                let text = pad(&self.display(many[0]), width, &fill, true);
+                self.heap.alloc_str(&text)
             }
-            "null?" => self.ret(Word::bool(x == Word::NIL)),
-            "pair?" => self.ret(Word::bool(self.heap.is(x, PAIR))),
-            "not" => self.ret(Word::bool(!x.truthy())),
-            "print" => {
+
+            B::Tilde => {
+                let text = self.want_str(x)? + &self.want_str(y)?;
+                self.heap.alloc_str(&text)
+            }
+            B::Uc | B::Lc => {
+                let s = self.want_str(x)?;
+                self.heap.alloc_str(&if which == B::Uc { s.to_uppercase() } else { s.to_lowercase() })
+            }
+            B::Concat => {
+                let text: String = many.iter().map(|&w| self.display(w)).collect();
+                self.heap.alloc_str(&text)
+            }
+            B::StrJoin => {
+                let sep = self.want_str(x)?;
+                let parts: Vec<String> = self.want_list(y)?.iter().map(|&w| self.display(w)).collect();
+                self.heap.alloc_str(&parts.join(&sep))
+            }
+            B::Substring => {
+                let chars: Vec<char> = self.want_str(x)?.chars().collect();
+                let a = self.want_index(y)?.min(chars.len());
+                let b = self.want_index(z)?.min(chars.len());
+                let text: String = chars[a.min(b)..a.max(b)].iter().collect();
+                self.heap.alloc_str(&text)
+            }
+            B::StrSpliceAt => {
+                // Insert a string at an index, or with () delete the
+                // character before it.
+                let chars: Vec<char> = self.want_str(x)?.chars().collect();
+                let at = self.want_index(y)?;
+                let mut text: String;
+                if z == Word::NIL {
+                    text = chars.iter().enumerate().filter(|(i, _)| i + 1 != at).map(|(_, c)| c).collect();
+                } else {
+                    let insert = self.want_str(z)?;
+                    text = chars.iter().take(at).collect();
+                    text.extend(std::iter::repeat_n(' ', at.saturating_sub(chars.len())));
+                    text.push_str(&insert);
+                    text.extend(chars.iter().skip(at));
+                }
+                self.heap.alloc_str(&text)
+            }
+            B::StrSplitAt => {
+                let s = self.want_str(x)?;
+                let at = self.want_index(y)?;
+                if s.is_empty() {
+                    Word::NIL
+                } else {
+                    let cut = s.char_indices().nth(at).map_or(s.len(), |(i, _)| i);
+                    let left = self.heap.alloc_str(&s[..cut]);
+                    let right = self.heap.alloc_str(&s[cut..]);
+                    self.list(PAIR, &[left, right])
+                }
+            }
+            B::IndexOf | B::LastIndexOf => {
+                let (s, needle) = (self.want_str(x)?, self.want_str(y)?);
+                let found = if which == B::IndexOf { s.find(&needle) } else { s.rfind(&needle) };
+                match found {
+                    Some(byte) => Word::int(s[..byte].chars().count() as i32).unwrap(),
+                    None => Word::int(-1).unwrap(),
+                }
+            }
+            B::StartsWith | B::EndsWith => {
+                let (s, t) = (self.want_str(x)?, self.want_str(y)?);
+                Word::bool(if which == B::StartsWith { s.starts_with(&t) } else { s.ends_with(&t) })
+            }
+            B::PadEnd | B::PadStart => {
+                let (s, width, fill) = (self.want_str(x)?, self.want_index(y)?, self.want_str(z)?);
+                self.heap.alloc_str(&pad(&s, width, &fill, which == B::PadStart))
+            }
+            B::StrRepeat => {
+                let (s, times) = (self.want_str(x)?, self.want_index(y)?);
+                self.heap.alloc_str(&s.repeat(times))
+            }
+            B::StrSplit => {
+                let (s, sep) = (self.want_str(x)?, self.want_str(y)?);
+                let parts: Vec<String> = if s.is_empty() {
+                    Vec::new()
+                } else if sep.is_empty() {
+                    s.chars().map(String::from).collect()
+                } else {
+                    s.split(&sep).map(String::from).collect()
+                };
+                let items: Vec<Word> = parts.iter().map(|p| self.heap.alloc_str(p)).collect();
+                self.list(PAIR, &items)
+            }
+            B::StrLen => {
+                let n = self.want_str(x)?.chars().count();
+                Word::int(n as i32).unwrap()
+            }
+
+            B::NumEq | B::NumEqAlias | B::NumNe | B::Le | B::Lt | B::Ge | B::Gt => {
+                let Some(order) = self.compare(x, y) else {
+                    let pair = self.list(PAIR, &[x, y]);
+                    return self.raise("not-comparable", pair);
+                };
+                Word::bool(match which {
+                    B::NumEq | B::NumEqAlias => order == Some(Ordering::Equal),
+                    B::NumNe => order != Some(Ordering::Equal),
+                    B::Le => matches!(order, Some(Ordering::Less | Ordering::Equal)),
+                    B::Lt => order == Some(Ordering::Less),
+                    B::Ge => matches!(order, Some(Ordering::Greater | Ordering::Equal)),
+                    _ => order == Some(Ordering::Greater),
+                })
+            }
+            B::Eq => Word::bool(self.equal(x, y)),
+            B::Ne => Word::bool(!self.equal(x, y)),
+
+            B::IsNil | B::IsNull => Word::bool(x == Word::NIL),
+            B::IsAtom => Word::bool(x != Word::NIL && !self.heap.is(x, PAIR)),
+            B::IsList => Word::bool(x == Word::NIL || self.heap.is(x, PAIR)),
+            B::IsCons | B::IsPair => Word::bool(self.heap.is(x, PAIR)),
+            B::IsSym => Word::bool(x.as_imm(SUB_SYM).is_some()),
+            B::IsStr => Word::bool(self.heap.is(x, STR)),
+            B::IsNum => Word::bool(self.is_num(x)),
+            B::IsBool => Word::bool(x == Word::TRUE || x == Word::FALSE),
+            B::IsLiteral => {
+                Word::bool(self.is_num(x) || self.heap.is(x, STR) || x == Word::TRUE || x == Word::FALSE)
+            }
+            B::IsLambda => Word::bool(self.heap.is(x, CLOSURE)),
+            B::IsBuiltin => Word::bool(x.as_imm(SUB_BUILTIN).is_some()),
+            B::IsCallable => Word::bool(self.heap.is(x, CLOSURE) || x.as_imm(SUB_BUILTIN).is_some()),
+            B::IsTrue => Word::bool(x == Word::TRUE),
+            B::IsFalse => Word::bool(x == Word::FALSE),
+            B::TypeOf => {
+                let name = if self.is_num(x) {
+                    "num"
+                } else if x == Word::NIL {
+                    "nil"
+                } else if x == Word::TRUE || x == Word::FALSE {
+                    "bool"
+                } else if x.as_imm(SUB_SYM).is_some() {
+                    "sym"
+                } else if x.as_imm(SUB_BUILTIN).is_some() {
+                    "builtin"
+                } else {
+                    match self.heap.kind(x) {
+                        PAIR => "cons",
+                        STR => "str",
+                        CLOSURE => "lambda",
+                        CONT => "continuation",
+                        _ => "unknown",
+                    }
+                };
+                Word::sym(self.intern(name))
+            }
+            B::Not => Word::bool(!x.truthy()),
+
+            B::Cons => self.cons(x, y),
+            B::Car | B::Head => self.want_pair(x, 0)?,
+            B::Cdr | B::Tail => self.want_pair(x, 1)?,
+            B::Cadr => {
+                let rest = self.want_pair(x, 1)?;
+                self.want_pair(rest, 0)?
+            }
+            B::Cddr => {
+                let rest = self.want_pair(x, 1)?;
+                self.want_pair(rest, 1)?
+            }
+            B::Caddr => {
+                let rest = self.want_pair(x, 1)?;
+                let rest = self.want_pair(rest, 1)?;
+                self.want_pair(rest, 0)?
+            }
+            B::List => unreachable!(),
+
+            B::Print => {
+                let text: String = many.iter().map(|&w| self.display(w)).collect();
+                let _ = writeln!(self.out, "{text}");
+                Word::NIL
+            }
+            B::Pprint => {
                 let text = self.show(x);
                 let _ = writeln!(self.out, "{text}");
-                self.ret(Word::NIL);
+                Word::NIL
             }
-            "handle" => return self.handle(x, y),
-            "perform" => return self.perform(x),
-            "resume" => return self.resume(x, y),
-            _ => unreachable!(),
-        }
+            B::AstToStr => {
+                let text = self.show(x);
+                self.heap.alloc_str(&text)
+            }
+            B::Gensym => {
+                self.gensyms += 1;
+                Word::sym(self.intern(&format!("#:{}", self.gensyms)))
+            }
+            B::Apply => {
+                let args = self.want_list(y)?;
+                return self.apply_values(x, &args);
+            }
+            B::Raise => {
+                let kind = Word::sym(self.intern("raised"));
+                let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, x]);
+                return Err(Fault::Raise(payload));
+            }
+
+            B::Handle => return self.handle(x, y),
+            B::Perform => return self.perform(x),
+            B::Resume => return self.resume(x, y),
+        };
+        self.ret(value);
         Ok(())
+    }
+
+    // -- argument checks ------------------------------------------------------
+
+    fn is_num(&self, w: Word) -> bool {
+        w.is_int() || self.heap.is(w, FLOAT)
+    }
+
+    fn num_of(&self, w: Word) -> Option<f64> {
+        if w.is_int() {
+            Some(w.as_int() as f64)
+        } else if self.heap.is(w, FLOAT) {
+            Some(self.heap.float(w))
+        } else {
+            None
+        }
+    }
+
+    fn want_num(&mut self, w: Word) -> Step<f64> {
+        match self.num_of(w) {
+            Some(n) => Ok(n),
+            None => self.raise("not-a-number", w),
+        }
+    }
+
+    /// A whole, non-negative number.
+    fn want_index(&mut self, w: Word) -> Step<usize> {
+        if w.is_int() && w.as_int() >= 0 {
+            Ok(w.as_int() as usize)
+        } else {
+            self.raise("not-an-index", w)
+        }
+    }
+
+    fn want_str(&mut self, w: Word) -> Step<String> {
+        if self.heap.is(w, STR) {
+            Ok(self.heap.str(w).to_string())
+        } else {
+            self.raise("not-a-string", w)
+        }
+    }
+
+    fn want_pair(&mut self, w: Word, field: usize) -> Step<Word> {
+        if self.heap.is(w, PAIR) {
+            Ok(self.heap.get(w, field))
+        } else {
+            self.raise("not-a-pair", w)
+        }
+    }
+
+    fn want_list(&mut self, list: Word) -> Step<Vec<Word>> {
+        let mut out = Vec::new();
+        let mut p = list;
+        while p != Word::NIL {
+            if !self.heap.is(p, PAIR) {
+                return self.raise("not-a-list", list);
+            }
+            out.push(self.heap.get(p, 0));
+            p = self.heap.get(p, 1);
+        }
+        Ok(out)
+    }
+
+    // -- comparison -----------------------------------------------------------
+
+    /// Order two numbers, two strings or two booleans. The outer `None`
+    /// means the pair cannot be compared; the inner one is NaN.
+    fn compare(&self, a: Word, b: Word) -> Option<Option<Ordering>> {
+        if let (Some(m), Some(n)) = (self.num_of(a), self.num_of(b)) {
+            return Some(m.partial_cmp(&n));
+        }
+        if self.heap.is(a, STR) && self.heap.is(b, STR) {
+            return Some(Some(self.heap.str(a).cmp(self.heap.str(b))));
+        }
+        let boolean = |w: Word| (w == Word::TRUE || w == Word::FALSE).then_some(w == Word::TRUE);
+        match (boolean(a), boolean(b)) {
+            (Some(p), Some(q)) => Some(Some(p.cmp(&q))),
+            _ => None,
+        }
+    }
+
+    /// Structural equality: pairs by content, strings and numbers by value,
+    /// everything else by identity.
+    pub fn equal(&self, mut a: Word, mut b: Word) -> bool {
+        loop {
+            if a == b {
+                return true;
+            }
+            if !a.is_cell() || !b.is_cell() {
+                return false;
+            }
+            match (self.heap.kind(a), self.heap.kind(b)) {
+                (PAIR, PAIR) => {
+                    if !self.equal(self.heap.get(a, 0), self.heap.get(b, 0)) {
+                        return false;
+                    }
+                    a = self.heap.get(a, 1);
+                    b = self.heap.get(b, 1);
+                }
+                (STR, STR) => return self.heap.str(a) == self.heap.str(b),
+                (FLOAT, FLOAT) => return self.heap.float(a) == self.heap.float(b),
+                _ => return false,
+            }
+        }
+    }
+}
+
+/// Pad to `width` characters by repeating `fill`, as JavaScript's
+/// padStart and padEnd do.
+fn pad(s: &str, width: usize, fill: &str, at_start: bool) -> String {
+    let have = s.chars().count();
+    if have >= width || fill.is_empty() {
+        return s.to_string();
+    }
+    let padding: String = fill.chars().cycle().take(width - have).collect();
+    if at_start {
+        padding + s
+    } else {
+        s.to_string() + &padding
     }
 }

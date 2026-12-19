@@ -1,0 +1,101 @@
+;; The standard library, loaded before user code unless --no-prelude is given.
+
+(defun inc (n) (+ n 1))
+(defun dec (n) (- n 1))
+
+;; (dotimes start end f) calls (f i) for start <= i < end.
+(defun dotimes (start end f)
+    (when (< start end)
+        (f start)
+        (dotimes (+ start 1) end f)))
+
+;; -----------------------------------------------------------------------------
+;; Folds
+;; -----------------------------------------------------------------------------
+
+;; (fold/l acc f lst) calls (f acc x) left to right; constant space.
+(defun fold/l (acc f lst)
+    (if (nil? lst) acc
+        (fold/l (f acc (car lst)) f (cdr lst))))
+
+;; (fold/r acc f lst) calls (f x acc) right to left.
+(defun fold/r (acc f lst)
+    (if (nil? lst) acc
+        (f (car lst) (fold/r acc f (cdr lst)))))
+
+;; -----------------------------------------------------------------------------
+;; Lists
+;; -----------------------------------------------------------------------------
+
+(defun length (lst)
+    (fold/l 0 (lambda (acc x) (inc acc)) lst))
+
+(defun reverse (lst)
+    (fold/l () (lambda (acc x) (cons x acc)) lst))
+
+(defun append (lhs rhs)
+    (if (nil? rhs) lhs
+        (fold/r rhs cons lhs)))
+
+(defun concat-list (sep lst)
+    (when (not (nil? lst))
+        (fold/l (car lst) (lambda (acc x) (concat acc sep x)) (cdr lst))))
+
+(defun sum     (lst) (fold/l 0 + lst))
+(defun product (lst) (fold/l 1 * lst))
+
+(defun map (f lst)
+    (fold/r () (lambda (x acc) (cons (f x) acc)) lst))
+
+;; keep the items for which (f x) is #true
+(defun grep (f lst)
+    (fold/r () (lambda (x acc) (if (true? (f x)) (cons x acc) acc)) lst))
+
+;; drop the items for which (f x) is #true
+(defun filter (f lst)
+    (fold/r () (lambda (x acc) (if (false? (f x)) (cons x acc) acc)) lst))
+
+(defun skip (n lst)
+    (if (== n 0) lst
+        (skip (dec n) (cdr lst))))
+
+(defun take (n lst)
+    (if (== n 0) ()
+        (cons (car lst) (take (dec n) (cdr lst)))))
+
+(defun nth (i lst)
+    (cond
+        ((nil? lst) ())
+        ((== i 0)   (car lst))
+        (#true      (nth (dec i) (cdr lst)))))
+
+(defun find (f lst)
+    (cond
+        ((nil? lst)    ())
+        ((f (car lst)) (car lst))
+        (#true         (find f (cdr lst)))))
+
+(defun member? (x lst)
+    (cond
+        ((nil? lst)         #false)
+        ((eq? x (car lst))  #true)
+        (#true              (member? x (cdr lst)))))
+
+;; (range start end step) includes both ends when the step lands on end.
+(defun range (start end step)
+    (if (>= start end)
+        (list end)
+        (cons start (range (+ start step) end step))))
+
+;; -----------------------------------------------------------------------------
+;; Association lists
+;; -----------------------------------------------------------------------------
+
+(defun assoc (k v table)
+    (cons (list k v) table))
+
+(defun lookup (k table)
+    (cond
+        ((nil? table)              :not-found)
+        ((eq? k (car (car table))) (cadr (car table)))
+        (#true                     (lookup k (cdr table)))))

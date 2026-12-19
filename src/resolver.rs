@@ -6,7 +6,7 @@
 //!
 //!   (QUOTE datum)
 //!   (IF test then else)
-//!   (LAMBDA nparams self? body)
+//!   (LAMBDA nfixed flags body)   flags: 1 = named (self slot), 2 = rest parameter
 //!   (DO e1 e2 ...)
 //!   (LET value body)        body sees the value as VAR(0)
 //!   (DEFINE global value)   top level only
@@ -15,9 +15,16 @@
 //! `(do a (let x v) b c)` becomes `(DO a (LET v (DO b c)))`. Environments
 //! are never mutated.
 //!
+//! Sugar is rewritten here and never reaches the machine:
+//!
+//!   (when c body ...)             -> (IF c (DO body ...) ())
+//!   (cond (test body ...) ...)    -> nested IFs
+//!   (case topic (value body ...)) -> LET topic, then IFs on (eq? topic value)
+//!   (and a b ...), (or a b ...)   -> LET a, then IF on it
+//!
 //! Code is allocated permanent: the collector neither frees nor scans it.
 
-use crate::heap::PAIR;
+use crate::heap::{FLOAT, PAIR, STR};
 use crate::machine::Vm;
 use crate::word::*;
 
@@ -27,6 +34,12 @@ pub const OP_LAMBDA: u32 = 2;
 pub const OP_DO: u32 = 3;
 pub const OP_LET: u32 = 4;
 pub const OP_DEFINE: u32 = 5;
+
+pub const LAMBDA_SELF: i32 = 1;
+pub const LAMBDA_REST: i32 = 2;
+
+/// A scope entry no source symbol can match: a temporary made by sugar.
+const HIDDEN: u32 = u32::MAX;
 
 type Res = Result<Word, String>;
 
@@ -63,8 +76,8 @@ impl Vm {
                 None => Word::global(self.global_id(s)),
             });
         }
-        if !d.is_cell() {
-            return Ok(d);
+        if !self.heap.is(d, PAIR) {
+            return self.copy(d); // literals, including strings and floats
         }
         let items = self.items(d)?;
         if let Some(s) = items[0].as_imm(SUB_SYM) {
@@ -101,6 +114,31 @@ impl Vm {
                         Some(_) => bad(self, "lambda expects ([name] (params) body ...)"),
                         None => self.resolve_lambda(None, items[1], &items[2..], scope),
                     };
+                }
+                if s == sp.when {
+                    if items.len() < 3 {
+                        return bad(self, "when expects (when test body ...)");
+                    }
+                    let test = self.resolve(items[1], scope, false)?;
+                    let body = self.resolve_seq(&items[2..], scope, false)?;
+                    return Ok(self.code(&[Word::op(OP_IF), test, body, Word::NIL]));
+                }
+                if s == sp.cond {
+                    return self.resolve_clauses(&items[1..], None, scope);
+                }
+                if s == sp.case {
+                    if items.len() < 2 {
+                        return bad(self, "case expects (case topic (value body ...) ...)");
+                    }
+                    let topic = self.resolve(items[1], scope, false)?;
+                    scope.push(HIDDEN);
+                    let eq = Word::global(self.global_id(sp.eq));
+                    let chain = self.resolve_clauses(&items[2..], Some(eq), scope);
+                    scope.pop();
+                    return Ok(self.code(&[Word::op(OP_LET), topic, chain?]));
+                }
+                if s == sp.and || s == sp.or {
+                    return self.resolve_logic(s == sp.and, &items[1..], scope);
                 }
                 if s == sp.do_ {
                     return self.resolve_seq(&items[1..], scope, top);
@@ -140,27 +178,79 @@ impl Vm {
         Ok(self.code(&call))
     }
 
-    /// Scope inside the body is: captured..., [self], p1 ... pn. Arguments
-    /// are consed on in order at call time, so the last parameter is VAR(0).
+    /// `cond` clauses, or `case` clauses when `eq` is given. In a case the
+    /// topic is VAR(0) wherever a test is evaluated.
+    fn resolve_clauses(&mut self, clauses: &[Word], eq: Option<Word>, scope: &mut Vec<u32>) -> Res {
+        let Some((&clause, rest)) = clauses.split_first() else {
+            return Ok(Word::NIL);
+        };
+        if !self.heap.is(clause, PAIR) {
+            return Err(format!("clause is not a list: {}", self.show(clause)));
+        }
+        let items = self.items(clause)?;
+        let mut test = self.resolve(items[0], scope, false)?;
+        if let Some(eq) = eq {
+            // A literal boolean is the test itself: (#true default ...)
+            if items[0] != Word::TRUE && items[0] != Word::FALSE {
+                test = self.code(&[eq, Word::var(0), test]);
+            }
+        }
+        let body = self.resolve_seq(&items[1..], scope, false)?;
+        let otherwise = self.resolve_clauses(rest, eq, scope)?;
+        Ok(self.code(&[Word::op(OP_IF), test, body, otherwise]))
+    }
+
+    /// (and a b c) -> (LET a (IF v (and b c) v)); `or` swaps the branches.
+    fn resolve_logic(&mut self, is_and: bool, forms: &[Word], scope: &mut Vec<u32>) -> Res {
+        match forms {
+            [] => Ok(Word::bool(is_and)),
+            [last] => self.resolve(*last, scope, false),
+            [first, rest @ ..] => {
+                let first = self.resolve(*first, scope, false)?;
+                scope.push(HIDDEN);
+                let rest = self.resolve_logic(is_and, rest, scope);
+                scope.pop();
+                let v = Word::var(0);
+                let (then, els) = if is_and { (rest?, v) } else { (v, rest?) };
+                let choice = self.code(&[Word::op(OP_IF), v, then, els]);
+                Ok(self.code(&[Word::op(OP_LET), first, choice]))
+            }
+        }
+    }
+
+    /// Scope inside the body is: captured..., [self], p1 ... pn, [rest].
+    /// Arguments are consed on in order at call time, so the last parameter
+    /// is VAR(0). A final parameter written `...name` takes the remaining
+    /// arguments as a list.
     fn resolve_lambda(&mut self, name: Option<u32>, params: Word, body: &[Word], scope: &mut Vec<u32>) -> Res {
         let params = self.items(params)?;
         let outer = scope.len();
         if let Some(n) = name {
             scope.push(n);
         }
-        for p in &params {
-            match p.as_imm(SUB_SYM) {
-                Some(s) => scope.push(s),
-                None => {
+        let mut flags = if name.is_some() { LAMBDA_SELF } else { 0 };
+        let mut nfixed = params.len();
+        for (i, p) in params.iter().enumerate() {
+            let Some(mut s) = p.as_imm(SUB_SYM) else {
+                scope.truncate(outer);
+                return Err(format!("parameter is not a symbol: {}", self.show(*p)));
+            };
+            if let Some(rest) = self.symbols[s as usize].strip_prefix("...") {
+                if i + 1 != params.len() || rest.is_empty() {
                     scope.truncate(outer);
-                    return Err(format!("parameter is not a symbol: {}", self.show(*p)));
+                    return Err(format!("a rest parameter must be named and come last: {}", self.show(*p)));
                 }
+                let rest = rest.to_string();
+                s = self.intern(&rest);
+                flags |= LAMBDA_REST;
+                nfixed -= 1;
             }
+            scope.push(s);
         }
         let body = self.resolve_seq(body, scope, false);
         scope.truncate(outer);
-        let nparams = Word::int(params.len() as i32).unwrap();
-        Ok(self.code(&[Word::op(OP_LAMBDA), nparams, Word::bool(name.is_some()), body?]))
+        let nfixed = Word::int(nfixed as i32).unwrap();
+        Ok(self.code(&[Word::op(OP_LAMBDA), nfixed, Word::int(flags).unwrap(), body?]))
     }
 
     fn resolve_seq(&mut self, forms: &[Word], scope: &mut Vec<u32>, top: bool) -> Res {
@@ -205,8 +295,15 @@ impl Vm {
         }
     }
 
-    /// Deep-copy quoted data into permanent cells.
+    /// Deep-copy quoted data and literals into permanent cells.
     fn copy(&mut self, d: Word) -> Res {
+        if self.heap.is(d, STR) {
+            let text = self.heap.str(d).to_string();
+            return Ok(self.heap.alloc_str(&text));
+        }
+        if self.heap.is(d, FLOAT) {
+            return Ok(self.heap.alloc_float(self.heap.float(d)));
+        }
         if !self.heap.is(d, PAIR) {
             return Ok(d);
         }

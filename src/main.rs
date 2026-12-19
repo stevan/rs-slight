@@ -3,16 +3,20 @@ use std::io::{BufRead, Write};
 use slight::Vm;
 
 fn main() {
-    let mut vm = Vm::new();
     let mut stats = false;
+    let mut stress = false;
+    let mut prelude = true;
     let mut files = Vec::new();
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--stats" => stats = true,
-            "--gc-stress" => vm.gc_stress = true,
+            "--gc-stress" => stress = true,
+            "--no-prelude" => prelude = false,
             _ => files.push(arg),
         }
     }
+    let mut vm = if prelude { Vm::with_prelude() } else { Vm::new() };
+    vm.gc_stress = stress;
 
     let mut failed = false;
     if files.is_empty() {
@@ -49,10 +53,11 @@ fn main() {
         vm.collect();
         let heap = &vm.heap;
         eprintln!(
-            "steps {}  collections {}  heap {} cells ({} KB)  live {} cells",
+            "steps {}  collections {}  heap {} cells + {} text bytes ({} KB)  live {} cells",
             vm.steps,
             heap.collections,
             heap.capacity(),
+            heap.text_bytes(),
             heap.bytes() / 1024,
             heap.capacity() - heap.free_count(),
         );

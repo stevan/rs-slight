@@ -1,7 +1,7 @@
 //! Values back to text.
 
 use crate::builtins::BUILTINS;
-use crate::heap::{CLOSURE, CONT, PAIR};
+use crate::heap::{CLOSURE, CONT, FLOAT, PAIR, STR};
 use crate::machine::Vm;
 use crate::word::*;
 
@@ -10,6 +10,15 @@ impl Vm {
         let mut out = String::new();
         self.show_into(w, &mut out);
         out
+    }
+
+    /// Like `show`, but a string is given as its text, without quotes.
+    pub fn display(&self, w: Word) -> String {
+        if self.heap.is(w, STR) {
+            self.heap.str(w).to_string()
+        } else {
+            self.show(w)
+        }
     }
 
     fn show_into(&self, w: Word, out: &mut String) {
@@ -54,6 +63,22 @@ impl Vm {
                         out.push(' ');
                     }
                     out.push(')');
+                }
+                FLOAT => out.push_str(&self.heap.float(w).to_string()),
+                STR => {
+                    out.push('"');
+                    for c in self.heap.str(w).chars() {
+                        match c {
+                            '"' => out.push_str("\\\""),
+                            '\\' => out.push_str("\\\\"),
+                            '\n' => out.push_str("\\n"),
+                            '\t' => out.push_str("\\t"),
+                            '\r' => out.push_str("\\r"),
+                            '\x1b' => out.push_str("\\e"),
+                            c => out.push(c),
+                        }
+                    }
+                    out.push('"');
                 }
                 CLOSURE => out.push_str("#<lambda>"),
                 CONT => out.push_str("#<continuation>"),
