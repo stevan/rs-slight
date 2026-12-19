@@ -11,6 +11,14 @@
 ;;                      raises its error here
 ;;   (kill pid)         end a process; joining it raises (error killed pid)
 ;;
+;;   (sleep ms)         wait; other processes run meanwhile
+;;   (slurp path)       read a whole file as a string
+;;   (spew path data)   write a string, or a list one item per line
+;;   (read-line)        a line from standard input, or () at the end
+;;
+;; The last four only stop the calling process. Each submits a request to
+;; the host and parks until its ticket comes back; see proc/loop.
+;;
 ;; A process is a continuation. Each of the calls above performs an effect;
 ;; the scheduler is the handler. Because the handler is `list`, running a
 ;; process until its next effect is an ordinary call that returns
@@ -27,6 +35,17 @@
 (defun recv   ()        (perform '(proc/recv)))
 (defun yield  ()        (perform '(proc/yield)))
 (defun kill   (pid)     (perform (list :proc/kill pid)))
+
+(defun io (request)
+    (let result (perform (list :proc/io request)))
+    (if (eq? (car result) :ok)
+        (cadr result)
+        (perform (cadr result))))
+
+(defun sleep     (ms)        (io (list :sleep ms)))
+(defun slurp     (path)      (io (list :slurp path)))
+(defun spew      (path data) (io (list :spew path data)))
+(defun read-line ()          (io '(read-line)))
 
 (defun join (pid)
     (let result (perform (list :proc/join pid)))
@@ -56,10 +75,11 @@
 ;; -----------------------------------------------------------------------------
 ;; The process table is a dict from pid to a record:
 ;;
-;;   (mailbox receiver parent joiners zombies)
+;;   (mailbox waiting parent joiners zombies)
 ;;
 ;;   mailbox    queue of messages not yet received
-;;   receiver   the continuation, while the process waits in (recv)
+;;   waiting    the continuation, while the process waits in (recv); or
+;;              the ticket, while it waits for I/O; otherwise ()
 ;;   parent     pid of the process that spawned it
 ;;   joiners    list of (pid . continuation) waiting in (join) on this one
 ;;   zombies    dict of finished children nobody has joined: pid -> result
@@ -120,6 +140,7 @@
 ;;   procs   the process table
 ;;   next    the next pid to hand out
 ;;   main    () until process 1 finishes, then its result
+;;   io      dict from ticket to (pid . k), for processes waiting on I/O
 ;; -----------------------------------------------------------------------------
 
 (defun run (main)
@@ -127,18 +148,42 @@
         (proc/push () (list 1 :start main))
         (dict-put () 1 (list () () 0 () ()))
         2
+        ()
         ()))
 
-(defun proc/loop (queue procs next main)
-    (if (nil? queue)
-        (proc/done procs main)
-        (do
-            (let entry (car (car queue)))
-            (let queue (proc/rest queue))
-            (if (dict-has? procs (car entry))
-                (proc/event (car entry) (proc/step entry) queue procs next main)
-                ;; killed while it was waiting its turn
-                (proc/loop queue procs next main)))))
+;; While any I/O is in flight, each pass first collects whatever has
+;; finished. With processes ready to run that check does not wait; with
+;; none, it waits for the next completion, which is the only time the
+;; machine is idle.
+(defun proc/loop (queue procs next main io)
+    (cond
+        ((not (nil? io))
+            (let done (io-poll (if (nil? queue) () 0)))
+            (cond
+                ((not (nil? done))
+                    (let woken (proc/deliver (dict-get io (car done) ()) (cadr done) queue procs))
+                    (proc/loop (car woken) (cdr woken) next main (dict-del io (car done))))
+                ((nil? queue) (proc/done procs main))
+                (#true        (proc/turn queue procs next main io))))
+        ((nil? queue) (proc/done procs main))
+        (#true        (proc/turn queue procs next main io))))
+
+(defun proc/turn (queue procs next main io)
+    (let entry (car (car queue)))
+    (let queue (proc/rest queue))
+    (if (dict-has? procs (car entry))
+        (proc/event (car entry) (proc/step entry) queue procs next main io)
+        ;; killed while it was waiting its turn
+        (proc/loop queue procs next main io)))
+
+;; Hand a finished ticket's result to the process that asked, if it is
+;; still alive. `waiter` is (pid . k). Gives (queue . procs).
+(defun proc/deliver (waiter result queue procs)
+    (let rec (if (nil? waiter) () (dict-get procs (car waiter) ())))
+    (if (nil? rec)
+        (cons queue procs)
+        (cons (proc/push queue (list (car waiter) (cdr waiter) result))
+              (dict-put procs (car waiter) (cons (car rec) (cons () (cddr rec)))))))
 
 ;; Run one process until its next effect. Gives (effect k), or a
 ;; three-element (exit value exit) when the process returns.
@@ -147,16 +192,16 @@
         (handle (lambda () (list :exit ((caddr entry)) :exit)) list)
         (resume (cadr entry) (caddr entry))))
 
-(defun proc/event (pid event queue procs next main)
+(defun proc/event (pid event queue procs next main io)
     (if (nil? (cddr event))
-        (proc/effect pid (car event) (cadr event) queue procs next main)
-        (proc/exit pid (list :ok (cadr event)) queue procs next main)))
+        (proc/effect pid (car event) (cadr event) queue procs next main io)
+        (proc/exit pid (list :ok (cadr event)) queue procs next main io)))
 
-(defun proc/exit (pid result queue procs next main)
+(defun proc/exit (pid result queue procs next main io)
     (let reaped (proc/reap pid result queue procs))
-    (proc/loop (car reaped) (cdr reaped) next (if (== pid 1) result main)))
+    (proc/loop (car reaped) (cdr reaped) next (if (== pid 1) result main) io))
 
-(defun proc/effect (pid eff k queue procs next main)
+(defun proc/effect (pid eff k queue procs next main io)
     (let rec (dict-get procs pid ()))
     (case (if (cons? eff) (car eff) ())
         (:proc/recv
@@ -164,11 +209,11 @@
                 ;; nothing waiting: park until a send arrives
                 (proc/loop queue
                     (dict-put procs pid (cons () (cons k (cddr rec))))
-                    next main)
+                    next main io)
                 (proc/loop
                     (proc/push queue (list pid k (car (car (car rec)))))
                     (dict-put procs pid (cons (proc/rest (car rec)) (cdr rec)))
-                    next main)))
+                    next main io)))
 
         (:proc/send
             (let to   (cadr eff))
@@ -178,32 +223,32 @@
             (cond
                 ;; sending to a process that is gone is not an error
                 ((nil? trec)
-                    (proc/loop queue procs next main))
+                    (proc/loop queue procs next main io))
                 ;; it is waiting in recv: hand the message straight over
-                ((not (nil? (cadr trec)))
+                ((continuation? (cadr trec))
                     (proc/loop
                         (proc/push queue (list to (cadr trec) msg))
                         (dict-put procs to (cons (car trec) (cons () (cddr trec))))
-                        next main))
+                        next main io))
                 (#true
                     (proc/loop queue
                         (dict-put procs to (cons (proc/push (car trec) msg) (cdr trec)))
-                        next main))))
+                        next main io))))
 
         (:proc/yield
-            (proc/loop (proc/push queue (list pid k ())) procs next main))
+            (proc/loop (proc/push queue (list pid k ())) procs next main io))
 
         (:proc/spawn
             (proc/event pid (resume k next)
                 (proc/push queue (list next :start (cadr eff)))
                 (dict-put procs next (list () () pid () ()))
-                (+ next 1) main))
+                (+ next 1) main io))
 
         (:proc/self
-            (proc/event pid (resume k pid) queue procs next main))
+            (proc/event pid (resume k pid) queue procs next main io))
 
         (:proc/parent
-            (proc/event pid (resume k (caddr rec)) queue procs next main))
+            (proc/event pid (resume k (caddr rec)) queue procs next main io))
 
         (:proc/join
             (let to   (cadr eff))
@@ -217,7 +262,7 @@
                             (list (car trec) (cadr trec) (caddr trec)
                                   (cons (cons pid k) (proc/joiners trec))
                                   (proc/zombies trec)))
-                        next main))
+                        next main io))
                 ;; a finished child of ours: collect its result
                 ((not (nil? held))
                     (proc/loop
@@ -225,32 +270,47 @@
                         (dict-put procs pid
                             (list (car rec) (cadr rec) (caddr rec) (proc/joiners rec)
                                   (dict-del (proc/zombies rec) to)))
-                        next main))
+                        next main io))
                 (#true
                     (proc/event pid
                         (resume k (list :error (list :error :no-process to)))
-                        queue procs next main))))
+                        queue procs next main io))))
 
         (:proc/kill
-            (let to (cadr eff))
-            (if (dict-has? procs to)
+            (let to   (cadr eff))
+            (let trec (dict-get procs to ()))
+            (if (nil? trec)
+                (proc/loop (proc/push queue (list pid k to)) procs next main io)
                 (do
                     (let result (list :error (list :error :killed to)))
                     (let reaped (proc/reap to result queue procs))
                     (let main   (if (== to 1) result main))
+                    ;; if it was waiting for I/O, nobody wants the answer now
+                    (let io     (if (num? (cadr trec))
+                                    (dict-del io (io-cancel (cadr trec)))
+                                    io))
                     (if (== to pid)
-                        (proc/loop (car reaped) (cdr reaped) next main)
-                        (proc/loop (proc/push (car reaped) (list pid k to)) (cdr reaped) next main)))
-                (proc/loop (proc/push queue (list pid k to)) procs next main)))
+                        (proc/loop (car reaped) (cdr reaped) next main io)
+                        (proc/loop (proc/push (car reaped) (list pid k to)) (cdr reaped) next main io)))))
+
+        (:proc/io
+            (let ticket (io-submit (cadr eff)))
+            (if (num? ticket)
+                (proc/loop queue
+                    (dict-put procs pid (cons (car rec) (cons ticket (cddr rec))))
+                    next main
+                    (dict-put io ticket (cons pid k)))
+                ;; not a request the host understands: raise in the process
+                (proc/event pid (resume k ticket) queue procs next main io)))
 
         ;; an error nothing inside the process handled: the process dies
         (:error
             (proc/report pid eff k rec)
-            (proc/exit pid (list :error eff) queue procs next main))
+            (proc/exit pid (list :error eff) queue procs next main io))
 
         ;; not ours: pass it to whatever handler is outside (run ...)
         (#true
-            (proc/event pid (resume k (perform eff)) queue procs next main))))
+            (proc/event pid (resume k (perform eff)) queue procs next main io))))
 
 ;; Nothing left to run. Processes still waiting when the main one has
 ;; finished are dropped; if the main one is among them, that is a deadlock.

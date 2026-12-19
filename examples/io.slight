@@ -1,0 +1,24 @@
+;; Timers and files. An operation stops only the process that asked for it:
+;; the two tickers and the file work below all overlap.
+;;
+;;   slight examples/io.slight
+
+(defun ticker (name ms n)
+    (when (> n 0)
+        (sleep ms)
+        (print name " " n)
+        (ticker name ms (dec n))))
+
+(run (lambda ()
+    (let started (now))
+    (let slow (fork (ticker "slow" 100 2)))
+    (let fast (fork (ticker "fast" 30 5)))
+
+    (spew "/tmp/slight-example.txt" (list "one" "two" 3))
+    (print "read back: " (ast->str (slurp "/tmp/slight-example.txt")))
+    (print "a missing file: " (try (lambda () (slurp "/no/such/file")) caddr))
+
+    (join slow)
+    (join fast)
+    (print "all of that took about " (* 10 (round (/ (- (now) started) 10))) " ms")
+    (print "it is now " (localtime))))

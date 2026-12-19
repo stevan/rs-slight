@@ -8,10 +8,12 @@
 //!   machine   the evaluator: two states, five frame kinds, segmented stack
 //!   builtins  primitives, including handle / perform / resume
 //!   debug     source positions and stack traces
+//!   io        the host's completion queue: timers and file work
 
 pub mod builtins;
 pub mod debug;
 pub mod heap;
+pub mod io;
 pub mod machine;
 pub mod printer;
 pub mod reader;

@@ -13,6 +13,7 @@ of them: `try` is five lines of the Prelude, and the process scheduler is
 ```
 cargo run --release -- examples/ping-pong.slight
 cargo run --release -- examples/ring.slight -- 1000 100
+cargo run --release -- examples/io.slight
 cargo run --release -- --stats examples/fib.slight
 cargo run --release -- lib/Test.slight tests/slight/strings.slight
 cargo run --release                 # a line-at-a-time REPL
@@ -124,6 +125,9 @@ language. Nothing in the machine knows about it.
 | `(yield)` | let the other runnable processes go first |
 | `(join pid)` | wait for a process; gives its value or raises its error |
 | `(kill pid)` | end a process, which may be the caller |
+| `(sleep ms)` | wait, while other processes run |
+| `(slurp path)`, `(spew path data)` | read or write a whole file |
+| `(read-line)` | a line of standard input, or `()` at the end |
 
 ```
 (defun counter (n)
@@ -161,10 +165,43 @@ How it behaves:
   itself stuck, `run` raises `(error deadlock pids)`.
 - **Other effects pass through.** An effect the scheduler does not know is
   performed again outside `run`, and the answer is handed back.
+- **I/O stops only the caller.** `sleep`, `slurp`, `spew` and `read-line`
+  park the calling process until the host has an answer. A failure is
+  raised in that process as `(error io "message")`. Killing a process that
+  is waiting cancels its request. These calls only work inside `run`.
 
 The scheduler is a loop that carries a run queue and a process table as
 arguments. Running a process until its next effect is an ordinary call,
 `(resume k value)`, that returns `(effect k)`.
+
+## Input and output
+
+The machine never waits inside an operation. The host offers a completion
+queue through four builtins:
+
+| Call | Meaning |
+|---|---|
+| `(io-submit request)` | start an operation; gives a ticket at once |
+| `(io-poll ms)` | the next finished `(ticket result)`, waiting at most `ms`; `()` if none. `(io-poll ())` waits as long as anything is pending |
+| `(io-cancel ticket)` | lose interest in a ticket |
+| `(io-pending)` | how many tickets are outstanding |
+
+Requests are `(sleep ms)`, `(slurp path)`, `(spew path data)` and
+`(read-line)`. A result is `(ok value)` or `(error payload)`.
+
+The scheduler keeps a dictionary from ticket to parked process. While any
+ticket is outstanding it polls without waiting between turns; when no
+process can run, it polls with no limit, and that is the only time the
+program is idle.
+
+On the host side timers sit in a heap and are fired by the poll itself, so
+a thousand sleeping processes cost no threads. File and terminal reads
+cannot be polled for readiness, so they run on up to four worker threads,
+started on first use. Workers hand back plain Rust data, and only the
+interpreter thread turns it into heap values, so the heap is never locked.
+
+`(now)` gives milliseconds since 1970 and `(localtime)` a UTC date string;
+both answer immediately.
 
 ## Stack traces
 
@@ -266,12 +303,13 @@ Release build on x86-64 Linux, one run each:
 
 | | |
 |---|---|
-| Binary | 464 KB |
+| Binary | 536 KB |
 | Resident memory at an idle REPL, Prelude loaded | 2.6 MB |
 | Prelude and process library | about 2,400 cells (21 KB) of permanent code |
 | `fib 25` (5.6M steps) | 0.06 s in a 15 KB heap, Prelude included |
 | 100,000 parked continuations | 10 cells (90 bytes) each |
 | 1,000,000-iteration tail loop | heap stays at or under 2048 cells (asserted in the tests) |
+| 1,000 processes asleep at once | 3.3 MB resident, one thread |
 | 10 MB of strings built and dropped | arena back under 64 KB (asserted in the tests) |
 
 The ring benchmark (`examples/ring.slight`) against the same program in
@@ -291,8 +329,9 @@ the room the collector keeps free.
 ## Not here yet
 
 - Macros, `eval` and `slight/parse`.
-- I/O beyond `print`: files, the terminal, timers, anything asynchronous.
-- Selective receive, links and monitors, timeouts.
+- The terminal: keys, cursor, screen. Sockets. Reading a file in pieces.
+- I/O outside `run`: top-level code is not a process, so it cannot `sleep`.
+- Selective receive, links and monitors, `recv` with a timeout.
 - Small strings stored inside the cell. A one-character string currently
   costs 14 bytes.
 - Preemption. A scheduler written in the language is cooperative; preempting
@@ -303,5 +342,5 @@ the room the collector keeps free.
   `send` and `recv`.
 - Cloning a continuation (the explicit, pay-per-use route to multi-shot).
 - Heap shrinking, and a hard heap limit.
-- `no_std`. The core uses `Vec`, `HashMap` and `String` from the standard
-  library for the heap arrays and the symbol table.
+- `no_std`, and a split into a dependency-free core and a host. The core
+  uses `Vec`, `HashMap` and `String`; `io.rs` uses threads and channels.

@@ -1,0 +1,21 @@
+;; Reads lines from standard input while a clock ticks in the background.
+;;
+;;   slight examples/echo.slight
+
+(defun clock (n)
+    (sleep 1000)
+    (print "  (" n " s)")
+    (clock (inc n)))
+
+(defun echo ()
+    (let line (read-line))
+    (when (not (nil? line))
+        (print "you said: " (uc line))
+        (echo)))
+
+(run (lambda ()
+    (let ticking (fork (clock 1)))
+    (print "type something; end with ctrl-d")
+    (echo)
+    (kill ticking)
+    :bye))

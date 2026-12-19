@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::io::Write;
 
 use crate::heap::{CLOSURE, CONT, DICT, EXT, FLOAT, PAIR, STR};
+use crate::io::{Done, Request};
 use crate::machine::{Fault, Step, Vm};
 use crate::word::*;
 
@@ -42,7 +43,7 @@ builtins! {
     IsNil "nil?" 1; IsNull "null?" 1; IsAtom "atom?" 1; IsList "list?" 1;
     IsCons "cons?" 1; IsPair "pair?" 1; IsSym "sym?" 1; IsStr "str?" 1; IsNum "num?" 1;
     IsBool "bool?" 1; IsLiteral "literal?" 1; IsLambda "lambda?" 1; IsBuiltin "builtin?" 1;
-    IsCallable "callable?" 1; IsTrue "true?" 1; IsFalse "false?" 1; TypeOf "type-of" 1;
+    IsCallable "callable?" 1; IsContinuation "continuation?" 1; IsTrue "true?" 1; IsFalse "false?" 1; TypeOf "type-of" 1;
     Not "not" 1;
     // pairs and lists
     Cons "cons" 2; Car "car" 1; Cdr "cdr" 1; Head "head" 1; Tail "tail" 1;
@@ -50,6 +51,9 @@ builtins! {
     // dictionaries: immutable maps from integers, symbols or booleans
     DictGet "dict-get" 3; DictPut "dict-put" 3; DictDel "dict-del" 2;
     DictHas "dict-has?" 2; DictKeys "dict-keys" 1;
+    // input and output: a completion queue (see io.rs)
+    IoSubmit "io-submit" 1; IoPoll "io-poll" 1; IoCancel "io-cancel" 1; IoPending "io-pending" 0;
+    Now "now" 0; Localtime "localtime" 0;
     // utilities
     Print "print" ANY; Pprint "pprint" 1; AstToStr "ast->str" 1; Gensym "gensym" 0;
     Apply "apply" 2; Raise "raise" 1;
@@ -281,6 +285,7 @@ impl Vm {
             B::IsLambda => Word::bool(self.heap.is(x, CLOSURE)),
             B::IsBuiltin => Word::bool(x.as_imm(SUB_BUILTIN).is_some()),
             B::IsCallable => Word::bool(self.heap.is(x, CLOSURE) || x.as_imm(SUB_BUILTIN).is_some()),
+            B::IsContinuation => Word::bool(self.heap.is(x, CONT)),
             B::IsTrue => Word::bool(x == Word::TRUE),
             B::IsFalse => Word::bool(x == Word::FALSE),
             B::TypeOf => {
@@ -351,6 +356,70 @@ impl Vm {
                 self.dict_keys(x, 0, 0, &mut keys);
                 keys.sort_by_key(|w| w.0);
                 self.list(PAIR, &keys)
+            }
+
+            B::IoSubmit => match self.io_request(x) {
+                // A ticket, or (error payload) if the request makes no
+                // sense. It does not raise: the caller is a scheduler, and
+                // the mistake belongs to one of its processes.
+                Some(request) => Word::int(self.io.submit(request) as i32).unwrap(),
+                None => {
+                    let kind = Word::sym(self.intern("bad-io-request"));
+                    let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, x]);
+                    let tag = Word::sym(self.special.error);
+                    self.list(PAIR, &[tag, payload])
+                }
+            },
+            B::IoPoll => {
+                // (io-poll ms) waits at most ms; (io-poll ()) waits for as
+                // long as anything is pending. Gives (ticket result) or ().
+                let timeout = if x == Word::NIL {
+                    None
+                } else {
+                    Some(std::time::Duration::from_secs_f64(self.want_num(x)?.max(0.0) / 1000.0))
+                };
+                match self.io.poll(timeout) {
+                    None => Word::NIL,
+                    Some((ticket, outcome)) => {
+                        let result = match outcome {
+                            Ok(done) => {
+                                let value = match done {
+                                    Done::Unit => Word::TRUE,
+                                    Done::Nothing => Word::NIL,
+                                    Done::Text(text) => self.heap.alloc_str(&text),
+                                };
+                                let ok = Word::sym(self.intern("ok"));
+                                self.list(PAIR, &[ok, value])
+                            }
+                            Err(message) => {
+                                let kind = Word::sym(self.intern("io"));
+                                let message = self.heap.alloc_str(&message);
+                                let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, message]);
+                                self.list(PAIR, &[Word::sym(self.special.error), payload])
+                            }
+                        };
+                        self.list(PAIR, &[Word::int(ticket as i32).unwrap(), result])
+                    }
+                }
+            }
+            B::IoCancel => {
+                let ticket = self.want_index(x)?;
+                self.io.cancel(ticket as u32);
+                x
+            }
+            B::IoPending => Word::int(self.io.pending() as i32).unwrap(),
+            B::Now => {
+                // milliseconds since 1970
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0.0, |d| d.as_millis() as f64);
+                self.number(ms)
+            }
+            B::Localtime => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                self.heap.alloc_str(&crate::io::utc_string(secs))
             }
 
             B::Print => {
@@ -462,6 +531,43 @@ impl Vm {
             p = self.heap.get(p, 1);
         }
         Ok(out)
+    }
+
+    // -- input and output ----------------------------------------------------
+
+    /// Read a request such as (sleep 100) or (slurp "path") into plain data
+    /// that can be handed to another thread.
+    fn io_request(&self, request: Word) -> Option<Request> {
+        let mut items = Vec::new();
+        let mut p = request;
+        while self.heap.is(p, PAIR) {
+            items.push(self.heap.get(p, 0));
+            p = self.heap.get(p, 1);
+        }
+        let name = &self.symbols[items.first()?.as_imm(SUB_SYM)? as usize];
+        let text = |w: &Word| self.heap.is(*w, STR).then(|| self.heap.str(*w).to_string());
+        match (name.as_str(), &items[1..]) {
+            ("sleep", [ms]) => {
+                let ms = self.num_of(*ms)?;
+                (ms >= 0.0).then(|| Request::Sleep(std::time::Duration::from_secs_f64(ms / 1000.0)))
+            }
+            ("slurp", [path]) => Some(Request::Slurp(text(path)?)),
+            ("spew", [path, data]) => {
+                // a string, or a list written one item per line
+                let data = text(data).or_else(|| {
+                    let mut lines = Vec::new();
+                    let mut p = *data;
+                    while self.heap.is(p, PAIR) {
+                        lines.push(self.display(self.heap.get(p, 0)));
+                        p = self.heap.get(p, 1);
+                    }
+                    (p == Word::NIL).then(|| lines.join("\n"))
+                })?;
+                Some(Request::Spew(text(path)?, data))
+            }
+            ("read-line", []) => Some(Request::ReadLine),
+            _ => None,
+        }
     }
 
     // -- dictionaries --------------------------------------------------------

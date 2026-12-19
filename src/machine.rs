@@ -91,6 +91,8 @@ pub struct Vm {
     pub(crate) sources: Vec<(u32, String)>,
     /// The call being applied, while a builtin runs.
     pub(crate) fault_site: Word,
+
+    pub(crate) io: crate::io::Io,
 }
 
 impl Vm {
@@ -139,6 +141,7 @@ impl Vm {
             functions: Vec::new(),
             sources: Vec::new(),
             fault_site: Word::NIL,
+            io: crate::io::Io::new(),
         };
         vm.special = Special {
             quote: vm.intern("quote"),
