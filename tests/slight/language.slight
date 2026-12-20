@@ -14,6 +14,27 @@
 (defun count-args (...args) (length args))
 (defun head-and-rest (first ...others) (list first others))
 
+;; One clause for each kind of pattern.
+(defun shape (x)
+    (match x
+        (()                 :empty)
+        (0                  :zero)
+        ("hi"               :greeting)
+        (#true              :yes)
+        (:stop              :stop)
+        ((:add n)           (list :add n))
+        ((:move (x y) _)    (list :move x y))
+        ((:all ...rest)     (list :all rest))
+        ((a b)              (list :pair b a))
+        ('(1 2 3)           :one-two-three)
+        ((first ...others)  (list :list first others))
+        (other              (list :other other))))
+
+(defun match-length (xs n)
+    (match xs
+        (()           n)
+        ((_ ...rest)  (match-length rest (inc n)))))
+
 (run-tests (list
     (diag "keywords")
     (is :foo 'foo ":name is a quoted symbol")
@@ -34,6 +55,32 @@
     (is (describe "s") "the string s" "string")
     (is (describe :zzz) "something else" "default")
     (is (case (+ 1 1) (2 (let x 10) (* x 2))) 20 "a clause body is a sequence")
+
+    (diag "match")
+    (is (map shape (list () 0 "hi" #true :stop)) (list :empty :zero :greeting :yes :stop)
+        "literals: (), a number, a string, a boolean, a quoted symbol")
+    (is (shape '(add 5)) (list :add 5) "a list headed by a symbol binds the rest by position")
+    (is (shape '(move (1 2) z)) (list :move 1 2) "patterns nest, and _ takes anything")
+    (is (list (shape '(all 1 2)) (shape '(all))) (list (list :all '(1 2)) (list :all ()))
+        "...rest takes what is left, which may be nothing")
+    (is (shape '(7 8)) (list :pair 8 7) "a list pattern fits only a list of that length")
+    (is (shape '(1 2 3)) :one-two-three "quoted data is compared whole")
+    (is (shape '(4 5 6 7)) (list :list 4 '(5 6 7)) "the first clause to fit is taken")
+    (is (list (shape 3.5) (shape "x")) (list (list :other 3.5) (list :other "x")) "a name takes anything")
+    (is (shape '(add)) (list :list :add ()) "too few items for one clause falls to the next")
+    (is (try (lambda () (match 5 (6 :six) ((a) a))) (lambda (e) e)) (list :error :no-match 5)
+        "a value nothing fits is an error")
+    (is (try (lambda () (match 5)) cadr) :no-match "as is a match with no clauses")
+    (is (match '(1 2) ((a b) (let c (+ a b)) (* c 10))) 30 "a clause body is a sequence")
+    (is ((lambda (a) (list (match '(1 2) ((a b) (+ a b))) a)) :outer) (list 3 :outer)
+        "names are bound in the clause only")
+    (is ((lambda (b) (match 1 ((a b) :first) (_ b))) :outer) :outer
+        "and a pattern that does not fit binds nothing for the clauses after it")
+    (is ((lambda (car cdr eq? cons? nil?) (match '(1 (2)) ((1 (x)) x))) 1 2 3 4 5) 2
+        "locals named like the functions a pattern uses do not disturb it")
+    (is (match (list 1 2) ((x _) (match (list x 3) ((1 y) (list x y))))) (list 1 3) "matches nest")
+    (is (match-length (range 1 5000 1) 0) 5000 "a loop through match runs in constant space")
+    (is (match (cons 1 2) ((a ...b) (list a b))) (list 1 2) "...rest takes the tail of a pair, list or not")
 
     (diag "and / or")
     (is (and 1 2 3) 3 "and gives the last value")

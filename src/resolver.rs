@@ -22,6 +22,9 @@
 //!   (when c body ...)             -> (IF c (DO body ...) ())
 //!   (cond (test body ...) ...)    -> nested IFs
 //!   (case topic (value body ...)) -> LET topic, then IFs on (eq? topic value)
+//!   (match topic (pattern body ...)) -> LET topic, then for each clause an IF
+//!                                    on the pattern's tests, and a LET for
+//!                                    each name it binds
 //!   (and a b ...), (or a b ...)   -> LET a, then IF on it
 //!   (fork body ...)               -> (proc/spawn (lambda () body ...))
 //!
@@ -64,6 +67,13 @@ const HIDDEN: u32 = u32::MAX;
 enum Bound {
     Value(Word),
     Function(Word, Vec<Word>),
+}
+
+/// What a pattern asks of a part of the topic.
+enum PatternTest {
+    Cons,
+    Nil,
+    Equal(Word),
 }
 
 /// The trace label of a lambda with no name.
@@ -180,6 +190,17 @@ impl Vm {
                     let eq = Word::global(self.global_id(sp.eq));
                     let chain = self.resolve_clauses(&items[2..], Some(eq), scope);
                     scope.pop();
+                    return Ok(self.code(&[Word::op(OP_LET), topic, chain?]));
+                }
+                if s == sp.match_ {
+                    if items.len() < 2 {
+                        return bad(self, "match expects (match topic (pattern body ...) ...)");
+                    }
+                    let topic = self.resolve(items[1], scope, false)?;
+                    scope.push(HIDDEN);
+                    let at = scope.len() - 1;
+                    let chain = self.resolve_match(&items[2..], at, scope);
+                    scope.truncate(at);
                     return Ok(self.code(&[Word::op(OP_LET), topic, chain?]));
                 }
                 if s == sp.fork {
@@ -311,6 +332,181 @@ impl Vm {
         let body = self.resolve_seq(&items[1..], scope, false)?;
         let otherwise = self.resolve_clauses(rest, eq, scope)?;
         Ok(self.code(&[Word::op(OP_IF), test, body, otherwise]))
+    }
+
+    // -- match ------------------------------------------------------------------
+    //
+    // A pattern is:
+    //
+    //   _              anything, binding nothing
+    //   name           anything, bound to name
+    //   a literal      a number, a string, #true, #false or (), by eq?
+    //   'x  :x  '(..)  quoted data, by eq?
+    //   (p ...)        a list of exactly that many items, each fitting its
+    //                  pattern
+    //   (p ... ...r)   a list of at least that many; r is bound to the rest
+    //
+    // It is lowered to tests on parts of the topic, and bindings of parts of
+    // the topic. A part is reached by a path of cars and cdrs. The tests are
+    // in an order that makes each one safe: a part is only looked into after
+    // the test that it is a pair. The names are bound only in the clause's
+    // body, so nothing of a pattern is seen by the clauses after it or by
+    // the code after the match.
+    //
+    // The tests call list/car, list/cdr, type/cons?, type/nil? and cmp/eq?
+    // as globals, by number, so a local of the same name does not change
+    // what a pattern means.
+
+    /// The clauses of a match whose topic is the scope entry `at`.
+    fn resolve_match(&mut self, clauses: &[Word], at: usize, scope: &mut Vec<u32>) -> Res {
+        let topic = |scope: &Vec<u32>| Word::var((scope.len() - 1 - at) as u32);
+        let Some((&clause, rest)) = clauses.split_first() else {
+            // nothing fitted
+            let fail = Word::global(self.global_id(self.special.no_match));
+            return Ok(self.code(&[fail, topic(scope)]));
+        };
+        if !self.heap.is(clause, PAIR) {
+            return Err(format!("clause is not a list: {}", self.show(clause)));
+        }
+        let items = self.items(clause)?;
+        let outer = self.cur_line;
+        self.cur_line = self.line_of(clause);
+        let r = self.resolve_match_clause(&items, rest, at, scope);
+        self.cur_line = outer;
+        r
+    }
+
+    fn resolve_match_clause(&mut self, items: &[Word], rest: &[Word], at: usize, scope: &mut Vec<u32>) -> Res {
+        let mut tests = Vec::new();
+        let mut binds = Vec::new();
+        self.lower_pattern(items[0], &mut Vec::new(), &mut tests, &mut binds)?;
+
+        // (IF t1 (IF t2 ... #true #false) #false): one value, so that the
+        // clauses after this one are written once
+        let mut test = Word::TRUE;
+        for (path, what) in tests.iter().rev() {
+            let part = self.path_code(path, at, scope);
+            let one = match what {
+                PatternTest::Cons => {
+                    let f = Word::global(self.global_id(self.special.is_cons));
+                    self.code(&[f, part])
+                }
+                PatternTest::Nil => {
+                    let f = Word::global(self.global_id(self.special.is_nil));
+                    self.code(&[f, part])
+                }
+                PatternTest::Equal(literal) => {
+                    let f = Word::global(self.global_id(self.special.eq));
+                    self.code(&[f, part, *literal])
+                }
+            };
+            test = if test == Word::TRUE { one } else { self.code(&[Word::op(OP_IF), one, test, Word::FALSE]) };
+        }
+
+        let body = self.resolve_match_body(&binds, &items[1..], at, scope)?;
+        if tests.is_empty() {
+            // fits anything: the clauses after it can never be reached
+            return Ok(body);
+        }
+        let otherwise = self.resolve_match(rest, at, scope)?;
+        Ok(self.code(&[Word::op(OP_IF), test, body, otherwise]))
+    }
+
+    /// A LET for each name, innermost last, round the body.
+    fn resolve_match_body(&mut self, binds: &[(u32, Vec<bool>)], body: &[Word], at: usize, scope: &mut Vec<u32>) -> Res {
+        let Some(((name, path), more)) = binds.split_first() else {
+            return self.resolve_seq(body, scope, false);
+        };
+        let value = self.path_code(path, at, scope);
+        scope.push(*name);
+        let inner = self.resolve_match_body(more, body, at, scope);
+        scope.pop();
+        Ok(self.code(&[Word::op(OP_LET), value, inner?]))
+    }
+
+    /// The code for a part of the topic: `true` is a cdr, `false` a car.
+    fn path_code(&mut self, path: &[bool], at: usize, scope: &[u32]) -> Word {
+        let car = Word::global(self.global_id(self.special.car));
+        let cdr = Word::global(self.global_id(self.special.cdr));
+        let mut code = Word::var((scope.len() - 1 - at) as u32);
+        for &step in path {
+            code = self.code(&[if step { cdr } else { car }, code]);
+        }
+        code
+    }
+
+    /// The tests and bindings for the part of the topic at `path` to fit
+    /// pattern `p`.
+    fn lower_pattern(
+        &mut self,
+        p: Word,
+        path: &mut Vec<bool>,
+        tests: &mut Vec<(Vec<bool>, PatternTest)>,
+        binds: &mut Vec<(u32, Vec<bool>)>,
+    ) -> Result<(), String> {
+        let sp = self.special;
+        if let Some(s) = p.as_imm(SUB_SYM) {
+            if self.symbols[s as usize].starts_with("...") {
+                return Err(format!("a rest pattern must come last in a list: {}", self.show(p)));
+            }
+            if s != sp.underscore {
+                if binds.iter().any(|(name, _)| *name == s) {
+                    return Err(format!("a pattern binds {} twice", self.show(p)));
+                }
+                binds.push((s, path.clone()));
+            }
+            return Ok(());
+        }
+        if p == Word::NIL {
+            tests.push((path.clone(), PatternTest::Nil));
+            return Ok(());
+        }
+        if !self.heap.is(p, PAIR) {
+            let literal = self.copy(p)?;
+            tests.push((path.clone(), PatternTest::Equal(literal)));
+            return Ok(());
+        }
+        let items = self.items(p)?;
+        if items[0].as_imm(SUB_SYM) == Some(sp.quote) {
+            if items.len() != 2 {
+                return Err(format!("quote expects one argument: {}", self.show(p)));
+            }
+            let datum = self.copy(items[1])?;
+            let literal = self.code(&[Word::op(OP_QUOTE), datum]);
+            tests.push((path.clone(), PatternTest::Equal(literal)));
+            return Ok(());
+        }
+        // a list: each item at the car of one more cdr
+        let rest = items.last().and_then(|last| last.as_imm(SUB_SYM)).and_then(|s| {
+            let name = self.symbols[s as usize].strip_prefix("...")?.to_string();
+            Some(name)
+        });
+        let fixed = if rest.is_some() { &items[..items.len() - 1] } else { &items[..] };
+        let depth = path.len();
+        for &item in fixed {
+            tests.push((path.clone(), PatternTest::Cons));
+            path.push(false);
+            self.lower_pattern(item, path, tests, binds)?;
+            path.pop();
+            path.push(true);
+        }
+        match rest {
+            None => tests.push((path.clone(), PatternTest::Nil)),
+            Some(name) if name.is_empty() => {
+                return Err(format!("a rest pattern must be named: {}", self.show(p)));
+            }
+            Some(name) => {
+                let s = self.intern(&name);
+                if s != sp.underscore {
+                    if binds.iter().any(|(bound, _)| *bound == s) {
+                        return Err(format!("a pattern binds {name} twice"));
+                    }
+                    binds.push((s, path.clone()));
+                }
+            }
+        }
+        path.truncate(depth);
+        Ok(())
     }
 
     /// (and a b c) -> (LET a (IF v (and b c) v)); `or` swaps the branches.

@@ -63,10 +63,11 @@ library. Anything after `--` is given to the program as the list `@ARGV`.
 | `(when test body ...)` | sugar for `if` with no else |
 | `(cond (test body ...) ...)` | first true test wins |
 | `(case topic (value body ...) ... (#true default ...))` | compares with `eq?` |
+| `(match topic (pattern body ...) ...)` | first pattern that fits; binds the names in it |
 | `(and a b ...)`, `(or a b ...)` | short-circuit; give the deciding value |
 | `(fork body ...)` | `(proc/spawn (lambda () body ...))` |
 
-The last five are rewritten by the resolver into `if` and `let`; the machine
+The last six are rewritten by the resolver into `if` and `let`; the machine
 never sees them.
 
 **Values.** Numbers, strings, symbols, booleans (`#true`, `#false`), `()`,

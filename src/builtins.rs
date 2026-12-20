@@ -145,6 +145,7 @@ builtins! {
     SysUsers "sys/users" 1, "(sys/users name)", "The globals whose definitions mention this one, under any of its names, as a sorted list of symbols. Found by reading their source, so a local variable of the same name counts too.";
 
     // err/
+    NoMatch "err/no-match" 1, "(err/no-match value)", "Raise (error no-match value). What a match does with a value that none of its patterns fits.";
     Raise "err/raise" 1, "(err/raise value)", "Raise (error raised value).";
 
     // ctl/
@@ -782,6 +783,7 @@ impl Vm {
                     }
                 }
             }
+            B::NoMatch => return self.raise("no-match", x),
             B::Raise => {
                 let kind = Word::sym(self.intern("raised"));
                 let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, x]);

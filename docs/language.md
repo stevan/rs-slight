@@ -349,6 +349,81 @@ stack size.
 (or #false () 7)                     ; => 7
 ```
 
+### Matching
+
+`match` chooses a clause by the shape of a value, and names the parts.
+
+```lisp
+(defun area (shape)
+    (match shape
+        ((:circle r)        (* 3 (* r r)))
+        ((:rect w h)        (* w h))
+        ((:square side)     (* side side))
+        (_                  0)))
+(area '(rect 3 4))                   ; => 12
+(area '(circle 2))                   ; => 12
+(area "nonsense")                    ; => 0
+```
+
+The clauses are tried in order, and the first whose pattern fits is taken.
+A pattern is one of:
+
+| Pattern | Fits |
+|---|---|
+| `_` | anything, and binds nothing |
+| `name` | anything, and binds it to `name` |
+| `5`, `"text"`, `#true`, `()` | that value |
+| `:tag`, `'name`, `'(1 2)` | that quoted data, compared whole with `eq?` |
+| `(p1 p2 ...)` | a list of exactly that many items, each fitting its pattern |
+| `(p1 p2 ...rest)` | a list of at least that many; `rest` is bound to what is left |
+
+```lisp
+(defun sum (numbers)
+    (match numbers
+        (()              0)
+        ((n ...others)   (+ n (sum others)))))
+(sum '(1 2 3 4))                     ; => 10
+
+(match '(move (3 4) fast)
+    ((:move (x y) _)  (list x y)))   ; => (3 4)
+
+(match '(1 2 3)
+    ((a b)       :two)
+    ((a b c)     :three))            ; => three
+```
+
+- Patterns nest to any depth.
+- A name is bound for its own clause's body and nowhere else. It can be
+  bound once in a pattern; to ask that two parts be equal, bind both and
+  compare them in the body.
+- A bare name always binds. To compare with the value of a variable,
+  bind and test: `((:get key) (if (eq? key wanted) ...))`.
+- If no clause fits, the error `(error no-match value)` is raised. End
+  with a `_` clause to make that impossible.
+- There are no guards. Match the shape, and test the rest in the body.
+
+A process's loop reads well as a match on its next message:
+
+```lisp
+(defun counter (n)
+    (match (proc/recv)
+        ((:add amount)  (counter (+ n amount)))
+        ((:get to)      (proc/reply to n) (counter n))
+        (:stop          n)))
+
+(proc/run (lambda ()
+    (let c (fork (counter 0)))
+    (proc/send c '(add 5))
+    (proc/send c '(add 10))
+    (let seen (proc/ask c '(get)))
+    (proc/send c :stop)
+    (list seen (proc/join c))))
+; => (15 15)
+```
+
+A message that fits no clause ends such a process with `no-match`. A
+final `(_ (counter n))` clause ignores what it does not understand.
+
 ## Lists
 
 ```lisp
