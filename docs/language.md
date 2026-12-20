@@ -811,32 +811,39 @@ ok 2 - ordering
 everything that is defined.
 
 ```
-┌Namespaces──────┐┌Names─────────────────────┐┌About───────────────────────────────┐
-│ctl             ││  cadr                    ││a builtin function, built in        │
-│dict            ││  car                     ││also called cons                    │
-│err             ││  cddr                    ││                                    │
-│io              ││  cdr                     ││used by 11: browser/group,          │
-│list            ││  cons                    ││browser/index, list/append,         │
+┌Namespaces──────┐┌Names─────────────────────┐┌Used by (5)─────────────────────────┐
+│ctl             ││  foldl                   ││list/join                           │
+│dict            ││  foldr                   ││list/length                         │
+│err             ││  grep                    ││list/product                        │
+│io              ││  join                    ││list/reverse                        │
+│list            ││  length                  ││list/sum                            │
 └────────────────┘└──────────────────────────┘└────────────────────────────────────┘
-┌Source────────────────────────────────────────────────────────────────────────────┐
-│(list/cons first rest)                                                            │
-│                                                                                  │
-│A pair. With a list as rest, the list with first added at the front.              │
-│                                                                                  │
+┌list/foldl: a function, Prelude:53, also called foldl─────────────────────────────┐
+│;; (list/foldl acc f lst) calls (f acc x) for each item from the left, each       │
+│;; result becoming the next acc. Runs in constant space.                          │
+│(defun list/foldl (acc f lst)                                                     │
+│    (if (type/nil? lst) acc                                                       │
+│        (list/foldl (f acc (list/car lst)) f (list/cdr lst))))                    │
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 The left pane lists namespaces and the middle one the names in the chosen
 namespace, private ones with a dash. Names without a namespace are under
-`(top)`. The About pane says what the name is, where it is defined, what
-else it is called, and which other definitions use it. The bottom pane
-shows the definition as it is in its file, with the comment above it; a
-builtin shows its usage and a description instead.
+`(top)`. The third pane lists the definitions that use the chosen name.
+The bottom pane shows the definition as it is in its file, with the
+comment above it; its title says what the name is, where it is defined and
+what else it is called. A builtin shows its usage and a description
+instead.
+
+Pressing enter on an entry of Used by goes to that definition, and
+backspace returns, so a chain of callers can be followed up and back.
 
 | Key | |
 |---|---|
 | left, right, tab | move between panes |
 | up, down | choose; in the source pane, scroll |
+| enter | in Used by: go to that definition |
+| backspace | go back to where enter was last pressed |
 | page-up, page-down | scroll the source |
 | q | quit |
 

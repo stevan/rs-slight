@@ -2,18 +2,20 @@
 ;;
 ;;   slight --browse [file ...]
 ;;
-;;   ┌Namespaces┐┌Names─────┐┌About──────────────┐
-;;   │          ││          ││ what it is, where │
-;;   │          ││          ││ it is defined,    │
-;;   │          ││          ││ and what uses it  │
+;;   ┌Namespaces┐┌Names─────┐┌Used by────────────┐
+;;   │          ││          ││ the definitions   │
+;;   │          ││          ││ that mention the  │
+;;   │          ││          ││ chosen name       │
 ;;   └──────────┘└──────────┘└───────────────────┘
-;;   ┌Source─────────────────────────────────────┐
+;;   ┌name, what it is, where it is defined──────┐
 ;;   │ ;; the comment above the definition       │
 ;;   │ (defun ...)                               │
 ;;   └───────────────────────────────────────────┘
 ;;
 ;;   left, right, tab    move between the panes
 ;;   up, down            choose; in the source pane, scroll
+;;   enter               in Used by: go to that definition
+;;   backspace           go back to where you were before the last enter
 ;;   page-up, page-down  scroll the source from anywhere
 ;;   q                   quit
 ;;
@@ -83,30 +85,28 @@
         ((lambda? value)  "a function")
         (#true            (str/concat "a value: " (type-of value)))))
 
-;; The lines of the About pane: one line of facts, then where the name is
-;; used. (Tests and examples will go here in time.)
-(defun- browser/about (name)
+;; The title of the Source pane: the name, what it is, and where it is.
+(defun- browser/title (name)
     (let target (sys/alias name))
     (let real   (if (nil? target) name target))
     (let source (sys/source real))
     (let others (browser/also-known-as real name))
-    (let users  (sys/users real))
-    (append
-        (list
-            (str/concat
-                (browser/kind real)
-                (if (sys/private? real) ", private" "")
-                (if (nil? source)
-                    ", built in"
-                    (str/concat ", " (car source) ":" (cadr source)))))
-        (append
-            (if (nil? target) () (list (str/concat "an alias of " target)))
-            (append
-                (if (nil? others) () (list (str/concat "also called " (str/join ", " others))))
-                (list ""
-                      (if (nil? users)
-                          "not used by anything loaded"
-                          (str/concat "used by " (length users) ": " (str/join ", " users))))))))
+    (str/concat
+        name
+        (if (nil? target) "" (str/concat " = " target))
+        ": "
+        (browser/kind real)
+        (if (sys/private? real) ", private" "")
+        (if (nil? source)
+            ", built in"
+            (str/concat ", " (car source) ":" (cadr source)))
+        (if (nil? others) "" (str/concat ", also called " (str/join ", " others)))))
+
+;; The definitions that mention a name, under any of its names.
+(defun- browser/users (name)
+    (if (nil? name) ()
+        (do (let target (sys/alias name))
+            (sys/users (if (nil? target) name target)))))
 
 ;; The text of the Source pane: the definition as it is in its file, with
 ;; the comment above it. A builtin has no source, so its usage and
@@ -137,8 +137,10 @@
 ;;   index    the index above
 ;;   ns       which namespace is chosen
 ;;   name     which name within it
+;;   user     which entry of Used by
 ;;   scroll   how far the source is scrolled
-;;   focus    0 namespaces, 1 names, 2 source
+;;   focus    0 namespaces, 1 names, 2 used by, 3 source
+;;   back     where enter was pressed from: a list of (ns . name), newest first
 ;;   size     (cols rows)
 ;; -----------------------------------------------------------------------------
 
@@ -172,29 +174,61 @@
         (max 0 (- (length (str/split (browser/source name) "\n"))
                   (browser/source-rows st)))))
 
+;; Choose a namespace and a name within it, as if for the first time.
+(defun- browser/choose (st ns name)
+    (dict/put (dict/put (dict/put (dict/put st :ns ns) :name name) :user 0) :scroll 0))
+
 ;; Move the selection in the focused pane by `by`.
 (defun- browser/move (st by)
     (let focus (dict/get st :focus 0))
     (cond
         ((== focus 0)
             (let last (dec (length (dict/get st :index ()))))
-            (dict/put (dict/put (dict/put st
-                :ns (browser/clamp (+ (dict/get st :ns 0) by) 0 last))
-                :name 0)
-                :scroll 0))
+            (browser/choose st (browser/clamp (+ (dict/get st :ns 0) by) 0 last) 0))
         ((== focus 1)
             (let last (dec (length (browser/names st))))
-            (dict/put (dict/put st
-                :name (browser/clamp (+ (dict/get st :name 0) by) 0 last))
-                :scroll 0))
+            (browser/choose st (dict/get st :ns 0)
+                (browser/clamp (+ (dict/get st :name 0) by) 0 last)))
+        ((== focus 2)
+            (let last (dec (length (browser/users (browser/chosen st)))))
+            (dict/put st :user (browser/clamp (+ (dict/get st :user 0) by) 0 (max 0 last))))
         (#true (browser/scroll st by))))
+
+;; Where a name is in the index, as (ns . name) positions; () if it is not.
+(defun- browser/locate (target groups ns)
+    (defun position (names i)
+        (cond
+            ((nil? names)             ())
+            ((eq? (car names) target) i)
+            (#true                    (position (cdr names) (inc i)))))
+    (if (nil? groups) ()
+        (do (let found (position (cdr (car groups)) 0))
+            (if (nil? found)
+                (browser/locate target (cdr groups) (inc ns))
+                (cons ns found)))))
+
+;; Go to the definition chosen in Used by, remembering where we came from.
+(defun- browser/enter (st)
+    (let target (nth (dict/get st :user 0) (browser/users (browser/chosen st))))
+    (let place  (if (nil? target) () (browser/locate target (dict/get st :index ()) 0)))
+    (if (nil? place) st
+        (dict/put (browser/choose st (car place) (cdr place))
+            :back (cons (cons (dict/get st :ns 0) (dict/get st :name 0))
+                        (dict/get st :back ())))))
+
+;; Return to where the last enter was pressed.
+(defun- browser/back (st)
+    (let trail (dict/get st :back ()))
+    (if (nil? trail) st
+        (dict/put (browser/choose st (car (car trail)) (cdr (car trail)))
+            :back (cdr trail))))
 
 (defun- browser/scroll (st by)
     (dict/put st :scroll
         (browser/clamp (+ (dict/get st :scroll 0) by) 0 (browser/max-scroll st))))
 
 (defun- browser/focus (st by)
-    (dict/put st :focus (browser/clamp (+ (dict/get st :focus 0) by) 0 2)))
+    (dict/put st :focus (browser/clamp (+ (dict/get st :focus 0) by) 0 3)))
 
 ;; -----------------------------------------------------------------------------
 ;; Drawing
@@ -227,19 +261,31 @@
             (list :items (map browser/label (browser/names st)))
             (list :selected (dict/get st :name 0))
             (browser/frame "Names" (== focus 1))))
-    (tty/widget (+ left middle) 0 (- cols (+ left middle)) top
-        (list :paragraph
-            (list :text (if (nil? name) () (browser/about name)))
-            (list :wrap #true)
-            (browser/frame "About" #false)))
+    (let users  (browser/users name))
+    (let right  (- cols (+ left middle)))
+    (if (nil? users)
+        (tty/widget (+ left middle) 0 right top
+            (list :paragraph
+                (list :text (if (nil? name) "" "nothing that is loaded"))
+                '(style (dim))
+                (browser/frame "Used by" (== focus 2))))
+        (tty/widget (+ left middle) 0 right top
+            (list :list
+                (list :items users)
+                (list :selected (dict/get st :user 0))
+                (browser/frame (str/concat "Used by (" (length users) ")") (== focus 2)))))
     (tty/widget 0 top cols (- (dec rows) top)
         (list :paragraph
             (list :text (if (nil? name) "" (browser/source name)))
             (list :wrap (and (not (nil? name)) (browser/prose? name)))
             ;; clamped here too, in case the screen has just been resized
             (list :scroll (min (dict/get st :scroll 0) (browser/max-scroll st)))
-            (browser/frame "Source" (== focus 2))))
-    (tty/put 1 (dec rows) "arrows and tab move   page-up page-down scroll   q quits" '(dim))
+            (browser/frame (if (nil? name) "Source" (browser/title name)) (== focus 3))))
+    (tty/put 1 (dec rows)
+        (str/concat "arrows and tab move   enter goes to a user"
+                    (if (nil? (dict/get st :back ())) "" "   backspace goes back")
+                    "   q quits")
+        '(dim))
     (tty/flush))
 
 ;; -----------------------------------------------------------------------------
@@ -258,7 +304,10 @@
         ((eq? event '(key left))     (browser/loop (browser/focus st -1)))
         ((eq? event '(key right))    (browser/loop (browser/focus st 1)))
         ((eq? event '(key tab))
-            (browser/loop (dict/put st :focus (% (inc (dict/get st :focus 0)) 3))))
+            (browser/loop (dict/put st :focus (% (inc (dict/get st :focus 0)) 4))))
+        ((eq? event '(key enter))
+            (browser/loop (if (== (dict/get st :focus 0) 2) (browser/enter st) st)))
+        ((eq? event '(key backspace)) (browser/loop (browser/back st)))
         ((eq? event '(key page-up))  (browser/loop (browser/scroll st (- 0 page))))
         ((eq? event '(key page-down)) (browser/loop (browser/scroll st page)))
         (#true                       (browser/loop st))))
