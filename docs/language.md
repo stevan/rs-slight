@@ -1,0 +1,767 @@
+# The Slight language
+
+Slight is a small Lisp. Its values are immutable, its functions are
+closures, and its one unusual feature is that the rest of a computation can
+be captured as a value and resumed later. Exceptions, generators and
+processes are all built on that.
+
+This guide covers the language and how to use it. For how the interpreter
+works, see [interpreter-design.md](interpreter-design.md) and
+[scheduler-design.md](scheduler-design.md).
+
+In the examples, `; =>` shows the value of the form before it. Those
+examples are run by the test suite.
+
+## Contents
+
+- [Running programs](#running-programs)
+- [Syntax](#syntax)
+- [Values](#values)
+- [Definitions and bindings](#definitions-and-bindings)
+- [Functions](#functions)
+- [Conditionals](#conditionals)
+- [Lists](#lists)
+- [Strings](#strings)
+- [Dictionaries](#dictionaries)
+- [Errors](#errors)
+- [Effects and continuations](#effects-and-continuations)
+- [Processes](#processes)
+- [Input and output](#input-and-output)
+- [The terminal](#the-terminal)
+- [Code as data](#code-as-data)
+- [Testing](#testing)
+- [When something goes wrong](#when-something-goes-wrong)
+- [Things that may surprise you](#things-that-may-surprise-you)
+
+## Running programs
+
+```
+cargo build --release              # the binary is target/release/slight
+
+slight program.slight              # run a file
+slight a.slight b.slight           # run several, in order, in one machine
+slight program.slight -- 10 "x"    # arguments after -- arrive in @ARGV
+slight                             # a prompt: one line in, one value out
+```
+
+| Flag | Effect |
+|---|---|
+| `--stats` | print step, heap and collector figures on exit |
+| `--profile` | count machine steps by function and print the table; slow |
+| `--gc-stress` | collect before every step; very slow, for finding collector bugs |
+| `--no-prelude` | start without the standard library and the process library |
+
+Files conventionally end in `.slight`. Each top-level form is read, run to
+completion, and then the next is read.
+
+`@ARGV` is a list. An argument that looks like a number is a number;
+anything else is a string.
+
+## Syntax
+
+```lisp
+42  -7  3.14            ; numbers
+"text\n"                ; a string; \n \t \r \e \" \\ are understood
+name  list?  proc/send  ; symbols: any run of characters without spaces or ( ) ' " ;
+#true  #false           ; booleans (also #t and #f)
+()                      ; the empty list, also called nil
+(f a b)                 ; a list; evaluated, it is a call
+'x                      ; the same as (quote x)
+:x                      ; also (quote x): a symbol used as a name for itself
+; from a semicolon to the end of the line is a comment
+```
+
+Evaluating a list calls its first element with the rest as arguments, unless
+the first element is one of the special forms described below.
+
+```lisp
+(+ 1 2)                 ; => 3
+'(+ 1 2)                ; => (+ 1 2)
+:red                    ; => red
+(list :a "b" 3)         ; => (a "b" 3)
+```
+
+## Values
+
+| Type | `type-of` | Notes |
+|---|---|---|
+| number | `num` | one type; see below |
+| string | `str` | immutable, UTF-8, indexed by character |
+| symbol | `sym` | compared by identity; cheap |
+| boolean | `bool` | `#true` and `#false` |
+| nil | `nil` | `()`, the empty list |
+| pair | `cons` | lists are chains of pairs |
+| function | `lambda` | a closure |
+| builtin | `builtin` | a function supplied by the host |
+| continuation | `continuation` | the rest of a computation |
+| dictionary | `dict` | an immutable map |
+
+Nothing can be changed in place. Every operation that seems to change a
+value gives a new one.
+
+**Numbers.** There is one number type. Whole values are exact up to about a
+billion; beyond that, and for fractions, numbers are 64-bit floats.
+
+```lisp
+(/ 6 3)                 ; => 2
+(/ 1 2)                 ; => 0.5
+(+ 0.5 0.5)             ; => 1
+(* 100000 100000)       ; => 10000000000
+```
+
+Arithmetic takes exactly two arguments: `+ - * / %`, and `max min pow`.
+One-argument functions are `abs sqrt exp sin cos tan floor ceil round
+trunc`. `(rand n)` gives a whole number from 0 to n-1, and `PI` is defined.
+
+**Truth.** Only `#false` and `()` count as false. Everything else is true,
+including `0` and `""`.
+
+```lisp
+(if 0 :yes :no)         ; => yes
+(if () :yes :no)        ; => no
+(not ())                ; => #t
+```
+
+**Equality and order.** `eq?` and `ne?` compare any two values by
+structure. `== != < <= > >=` compare two numbers, two strings or two
+booleans, and it is an error to mix them.
+
+```lisp
+(eq? (list 1 "a") (list 1 "a"))   ; => #t
+(== "a" "a")                      ; => #t
+(< "apple" "banana")              ; => #t
+```
+
+Predicates: `nil? atom? list? cons? sym? str? num? bool? lambda? builtin?
+callable? continuation? true? false?`, and `literal?` for numbers, strings
+and booleans.
+
+## Definitions and bindings
+
+`define` and top-level `defun` make globals. A global can be redefined, and
+functions find each other through the global table, so order of definition
+does not matter.
+
+```lisp
+(define greeting "hello")
+(defun shout (s) (concat (uc s) "!"))
+(shout greeting)        ; => "HELLO!"
+```
+
+`let` binds a name for the rest of the sequence it appears in: the rest of
+a function body, a `do`, or a clause.
+
+```lisp
+(defun area (w h)
+    (let a (* w h))
+    (let label (concat w " by " h))
+    (list label a))
+(area 3 4)              ; => ("3 by 4" 12)
+```
+
+A later `let` of the same name hides the earlier one; it does not change it.
+
+```lisp
+(do (let x 1)
+    (let f (lambda () x))
+    (let x 2)
+    (list x (f)))       ; => (2 1)
+```
+
+`do` runs forms in order and gives the value of the last.
+
+## Functions
+
+```lisp
+(lambda (x) (* x x))                 ; an anonymous function
+((lambda (x) (* x x)) 5)             ; => 25
+
+(defun adder (n) (lambda (x) (+ x n)))
+((adder 3) 4)                        ; => 7
+```
+
+A function body is a sequence, so it can contain `let`s and several forms.
+
+**Rest parameters.** A final parameter written `...name` receives any
+further arguments as a list.
+
+```lisp
+(defun tag (name ...items) (list name (length items) items))
+(tag :a 1 2 3)                       ; => (a 3 (1 2 3))
+(tag :b)                             ; => (b 0 ())
+```
+
+**Local functions.** A `defun` inside a body makes a function that exists
+only there. It can call itself, and it sees the names bound before it.
+
+```lisp
+(defun count-down (n)
+    (defun go (i acc) (if (> i n) acc (go (inc i) (cons i acc))))
+    (go 1 ()))
+(count-down 4)                       ; => (4 3 2 1)
+```
+
+An anonymous function can also be given a name for calling itself:
+
+```lisp
+((lambda fact (n) (if (== n 0) 1 (* n (fact (dec n))))) 5)   ; => 120
+```
+
+**Loops are recursion.** There is no loop construct. A function that calls
+itself as its last act runs in constant space, however many times round.
+
+```lisp
+(defun sum-to (n acc) (if (== n 0) acc (sum-to (dec n) (+ acc n))))
+(sum-to 100000 0)                    ; => 5000050000
+```
+
+Recursion that is not in tail position is limited only by memory, not by a
+stack size.
+
+`(apply f args)` calls a function with a list of arguments.
+
+```lisp
+(apply + (list 1 2))                 ; => 3
+```
+
+## Conditionals
+
+```lisp
+(if (> 3 2) :bigger :smaller)        ; => bigger
+(if #false :never)                   ; => ()
+
+(when (> 3 2) :first :second)        ; => second
+
+(defun sign (n)
+    (cond
+        ((< n 0)  :negative)
+        ((== n 0) :zero)
+        (#true    :positive)))
+(sign -5)                            ; => negative
+
+(defun describe (x)
+    (case x
+        (:a     "the symbol a")
+        (1      "the number one")
+        ("s"    "the string s")
+        (#true  "something else")))
+(describe "s")                       ; => "the string s"
+(describe 99)                        ; => "something else"
+```
+
+- `when` is an `if` with no else and a body of several forms.
+- `cond` tries each test in turn. A final `#true` clause is the default.
+- `case` compares its subject with each clause's value using `eq?`.
+- `and` and `or` stop early and give the value that decided them.
+
+```lisp
+(and 1 2 3)                          ; => 3
+(and 1 #false 3)                     ; => #f
+(or #false () 7)                     ; => 7
+```
+
+## Lists
+
+```lisp
+(cons 1 (list 2 3))                  ; => (1 2 3)
+(car (list 1 2 3))                   ; => 1
+(cdr (list 1 2 3))                   ; => (2 3)
+(cadr (list 1 2 3))                  ; => 2
+```
+
+`head` and `tail` are other names for `car` and `cdr`. There are also
+`cddr` and `caddr`.
+
+The standard library, written in Slight (`lib/Prelude.slight`):
+
+```lisp
+(map inc (list 1 2 3))                           ; => (2 3 4)
+(grep (lambda (x) (> x 1)) (list 1 2 3))         ; => (2 3)
+(filter (lambda (x) (> x 1)) (list 1 2 3))       ; => (1)
+(fold/l 0 + (list 1 2 3))                        ; => 6
+(fold/r () cons (list 1 2 3))                    ; => (1 2 3)
+(length (list :a :b))                            ; => 2
+(reverse (list 1 2 3))                           ; => (3 2 1)
+(append (list 1 2) (list 3))                     ; => (1 2 3)
+(take 2 (list 1 2 3))                            ; => (1 2)
+(skip 2 (list 1 2 3))                            ; => (3)
+(nth 1 (list :a :b :c))                          ; => b
+(find (lambda (x) (> x 1)) (list 1 2 3))         ; => 2
+(member? 2 (list 1 2 3))                         ; => #t
+(range 1 5 1)                                    ; => (1 2 3 4 5)
+(sum (list 1 2 3))                               ; => 6
+```
+
+Note that `grep` keeps what matches and `filter` drops it. `fold/l` calls
+`(f acc x)` from the left and runs in constant space; `fold/r` calls
+`(f x acc)` from the right.
+
+`(dotimes start end f)` calls `(f i)` for each `i` from `start` up to but
+not including `end`.
+
+Association lists, for small tables:
+
+```lisp
+(define table (assoc :b 2 (assoc :a 1 ())))
+(lookup :b table)                    ; => 2
+(lookup :z table)                    ; => not-found
+```
+
+## Strings
+
+Strings are indexed by character, starting at 0.
+
+```lisp
+(concat "n = " 42 ", " :sym)         ; => "n = 42, sym"
+(~ "foo" "bar")                      ; => "foobar"
+(str-len "héllo")                    ; => 5
+(substring "hello" 1 3)              ; => "el"
+(str-split "a,b,c" ",")              ; => ("a" "b" "c")
+(str-join ", " (list "a" "b"))       ; => "a, b"
+(index-of "hello" "l")               ; => 2
+(starts-with "hello" "he")           ; => #t
+(pad-start "7" 3 "0")                ; => "007"
+(uc "abc")                           ; => "ABC"
+(format-num 7 3 "0")                 ; => "007"
+(ast->str (list 1 "two"))            ; => "(1 \"two\")"
+```
+
+- `concat` takes any number of values of any type and joins them as text.
+  `~` joins exactly two strings.
+- `ast->str` gives the text a value would be written as, quotes included.
+- Also: `lc str-repeat last-index-of ends-with pad-end hex`.
+- `(str-split-at s i)` gives the two halves. `(str-splice-at s i text)`
+  inserts text at `i`; with `()` in place of the text it deletes the
+  character before `i`.
+
+## Dictionaries
+
+A dictionary maps keys to values. Keys are integers, symbols or booleans.
+The empty dictionary is `()`, and every update gives a new dictionary that
+shares almost all of its structure with the old one.
+
+```lisp
+(define d (dict-put (dict-put () :a 1) :b 2))
+(dict-get d :a :none)                ; => 1
+(dict-get d :z :none)                ; => none
+(dict-has? d :b)                     ; => #t
+(dict-keys (dict-del d :a))          ; => (b)
+(dict-get d :a :none)                ; => 1
+```
+
+The last line shows that `dict-del` did not change `d`.
+
+Use a dictionary when a table is large or keyed by number; an association
+list is simpler for a handful of entries.
+
+## Errors
+
+An error is a list: `(error kind detail)`. The machine raises them for
+mistakes such as calling something that is not a function.
+
+`(try thunk on-error)` runs `thunk`. If an error is raised inside it,
+`on-error` is called with the error, and its value is the result.
+
+```lisp
+(try (lambda () (car 5)) (lambda (e) e))          ; => (error not-a-pair 5)
+(try (lambda () (+ 1 2)) (lambda (e) :failed))    ; => 3
+(try (lambda () (raise :my-reason)) caddr)        ; => my-reason
+```
+
+`(raise x)` raises `(error raised x)`. `(error? x)` tests whether a value
+is an error list.
+
+Kinds the machine raises include `unbound`, `not-callable`, `arity`,
+`not-a-pair`, `not-a-number`, `not-a-string`, `not-comparable`, `syntax`,
+`io` and `dead-continuation`.
+
+An error that nothing catches ends the program with a stack trace; see
+[When something goes wrong](#when-something-goes-wrong).
+
+## Effects and continuations
+
+`try` is not built in. It is written with three primitives, and so are
+generators and processes.
+
+| Call | Meaning |
+|---|---|
+| `(handle thunk handler)` | run `thunk`; if it performs, call `handler` |
+| `(perform payload)` | stop here and call the nearest handler with `(payload k)` |
+| `(resume k value)` | carry on from where `perform` was called, giving it `value` |
+
+`k` is a continuation: everything the thunk still had left to do.
+
+```lisp
+;; The handler answers the question and the body carries on.
+(handle (lambda () (+ 1 (perform :how-many)))
+        (lambda (payload k) (resume k 41)))       ; => 42
+
+;; The handler declines to resume: the rest of the body is abandoned.
+(handle (lambda () (+ 1 (perform :how-many)))
+        (lambda (payload k) (list :gave-up payload)))   ; => (gave-up how-many)
+```
+
+Things to know:
+
+- **The handler's value is the value of the `handle` call.** If the thunk
+  finishes without performing, `handle` gives the thunk's value.
+- **A continuation can be resumed once.** A second `resume` raises
+  `dead-continuation`.
+- **The handler stays installed** when a continuation is resumed, so the
+  body can perform again and reach the same handler.
+- **`perform` reaches the nearest handler.** A handler that only wants some
+  payloads passes the others outward by performing them again and resuming
+  with the answer. `try` does exactly this for anything that is not an
+  error:
+
+```
+(defun try (thunk on-error)
+    (handle thunk
+        (lambda (eff k)
+            (if (error? eff)
+                (on-error eff)
+                (resume k (perform eff))))))
+```
+
+### A generator
+
+Because the handler's value becomes the value of `handle` and of `resume`,
+the builtin `list` makes a useful handler: it turns a `perform` into the
+plain data `(payload k)`.
+
+```lisp
+(defun numbers-from (n)
+    (perform (list :yield n))
+    (numbers-from (inc n)))
+
+;; Run a generator until its next yield: gives ((yield n) k).
+(defun start (thunk) (handle thunk list))
+(defun next  (event) (resume (cadr event) ()))
+(defun value (event) (cadr (car event)))
+
+(defun first-n (n event)
+    (if (== n 0) ()
+        (cons (value event) (first-n (dec n) (next event)))))
+
+(first-n 5 (start (lambda () (numbers-from 10))))   ; => (10 11 12 13 14)
+```
+
+The generator is infinite; the consumer simply stops asking.
+
+## Processes
+
+A process is an independent thread of execution with a mailbox. Processes
+share nothing and communicate by sending each other messages.
+
+| Call | Meaning |
+|---|---|
+| `(run thunk)` | run `thunk` as process 1 with everything it starts; gives its value |
+| `(spawn thunk)` | start a process; gives its pid |
+| `(fork body ...)` | the same, for a body written in place |
+| `(self)`, `(parent)` | this process's pid, and its parent's |
+| `(send pid msg)` | put a message in a mailbox; never waits; gives `msg` |
+| `(recv)` | take the next message, waiting if there is none |
+| `(yield)` | let the other runnable processes go first |
+| `(join pid)` | wait for a process to finish; gives its value |
+| `(kill pid)` | end a process; a process may kill itself |
+
+Process calls only work inside `run`. Top-level code is not a process.
+
+```lisp
+(run (lambda ()
+    (let child (fork (+ 1 2)))
+    (join child)))                   ; => 3
+```
+
+**State lives in the loop.** Since nothing can be changed in place, a
+process that needs state keeps it in the arguments of a function that calls
+itself. Sending it a message is how you ask it to change.
+
+```lisp
+(defun counter (n)
+    (let msg (recv))
+    (case (car msg)
+        (:add  (counter (+ n (cadr msg))))
+        (:get  (send (cadr msg) n) (counter n))
+        (:stop n)))
+
+(run (lambda ()
+    (let c (fork (counter 0)))
+    (send c (list :add 5))
+    (send c (list :add 10))
+    (send c (list :get (self)))
+    (let seen (recv))
+    (send c (list :stop))
+    (list seen (join c))))           ; => (15 15)
+```
+
+**Take care with `(self)` inside `fork`.** The body of a `fork` runs in the
+new process, so `(self)` there is the child. Bind the parent's pid first,
+or use `(parent)`.
+
+```lisp
+(run (lambda ()
+    (let me (self))
+    (let child (fork (send me (list :from (self)))))
+    (recv)))                         ; => (from 2)
+```
+
+How processes behave:
+
+- **Scheduling is cooperative.** A process runs until it calls `send`,
+  `recv`, `yield`, `join`, or an I/O function. A process that loops without
+  doing any of these stops everything else.
+- **Messages arrive in order** from any one sender. `recv` takes the oldest
+  message; there is no way to pick one out of the middle.
+- **Sending to a process that has finished** is not an error; the message
+  is dropped.
+- **An uncaught error ends the process.** Whoever joins it has the same
+  error raised, so `try` around a `join` catches a child's failure. If
+  nobody is joining, the process prints its error and stack trace.
+- **A result is held until joined.** A finished process's value goes to its
+  joiners. If there are none yet, its parent holds it until the parent
+  joins or itself finishes. Only a parent can join a process after it has
+  ended, and only once.
+- **`run` ends when nothing can run.** Processes still waiting in `recv`
+  are discarded if process 1 has finished. If process 1 is itself stuck,
+  `run` raises `(error deadlock pids)`.
+
+```lisp
+(run (lambda ()
+    (let child (fork (car 5)))
+    (try (lambda () (join child)) (lambda (e) (list :child-failed (cadr e))))))
+; => (child-failed not-a-pair)
+```
+
+## Input and output
+
+`(print a b ...)` writes its arguments as text and a newline. Strings are
+written without quotes. `(pprint x)` writes one value as it would be
+written in a program.
+
+Inside `run`, these wait without stopping other processes:
+
+| Call | Meaning |
+|---|---|
+| `(sleep ms)` | wait |
+| `(slurp path)` | the contents of a file, as a string |
+| `(spew path data)` | write a string, or a list one item per line |
+| `(read-line)` | a line from standard input, or `()` at the end |
+
+A failure is raised in the calling process as `(error io "message")`.
+
+```
+(run (lambda ()
+    (let ticker (fork (dotimes 0 3 (lambda (i) (sleep 100) (print "tick " i)))))
+    (spew "/tmp/example.txt" (list "one" "two"))
+    (print (slurp "/tmp/example.txt"))
+    (print (try (lambda () (slurp "/no/such/file")) caddr))
+    (join ticker)))
+```
+
+`(now)` gives milliseconds since 1970 and `(localtime)` a UTC date string;
+neither waits.
+
+## The terminal
+
+The `slight` command can take over the screen. A program draws into a
+buffer, and `(tty/flush)` shows it, writing only what changed.
+
+| Call | Meaning |
+|---|---|
+| `(tty/with thunk)` | run `thunk` with the screen open, and restore it however that ends |
+| `(tty/open)`, `(tty/close)` | the same, by hand |
+| `(tty/size)` | `(cols rows)` |
+| `(tty/put col row text [style])` | write text; anything off screen is clipped |
+| `(tty/clear)`, `(tty/clear col row w h [style])` | blank everything, or a rectangle |
+| `(tty/cursor col row)`, `(tty/cursor ())` | show the cursor, or hide it |
+| `(tty/flush)` | show what has been drawn |
+| `(tty/read)` | wait for the next event; other processes run meanwhile |
+| `(tty/widget col row w h description)` | draw a widget; see below |
+
+Positions count from 0, column first.
+
+**Styles** are lists: `(bold)`, `(bold (fg red))`,
+`((fg 208) (bg (rgb 0 0 40)) italic)`. Attributes are `bold dim italic
+underline reverse`. A colour is a name (`black red green yellow blue
+magenta cyan gray white`, or `bright-` and one of those), a number from 0
+to 255, or `(rgb r g b)`.
+
+**Events** from `tty/read`:
+
+```
+(key "a")          a character is a string
+(key "c" ctrl)     modifiers follow: ctrl alt shift
+(key enter)        a named key is a symbol: enter escape backspace tab
+                   up down left right home end page-up page-down
+                   delete insert f1 ...
+(resize cols rows)
+```
+
+Ctrl-c is an ordinary key. Pressed twice within half a second it stops the
+program, which is the way out of a loop that never reads the keyboard.
+
+A typical program has one process waiting on the keyboard and sending what
+it reads to the process that owns the picture:
+
+```
+(defun keyboard (ui) (send ui (tty/read)) (keyboard ui))
+
+(defun ui (count)
+    (tty/clear)
+    (tty/put 2 1 (concat "keys pressed: " count) '(bold))
+    (tty/flush)
+    (let event (recv))
+    (if (eq? event '(key "q")) count (ui (inc count))))
+
+(run (lambda ()
+    (tty/with (lambda ()
+        (let k (fork (keyboard (parent))))
+        (let n (ui 0))
+        (kill k)
+        n))))
+```
+
+Do not `print` while the screen is open; it writes over the display.
+
+### Widgets
+
+`tty/widget` draws a ready-made component into the same buffer and gives
+back the rectangle inside its border, as `(col row width height)`, so the
+program can draw there itself.
+
+```
+(let inside
+    (tty/widget 0 0 30 8
+        '(list (items ("ant" "bee" "cat"))
+               (selected 1)
+               (highlight-symbol "> ")
+               (block (title "Pick one") (border-type rounded)))))
+(tty/put (car inside) (+ (cadr inside) 4) "drawn by hand" '(dim))
+(tty/flush)
+```
+
+| Kind | Options |
+|---|---|
+| `block` | `title` `title-bottom` `borders` `border-type` `padding` `style` `border-style` `title-style` |
+| `paragraph` | `text` `wrap` `scroll` `align` `style` |
+| `list` | `items` `selected` `highlight-style` `highlight-symbol` `style` |
+| `table` | `rows` `header` `selected` `widths` `column-spacing` `highlight-style` `header-style` `style` |
+| `gauge` | `ratio` `label` `style` `gauge-style` |
+| `sparkline` | `data` `max` `style` |
+| `tabs` | `titles` `selected` `divider` `highlight-style` `style` |
+
+Every kind but `block` accepts `(block ...)` to draw a border round itself.
+
+A widget remembers nothing between frames. The program keeps the selected
+row or scroll position and passes it each time. When the description
+depends on values, build it with `list`:
+
+```
+(tty/widget 0 0 20 10
+    (list :list
+        (list :items names)
+        (list :selected current)
+        '(block (title "Names"))))
+```
+
+`cli/lib/Tty.slight` lists what each option accepts.
+`examples/widgets.slight` and `examples/editor.slight` are complete
+programs.
+
+## Code as data
+
+`(parse string)` reads the first form in a string and gives it as data.
+`(eval data)` runs data as if it were a top-level form, so it can define
+globals.
+
+```lisp
+(parse "(+ 1 2)")                    ; => (+ 1 2)
+(eval (parse "(+ 1 2)"))             ; => 3
+(eval (list :* 6 7))                 ; => 42
+(eval (parse "(defun twice (x) (* 2 x))"))
+(twice 21)                           ; => 42
+```
+
+Redefining a function with `eval` while a program runs changes what later
+calls do. Code made by `eval` is never reclaimed, so do not evaluate fresh
+text in an endless loop.
+
+`(gensym)` gives a symbol that is different from every other.
+
+## Testing
+
+`lib/Test.slight` is a small test library that prints TAP.
+
+```
+(run-tests (list
+    (diag "arithmetic")
+    (is (+ 1 2) 3 "addition")
+    (ok (< 1 2) "ordering")))
+```
+
+```
+$ slight lib/Test.slight my-tests.slight
+# arithmetic
+ok 1 - addition
+ok 2 - ordering
+1..2
+```
+
+- `(is got expected name)` passes if the two are `eq?`, and shows both
+  when they are not.
+- `(ok value name)` passes if the value is true.
+- `(diag text)` prints a comment.
+- `run-tests` gives `#true` if everything passed.
+
+## When something goes wrong
+
+An error nothing catches ends the run with a trace:
+
+```
+$ slight examples/trace.slight
+ada: 95
+examples/trace.slight: unhandled: (error not-a-number "eighty")
+    in fold/l (Prelude:36)
+    in average (examples/trace.slight:4)
+    in report (examples/trace.slight:7)
+    in report-all (examples/trace.slight:13)
+```
+
+Each line is a call that was still waiting for an answer, innermost first.
+A count such as `x1000` means that many frames in a row at the same place.
+
+A call in tail position is not waiting for anything, so it does not
+appear. If a function seems to be missing from a trace, that is usually
+why.
+
+Inside a handler, `(trace k)` gives the same information for a
+continuation, as a list of strings.
+
+`--stats` shows how much memory a run used and how long the collector
+took. `--profile` shows which functions the machine's steps were spent in.
+
+## Things that may surprise you
+
+- **Arithmetic takes two arguments.** `(+ 1 2 3)` is an error; write
+  `(+ 1 (+ 2 3))` or `(sum (list 1 2 3))`.
+- **`let` at top level does not last.** It binds for the rest of its own
+  form only. Use `define` for something later forms need.
+- **A closure does not see later bindings.** It captures the names that
+  existed when it was made.
+- **`define` is only for the top level.** Inside a function use `let`, or
+  `defun` for a local function.
+- **Local functions cannot call each other in a circle.** Each sees only
+  what was bound before it. Make them top-level functions if they must.
+- **`(self)` inside `fork` is the child.**
+- **Process and I/O calls need `run`.** `(sleep 100)` at top level is an
+  unhandled effect.
+- **`0` and `""` are true.** Only `#false` and `()` are false.
+- **`filter` removes** what matches; `grep` keeps it.
+- **A quoted list is not evaluated inside.** `'(1 (+ 1 1))` contains the
+  list `(+ 1 1)`, not `2`. Use `list` when parts must be computed.
+- **A `:name` inside a quoted list is still `(quote name)`.** Write plain
+  symbols there: `'(fg red)`, not `'(:fg :red)`.
+- **A handler that swallows every effect breaks processes inside it.** It
+  would intercept `send` and `recv` as well. Pass on what you do not
+  handle, as `try` does.

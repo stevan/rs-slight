@@ -13,6 +13,14 @@ control primitives, and those other things are written in the language on top
 of them: `try` is five lines of the Prelude, and the process scheduler is
 `lib/Process.slight`, with its busiest paths in Rust.
 
+Documentation:
+
+- [docs/language.md](docs/language.md): the language and how to use it
+- [docs/interpreter-design.md](docs/interpreter-design.md): how the
+  interpreter works
+- [docs/scheduler-design.md](docs/scheduler-design.md): how processes are
+  built
+
 ```
 cargo run --release -- examples/ping-pong.slight
 cargo run --release -- examples/ring.slight -- 1000 100
@@ -365,7 +373,7 @@ An error nobody handles ends the run with a trace:
 $ slight examples/trace.slight
 ada: 95
 examples/trace.slight: unhandled: (error not-a-number "eighty")
-    in fold/l (Prelude:19)
+    in fold/l (Prelude:36)
     in average (examples/trace.slight:4)
     in report (examples/trace.slight:7)
     in report-all (examples/trace.slight:13)

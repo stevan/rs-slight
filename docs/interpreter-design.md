@@ -1,0 +1,385 @@
+# Interpreter design
+
+The interpreter is a small register machine that walks resolved code, with
+all of its state in one array of fixed-size cells. This document explains
+how the pieces fit, from the bottom up.
+
+For the language itself see [language.md](language.md); for processes see
+[scheduler-design.md](scheduler-design.md).
+
+## The picture
+
+```
+ text ──reader──▶ data ──resolver──▶ code ──machine──▶ value
+                                              │
+            ┌─────────────────────────────────┴────────────┐
+            │ registers:  c  e  k  m                       │
+            └──────┬───────────────────────────────────────┘
+                   │ every reference is a cell index
+   ┌───────────────▼──────────────┐   ┌──────────────┐  ┌─────────────┐
+   │ cell heap: 2 words + 1 byte  │   │ text arena   │  │ global table│
+   │ pairs, envs, closures,       │   │ string bytes │  │ the mutable │
+   │ frames, code, floats, dicts  │   │              │  │ root        │
+   └──────────────────────────────┘   └──────────────┘  └─────────────┘
+```
+
+| File | What it holds |
+|---|---|
+| `src/word.rs` | the tagged 32-bit value |
+| `src/heap.rs` | cells, the free list, the text arena, the collector |
+| `src/reader.rs` | text to data |
+| `src/resolver.rs` | data to code |
+| `src/machine.rs` | the evaluator and the control primitives |
+| `src/builtins.rs` | primitives |
+| `src/debug.rs` | source positions, stack traces, the profiler |
+| `src/io.rs` | the completion queue |
+| `src/sched.rs` | the scheduler's hot path |
+
+The library at the repository root is all of the above and has no
+dependencies. `cli/` is the `slight` command, which adds the terminal.
+
+## Goals
+
+The design was chosen to keep memory small, at some cost in speed if need
+be, and to make continuations cheap enough to build everything else on.
+Most decisions below follow from one of those two.
+
+## Layer 1: a value is one word
+
+Every value is a 32-bit word, tagged in its low bits.
+
+```
+...............................1   small integer, 31 bits, signed
+..............................00   reference: the index of a heap cell
+pppppppppppppppppppppppppp ssss 10   immediate: 4-bit subtag, 26-bit payload
+```
+
+Immediates are `()`, the booleans, symbols, builtins and schedulers. Three
+more appear only inside code: a local variable position, a global slot and
+a special-form opcode. One is internal: `UNBOUND`, a marker that is never a
+user value.
+
+A reference is an index, not an address. That is what lets the whole heap
+be one array, keeps a reference at four bytes on a 64-bit machine, and
+makes the design portable to anything that can hold an array of integers.
+
+## Layer 2: the heap is one array of cells
+
+A cell is two words, with one byte of metadata in a parallel array holding
+its kind and two collector bits. A pair costs nine bytes.
+
+Everything is built from cells:
+
+| Kind | First word | Second word |
+|---|---|---|
+| pair | first | rest |
+| closure | code | captured environment |
+| continuation | frames | handler |
+| float | low half | high half |
+| string | offset in the text arena | length in bytes |
+| dictionary node | value | children |
+| frame | a field | the next cell of the frame |
+
+An environment is a chain of pairs, and so is code.
+
+One size of cell means allocation is popping a free list and there is no
+fragmentation, ever. Things that need more than two fields, such as frames,
+are short chains of cells.
+
+Two things sit beside the cell array.
+
+**The text arena.** Strings are the one variable-size value. Their bytes
+live in a separate buffer; each entry is a four-byte header (the index of
+the owning cell) followed by UTF-8. A string cell is the only thing that
+points at its bytes, so the collector can slide live text to the front of
+the arena and fix up exactly one cell per string.
+
+**The global table.** A plain array of words, indexed by slot number. It is
+the only thing a program can overwrite.
+
+## Layer 3: the resolver removes names
+
+The reader produces ordinary data. Before any of it runs, the resolver
+rewrites it into code:
+
+- A local variable becomes `VAR(n)`: skip n environment cells.
+- Any other name becomes `GLOBAL(i)`: a slot in the global table.
+- A special form becomes a list headed by an opcode.
+
+There are six opcodes: `QUOTE`, `IF`, `LAMBDA`, `DO`, `LET`, `DEFINE`.
+Everything else in the language is rewritten into those:
+
+| Written | Becomes |
+|---|---|
+| `(when c body ...)` | `(IF c (DO body ...) ())` |
+| `(cond (test body ...) ...)` | nested `IF`s |
+| `(case x (v body ...) ...)` | `LET` the subject, then `IF`s on `(eq? subject v)` |
+| `(and a b)`, `(or a b)` | `LET a`, then `IF` on it |
+| `(fork body ...)` | `(spawn (LAMBDA ...))` |
+| `(defun f ...)` inside a body | `LET` of a named `LAMBDA` |
+| `(do a (let x v) b c)` | `(DO a (LET v (DO b c)))` |
+
+The last row is the important one. `let` is not an assignment: it wraps the
+rest of the sequence, which is evaluated in an environment one cell longer.
+
+No names exist at run time. A variable reference is a count, a global is an
+index, and a closure's environment holds only values.
+
+Code is allocated as permanent cells: the collector neither frees nor scans
+it. Permanent cells come from blocks appended to the heap, so code gets
+ever-increasing indices in the order it is produced. The debug tables rely
+on that.
+
+## Layer 4: the machine
+
+Four registers:
+
+| | |
+|---|---|
+| `c` | the expression being evaluated, or the value being returned |
+| `e` | the environment |
+| `k` | the frame chain: what to do with the value when it arrives |
+| `m` | the meta-stack: suspended frame chains, each with a handler |
+
+There are two states, and the whole evaluator is two functions.
+
+**Eval** (`step_eval`) looks at `c`. A literal, variable or global becomes
+a value at once. A special form or call pushes a frame onto `k` and
+evaluates a sub-expression.
+
+**Return** (`step_return`) pops the top frame of `k` and gives it the
+value. The frame decides what happens next.
+
+### Frames
+
+| Frame | Fields | On receiving a value |
+|---|---|---|
+| if | position, environment | evaluate one branch |
+| sequence | position, environment | discard it and evaluate the next form |
+| let | position, environment | cons it onto the environment and evaluate the body |
+| define | global slot | store it |
+| call | position, accumulator, callee, environment | see below |
+
+A frame is a chain of cells: one per field, the last also holding the link
+to the frame beneath. The machine never uses the Rust stack for a Slight
+call, so recursion is limited by memory and not by a stack size.
+
+"Position" is the code cell of the sub-expression the frame is waiting on.
+The machine needs it to find what comes next, and the same cell is what a
+stack trace reads.
+
+### Environments
+
+An environment is an immutable list of values. `VAR(n)` walks n links and
+takes the first of what it finds. Nothing is ever changed in place, so:
+
+- a closure is just a code pointer and an environment pointer;
+- capturing a continuation never has to copy an environment;
+- two closures made in the same scope share it safely.
+
+### Calls
+
+A call evaluates the callee first. If it is a closure, the accumulator
+starts as the closure's captured environment, and each argument is consed
+onto it as it is produced. When the last argument arrives, the accumulator
+is the callee's environment.
+
+```
+(f a b)   where f is a closure over environment E
+
+  evaluate f          accumulator = E
+  evaluate a          accumulator = (a . E)
+  evaluate b          accumulator = (b a . E)
+  pop the frame; evaluate f's body in (b a . E)
+```
+
+There is no argument list to build and then bind, and a call allocates one
+cell per argument plus its frame.
+
+For a builtin the accumulator is a plain list of the arguments, which the
+builtin consumes and frees.
+
+### Tail calls
+
+The call frame is popped before the callee's body is evaluated. Nothing of
+the caller remains unless it pushed some other frame first, which is
+exactly the case where it still has work to do.
+
+So tail position is not something the resolver analyses. It is a fact about
+the shape of `k`: a call is a tail call when no frame was pushed between it
+and its caller's caller. A loop written as recursion runs in constant
+space, and the test suite checks that a million iterations fit in 2,048
+cells.
+
+## Layer 5: control
+
+`k` is the current segment. `m` holds the segments beneath it.
+
+```
+ m:  (handler2 . k2) → (handler1 . k1) → ()
+ k:  the frames running now
+```
+
+| | What it does |
+|---|---|
+| `(handle thunk handler)` | push `(handler . k)` onto `m`; start `thunk` with an empty `k` |
+| `(perform payload)` | pop `m`; wrap the current `k` in a continuation cell; switch to the saved `k`; call the handler with `(payload continuation)` |
+| `(resume c value)` | push `(handler . k)` onto `m` using the continuation's handler; switch to its frames; return `value` into them |
+| a segment ends | pop `m`; return the value into the saved `k` |
+
+Each is a handful of pointer moves, whatever the depth of the stack.
+
+Three properties:
+
+- **One-shot.** `resume` clears the continuation's frames, so a second
+  resume fails. This is what gives every frame a single owner.
+- **Deep.** A continuation remembers its handler, and resuming reinstalls
+  it.
+- **Nearest handler.** `perform` always goes to the top of `m`. There are
+  no effect tags; a handler that wants only some payloads performs the rest
+  again to pass them outward.
+
+Errors use the same route. When the machine detects one, it builds
+`(error kind detail)` and performs it. If `m` is empty the run ends with a
+trace; otherwise the nearest handler receives it like any other payload,
+and may even resume with a replacement value.
+
+Exceptions, generators and processes are all library code on these three
+operations.
+
+## Layer 6: memory management
+
+Two mechanisms work together.
+
+**Eager free.** Continuations are one-shot, so a frame is referenced by
+exactly one thing: the frame above it, the `k` register, or a continuation
+cell. When a frame is popped nothing else can reach it, and it goes
+straight back on the free list. The same is true of a builtin's argument
+list, of meta-stack entries, and of continuations that only the scheduler
+has seen. Ordinary calls and returns therefore produce no garbage.
+
+**Mark and sweep.** Everything else (environments, closures, data) is
+reclaimed by a conventional collector, with one rule that keeps it simple:
+
+> The collector runs only between machine steps.
+
+At that moment every live reference is in a register, the global table or
+the scheduler. A step that is building something never has to protect it
+from the collector, which removes the most common source of bugs in a
+hand-written collector. Allocation never collects; if the free list runs
+out mid-step, the heap grows.
+
+A collection is: mark from the roots, slide live text to the front of the
+arena, sweep. Marking follows the second word of each cell in a loop and
+queues the first, so long chains (lists, environments, frame chains) need
+almost no worklist.
+
+The heap grows when a collection leaves less than a quarter of it free. A
+burst of string allocation triggers a collection even when cells are
+plentiful.
+
+`--gc-stress` collects before every step. The tests run their programs
+both ways and require the same answer.
+
+**What is and is not immutable.** Values and environments are never
+changed. Frames are updated in place as a call collects its arguments,
+which is safe because they have one owner. The heap has no cycles: a
+closure that calls itself receives itself as an argument, and global
+functions find each other through the global table.
+
+## Layer 7: knowing where you are
+
+Stack traces cost nothing while a program runs.
+
+A frame already holds the code cell it is waiting on. Code cells have
+increasing indices in allocation order. So three small tables, each sorted
+by cell index, turn a cell into a place:
+
+| Table | Entry | When |
+|---|---|---|
+| sources | first cell, name | once per text evaluated |
+| lines | first cell, line | each time the line changes |
+| functions | first cell, end cell, name | once per lambda |
+
+A trace walks `k` and then each segment in `m`, looking up every frame.
+Lambdas nest, and an inner one is recorded before the one around it, so the
+first function range containing a cell is the innermost.
+
+One gap needed closing. A call's frame is popped before the callee runs, so
+when a builtin fails there is no frame recording where it was called. The
+machine keeps that position in a register for the duration of a builtin
+call.
+
+A tail call leaves no frame and so no line in a trace. That is the price of
+constant-space loops.
+
+The profiler (`--profile`) uses the same tables: it charges each step to
+the function owning the code being evaluated.
+
+## Layer 8: the outside world
+
+**Builtins** receive the machine, not just their arguments. Most compute a
+value; some change the machine's state and return nothing, which is how
+`handle`, `perform`, `resume`, `apply` and `eval` are ordinary first-class
+values and not special forms.
+
+**I/O is a completion queue.** `io-submit` starts an operation and returns
+a ticket; `io-poll` returns the next finished ticket with its result.
+Timers sit in a heap and are fired by the poll. File and standard-input
+reads run on a small pool of worker threads, since a file cannot be polled
+for readiness. Workers hand back plain Rust data, and only the interpreter
+thread turns it into heap values, so the heap is never locked. Unsolicited
+events such as key presses arrive on named streams in the same queue.
+
+**Hosts extend the machine** with `Vm::add_builtin` and `vm.io.stream`. The
+terminal and widgets are built that way in `cli/`; the core has no
+knowledge of them.
+
+**The scheduler's hot path** is in `src/sched.rs`, and is the one piece of
+mutable state apart from the global table. See
+[scheduler-design.md](scheduler-design.md).
+
+## What it costs
+
+Figures from a release build on x86-64 Linux:
+
+| | |
+|---|---|
+| Resident memory, idle, libraries loaded | about 3 MB |
+| A pair | 9 bytes |
+| A string | its bytes, plus 13 |
+| A parked continuation | about 10 cells for a simple process |
+| A call | one cell per argument, plus a four-cell frame that is freed at once |
+| A machine step | 10 to 15 ns |
+
+## Trade-offs made
+
+- **Fixed cells over variable objects.** Simple allocation and no
+  fragmentation, at the price of chaining cells for anything with more
+  than two fields.
+- **Indices over pointers.** Half the size on a 64-bit machine and a heap
+  that can be relocated or serialised, at the price of an add on every
+  access.
+- **Resolved tree over bytecode.** The machine walks list structure, which
+  is larger and slower than bytecode but keeps code and data the same
+  shape.
+- **One-shot continuations.** Frames can be freed eagerly and updated in
+  place. Resuming a continuation twice is impossible; cloning one
+  explicitly would be the way to add it.
+- **No mutation.** No write barriers, no cycles, and safe sharing between
+  processes without copying. State has to live in function arguments or in
+  a process.
+- **Stop-the-world, non-generational collection.** Short to write and easy
+  to trust. Every collection re-marks everything live, so a program with a
+  great deal of long-lived data pays for it repeatedly.
+- **Permanent code.** The collector skips it entirely, but anything made by
+  `eval` is never reclaimed.
+
+## Reading order
+
+1. `src/word.rs` and `src/heap.rs`, about 400 lines, for the data model.
+2. `src/machine.rs`: `step_eval` and `step_return` are the evaluator;
+   `handle`, `perform` and `resume` are below them.
+3. `src/resolver.rs`, to see what the machine is given.
+4. `src/debug.rs` for traces.
+5. `src/sched.rs` and `lib/Process.slight` for processes.
