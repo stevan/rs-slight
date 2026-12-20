@@ -324,9 +324,28 @@ it. Left open:
 - `(recv (pattern body ...) ...)` is a match on the next message that
   drops what fits nothing, as a64-slight's does. It reads the mailbox
   only; there is no such form for an address.
-- No guards, and a name cannot appear twice in a pattern.
-- The browser, the editor and the Prelude still take lists apart by
-  hand.
+- No guards, and a name cannot appear twice in a pattern. How much
+  guards would be used was counted, in a64-slight's examples and
+  libraries, which are written with `match` and have none either, and
+  in this repository once the Prelude, the browser and the editor were
+  written with it:
+
+  | | Clauses | Body opens with a test of a name the pattern bound | ...and its else repeats a later clause |
+  |---|---|---|---|
+  | a64-slight | 1,265 | 51 (4%) | 8 (0.6%) |
+  | rs-slight | 117 | 7 (6%) | 2 |
+
+  The last column is where a guard would do something an `if` in the
+  body cannot: let the value fall through to a later clause. Half the
+  51 tests are `eq?` or `==` against another value, which a pattern
+  that could name an existing variable would cover without guards. The
+  count misses code that was shaped to avoid wanting one. There are two
+  such places here: `browser/loop`, where what a key means depends on
+  who has the keys, is a `match` for the events that always mean one
+  thing with a `cond` inside its last clause; and the ring example's
+  actor tests whether it is the last in the ring between two patterns.
+- The examples are not written with `match`. Eight of them choose by
+  the shape of a message or an event and would read better for it.
 
 **What would follow:**
 
