@@ -553,6 +553,9 @@ share nothing and communicate by sending each other messages.
 | `(proc/recv)` | take the next message, waiting if there is none |
 | `(proc/yield)` | let the other runnable processes go first |
 | `(proc/join pid)` | wait for a process to finish; gives its value |
+| `(proc/join-race pids)` | wait for the first of several to end; gives `(pid result)` |
+| `(proc/join-any pids)` | the value of the first of several to finish without failing |
+| `(proc/join-all pids)` | the values of all of them, once all have finished |
 | `(proc/kill pid)` | end a process; a process may kill itself |
 | `(proc/detach pid)` | say that nobody will join a child; gives its pid |
 | `(proc/address)` | a new inbox that only the caller reads |
@@ -759,6 +762,75 @@ stops it, giving `#false` if it had told already. Monitoring a process
 that has ended sends `(exit pid (error (error no-process pid)))` at once,
 whatever its result was, and gives `0`. A monitor whose own process has
 ended, or whose address is gone, is forgotten.
+
+### Joining several
+
+`proc/join` waits for one process. Three functions wait for several at
+once, each taking a list of pids. They are JavaScript's `Promise.race`,
+`Promise.any` and `Promise.all`.
+
+```lisp
+(proc/run (lambda ()
+    (let slow (fork (proc/recv) :slow))
+    (let fast (fork :fast))
+    (let won  (proc/join-race (list slow fast)))
+    (proc/send slow :go)
+    (list won (proc/join slow))))
+; => ((3 (ok fast)) slow)
+```
+
+- `(proc/join-race pids)` waits for the first to end, and gives
+  `(pid result)`: which it was, and `(ok value)` or `(error payload)`.
+  It raises nothing for a process that failed, since the caller needs to
+  know which one it was. If some have ended already, it is the first of
+  those in the list.
+- `(proc/join-any pids)` gives the value of the first to finish without
+  failing. If every one fails, it raises `(error all-failed payloads)`,
+  the payloads in the order of `pids`.
+- `(proc/join-all pids)` gives the values in the order of `pids` once all
+  have finished. If one fails, its error is raised at once, as
+  `proc/join` would raise it, without waiting for the rest.
+  `(map proc/join pids)` is the one that waits for every process.
+
+```lisp
+(proc/run (lambda ()
+    (let stuck (proc/detach (fork (proc/recv))))
+    (list (proc/join-all (list (fork (proc/yield) 1) (fork 2)))
+          (proc/join-any (list (fork (car 5)) stuck (fork :good)))
+          (try (lambda () (proc/join-all (list stuck (fork (car 7))))) (lambda (e) e)))))
+; => ((1 2) good (error not-a-pair 7))
+```
+
+What they share:
+
+- **They join.** The result of each process they report is taken, as
+  `proc/join` takes it, so joining it again raises `no-process`. And a
+  process that fails while one of them waits for it does not print its
+  error, since the error is going to the caller.
+- **The rest are left running**, and are still the caller's: join, kill
+  or detach them. A child that is never joined or detached has its result
+  held by its parent, and that includes a child that was killed.
+- **Any process can be waited for**, not only a child, as long as it is
+  still running when the wait begins.
+- An empty list is an error for `join-race`, which would wait for ever,
+  gives `()` from `join-all`, and raises from `join-any`. A list with the
+  caller in it raises `(error join-self pid)`.
+
+A time limit on any process is a race against a timer:
+
+```lisp
+(defun within (ms pid)
+    (let timer (fork (io/sleep ms)))
+    (let won   (proc/join-race (list pid timer)))
+    (proc/kill (if (== (car won) pid) timer pid))
+    (map proc/detach (list pid timer))
+    (if (== (car won) pid) (cadr won) :timed-out))
+
+(proc/run (lambda ()
+    (list (within 500 (fork :quick))
+          (within 5 (fork (proc/recv))))))
+; => ((ok quick) timed-out)
+```
 
 ### Timers
 

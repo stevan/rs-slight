@@ -216,6 +216,16 @@ fn addresses_survive_collecting_before_every_step() {
                       (try (lambda () (proc/ask child (list :hello))) (lambda (e) e)))))"),
         "((exit 2 (ok finished)) (error ended 2))"
     );
+    // joining several
+    assert_eq!(
+        ok("(proc/run (lambda ()
+                (let early (fork :early))
+                (proc/yield)
+                (list (proc/join-race (list (proc/detach (fork (proc/recv))) early))
+                      (proc/join-all (list (fork (proc/yield) 1) (fork 2)))
+                      (proc/join-any (list (fork (try (lambda () (car 5)) (lambda (e) (perform e)))) (fork :good))))))"),
+        "((2 (ok early)) (1 2) good)"
+    );
     // a reader nobody can ever send to is left behind, and harms nothing
     assert_eq!(
         ok("(proc/run (lambda ()

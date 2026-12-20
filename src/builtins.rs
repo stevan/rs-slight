@@ -162,6 +162,7 @@ builtins! {
     SchedWake "sched/wake" 4, "(sched/wake s pid k value)", "Queue a parked process at the back. Internal to the process library.";
     SchedResume "sched/resume" 4, "(sched/resume s pid k value)", "Queue a parked process at the front, so that it runs next. Internal to the process library.";
     SchedKill "sched/kill" 3, "(sched/kill s pid result)", "Forget a process, and send (exit pid result) to whatever monitors it. Internal to the process library.";
+    SchedJoined "sched/joined?" 2, "(sched/joined? s pid)", "Whether proc/join-race, proc/join-any or proc/join-all is waiting for a process. Internal to the process library.";
     SchedTimers "sched/timers" 1, "(sched/timers s)", "How many timers are waiting to send, not counting those with nobody left to tell. Internal to the process library.";
 }
 
@@ -795,6 +796,7 @@ impl Vm {
             B::SchedResume => self.sched_enqueue(x, y, z, w, true)?,
             B::SchedKill => self.sched_kill(x, y, z)?,
             B::SchedTimers => self.sched_timers(x)?,
+            B::SchedJoined => self.sched_joined(x, y)?,
 
             B::Handle => return self.handle(x, y),
             B::Perform => return self.perform(x),

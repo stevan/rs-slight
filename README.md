@@ -98,7 +98,7 @@ the slash, and the Prelude gives the most used ones a short name too:
 | `err/` | `try raise error?` |
 | `ctl/` | `handle perform resume trace apply dotimes` |
 | `code/` | `parse eval load reload gensym` |
-| `proc/` | processes: `run spawn self parent send recv yield join kill detach address read after cancel ask reply monitor demonitor` |
+| `proc/` | processes: `run spawn self parent send recv yield join kill detach address read after cancel ask reply monitor demonitor join-race join-any join-all` |
 | `sys/` | the running system: `globals value source source-text edit-source doc alias private? users argv` |
 | `test/` | `run is ok diag` (in `lib/Test.slight`) |
 | `tty/` | the terminal and widgets (in the `slight` command) |
@@ -168,6 +168,9 @@ control primitives.
 | `(proc/recv)` | take the next message, waiting if there is none |
 | `(proc/yield)` | let the other runnable processes go first |
 | `(proc/join pid)` | wait for a process; gives its value or raises its error |
+| `(proc/join-race pids)` | wait for the first of several to end; gives `(pid result)` |
+| `(proc/join-any pids)` | the value of the first of several to finish without failing |
+| `(proc/join-all pids)` | the values of all of them, once all have finished |
 | `(proc/kill pid)` | end a process, which may be the caller |
 | `(proc/detach pid)` | say that nobody will join a child of the caller; gives its pid |
 | `(proc/address)` | a new inbox that only the caller reads |
@@ -536,6 +539,7 @@ Release build on x86-64 Linux, one run each:
 | 1,000,000-iteration tail loop | the heap is no larger than after 1,000 iterations (asserted in the tests) |
 | `proc/ask`, against a send and a `proc/recv` to the same process | 294 machine steps against 131 |
 | `proc/ask-within` | 365 machine steps |
+| `proc/join-all`, against `proc/join` on each in turn | about 285 machine steps more for each process |
 | 1,000,000 addresses held at once | 48 bytes each, with the list that holds them |
 | 1,000 processes asleep at once | 3.3 MB resident, one thread |
 | 10 MB of strings built and dropped | arena back under 64 KB (asserted in the tests) |
@@ -564,9 +568,7 @@ written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 - Styled runs of text within a line, charts, scrollbars.
 - Mouse events. Sockets. Reading a file in pieces.
 - I/O outside `proc/run`: top-level code is not a process, so it cannot `io/sleep`.
-- Links, and waiting for the first of several processes to end, which
-  monitors now make a few lines each. Selective receive is not planned:
-  addresses do its job.
+- Links. Selective receive is not planned: addresses do its job.
 - Small strings stored inside the cell. A one-character string currently
   costs 14 bytes.
 - Preemption. A scheduler written in the language is cooperative; preempting

@@ -23,6 +23,9 @@
 ;;   (proc/join pid)       wait for a process to finish; gives its result, or
 ;;                         raises its error here
 ;;   (proc/kill pid)       end a process; joining it raises (error killed pid)
+;;   (proc/join-race pids) wait for the first of several to end: (pid result)
+;;   (proc/join-any pids)  the value of the first of several to finish
+;;   (proc/join-all pids)  the values of all of them, once all have finished
 ;;
 ;;   (io/sleep ms)         wait; other processes run meanwhile
 ;;   (io/slurp path)       read a whole file as a string
@@ -153,6 +156,108 @@
         ((eq? (car got) :reply)   (proc/cancel timer) (cadr got))
         (#true                    (proc/cancel timer) (perform (list :error :ended pid)))))
 
+;; -----------------------------------------------------------------------------
+;; Waiting for several processes. Each of these monitors every process to
+;; one address and reads the notices as they come.
+
+;; Monitor each process, first to last, to an address. Gives the monitors.
+;; The #true marks them as joining, so that a process which fails while one
+;; of these is waiting for it does not also print its error: see proc/report.
+(defun- proc/watch (pids to acc)
+    (if (nil? pids) acc
+        (proc/watch (cdr pids) to
+            (cons (perform (list :proc/monitor (car pids) to #true)) acc))))
+
+;; What a notice says of a process, as (ok value) or (error payload), having
+;; taken the result as proc/join would, so that a parent is not left
+;; holding it. A process that had ended before it was monitored is told of
+;; as no-process; its parent may still be holding its real result.
+(defun- proc/settle (notice)
+    (let pid    (cadr notice))
+    (let result (caddr notice))
+    (if (and (eq? (car result) :error)
+             (eq? (cadr (cadr result)) :no-process)
+             (eq? (caddr (cadr result)) pid))
+        (try (lambda () (list :ok (proc/join pid))) (lambda (e) (list :error e)))
+        (do (proc/detach pid)
+            result)))
+
+;; How many different processes are in a list.
+(defun- proc/distinct (pids)
+    (length (dict/keys (foldl () (lambda (seen pid) (dict/put seen pid #true)) pids))))
+
+;; The processes must be some, and not include the caller, or the wait
+;; would never end.
+(defun- proc/joinable (pids)
+    (cond
+        ((not (cons? pids))              (perform (list :error :no-process pids)))
+        ((member? (proc/self) pids)      (perform (list :error :join-self (proc/self))))
+        (#true                           pids)))
+
+;; (proc/join-race pids) waits for the first of a list of processes to end,
+;; and gives (pid result): which it was, and (ok value) if it finished or
+;; (error payload) if it failed or was killed. Nothing is raised for a
+;; process that failed. If some have ended already, it is the first of
+;; those in the list. The others are left running, and are still the
+;; caller's to join, kill or detach: a child that is never joined or
+;; detached has its result held, a killed one included. An empty list, or
+;; one with the caller in it, is an error.
+(defun proc/join-race (pids)
+    (let to       (proc/address))
+    (let monitors (proc/watch (proc/joinable pids) to ()))
+    (let notice   (proc/read to))
+    (map proc/demonitor monitors)
+    (list (cadr notice) (proc/settle notice)))
+
+;; (proc/join-any pids) gives the value of the first of a list of processes
+;; to finish without failing, and leaves the others running. If every one
+;; fails it raises (error all-failed payloads), the payloads in the order
+;; of pids; so does an empty list.
+(defun proc/join-any (pids)
+    (if (nil? pids)
+        (perform (list :error :all-failed ()))
+        (do (let to (proc/address))
+            (proc/any-loop pids to (proc/watch (proc/joinable pids) to ()) (proc/distinct pids) ()))))
+
+(defun- proc/any-loop (pids to monitors left failed)
+    (if (== left 0)
+        (perform (list :error :all-failed (map (lambda (pid) (dict/get failed pid ())) pids)))
+        (do (let notice (proc/read to))
+            (let pid    (cadr notice))
+            (if (dict/has? failed pid)
+                (proc/any-loop pids to monitors left failed)
+                (do (let result (proc/settle notice))
+                    (if (eq? (car result) :ok)
+                        (do (map proc/demonitor monitors)
+                            (cadr result))
+                        (proc/any-loop pids to monitors (dec left)
+                            (dict/put failed pid (cadr result)))))))))
+
+;; (proc/join-all pids) gives the values of a list of processes, in the
+;; order of pids, once all have finished. If one fails, its error is raised
+;; here as soon as it does, as proc/join would raise it, without waiting
+;; for the rest, which are left running. (map proc/join pids) is the one
+;; that waits for each in turn.
+(defun proc/join-all (pids)
+    (if (nil? pids)
+        ()
+        (do (let to (proc/address))
+            (proc/all-loop pids to (proc/watch (proc/joinable pids) to ()) (proc/distinct pids) ()))))
+
+(defun- proc/all-loop (pids to monitors left values)
+    (if (== left 0)
+        (map (lambda (pid) (dict/get values pid ())) pids)
+        (do (let notice (proc/read to))
+            (let pid    (cadr notice))
+            (if (dict/has? values pid)
+                (proc/all-loop pids to monitors left values)
+                (do (let result (proc/settle notice))
+                    (if (eq? (car result) :ok)
+                        (proc/all-loop pids to monitors (dec left)
+                            (dict/put values pid (cadr result)))
+                        (do (map proc/demonitor monitors)
+                            (perform (cadr result)))))))))
+
 ;; (proc/yield) lets every other runnable process take a turn first.
 (defun proc/yield () (perform '(proc/yield)))
 
@@ -253,8 +358,10 @@
         (proc/wake (cdr joiners) result s procs)))
 
 ;; A process that dies of an error nobody is waiting to hear about says so.
-(defun- proc/report (pid payload k rec)
-    (when (nil? (proc/rec-joiners rec))
+;; Waiting means joining it, alone or among several. A plain monitor does
+;; not count: it is handed the error as data, and may make nothing of it.
+(defun- proc/report (pid payload k rec s)
+    (when (and (nil? (proc/rec-joiners rec)) (not (sched/joined? s pid)))
         (print "process " pid " died: " (str/repr payload))
         (proc/print-trace (ctl/trace k))))
 
@@ -416,7 +523,7 @@
 
         ;; an error nothing inside the process handled: the process dies
         (:error
-            (proc/report pid eff k rec)
+            (proc/report pid eff k rec s)
             (proc/exit pid (list :error eff) s procs next main io))
 
         ;; not ours: pass it to whatever handler is outside (run ...)

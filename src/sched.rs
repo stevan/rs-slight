@@ -117,8 +117,9 @@ pub struct Sched {
     addrs: Vec<Option<Addr>>,
     free_addrs: Vec<u32>,
     addrs_made: u32,
-    /// monitor → (the process watched, where to tell)
-    monitors: HashMap<u32, (u32, Told)>,
+    /// monitor → (the process watched, where to tell, whether it is joining:
+    /// see sched_joined)
+    monitors: HashMap<u32, (u32, Told, bool)>,
     /// process → the monitors watching it, some of which may be gone
     watched: HashMap<u32, Vec<u32>>,
     last_monitor: u32,
@@ -169,7 +170,7 @@ impl Sched {
                 matches!(addrs.get(slot as usize), Some(Some(a)) if a.made == made && a.owner != NOBODY)
             }
         };
-        self.monitors.retain(|_, (_, told)| there(told));
+        self.monitors.retain(|_, (_, told, _)| there(told));
         self.timers.retain(|ticket, (told, _)| {
             let keep = there(told);
             if !keep {
@@ -290,14 +291,14 @@ impl Sched {
 
     /// Remember that `told` wants to hear of the end of `pid`. Gives the
     /// monitor's number.
-    fn watch(&mut self, pid: u32, told: Told) -> u32 {
+    fn watch(&mut self, pid: u32, told: Told, joining: bool) -> u32 {
         loop {
             self.last_monitor = (self.last_monitor + 1) & MONITOR_MASK;
             if self.last_monitor != 0 && !self.monitors.contains_key(&self.last_monitor) {
                 break;
             }
         }
-        self.monitors.insert(self.last_monitor, (pid, told));
+        self.monitors.insert(self.last_monitor, (pid, told, joining));
         self.watched.entry(pid).or_default().push(self.last_monitor);
         self.last_monitor
     }
@@ -305,7 +306,7 @@ impl Sched {
     /// Forget a monitor. Its number stays in the list of the process it
     /// watched, unless it is the newest there, until that list is pruned.
     fn unwatch(&mut self, monitor: u32) -> bool {
-        let Some((pid, _)) = self.monitors.remove(&monitor) else {
+        let Some((pid, _, _)) = self.monitors.remove(&monitor) else {
             return false;
         };
         if let Some(ids) = self.watched.get_mut(&pid) {
@@ -405,7 +406,7 @@ impl Vm {
         }
         let sched = self.sched(s)?;
         if let Some(ids) = sched.watched.remove(&number) {
-            let told: Vec<Told> = ids.iter().filter_map(|id| sched.monitors.remove(id)).map(|(_, told)| told).collect();
+            let told: Vec<Told> = ids.iter().filter_map(|id| sched.monitors.remove(id)).map(|(_, told, _)| told).collect();
             let index = s.as_imm(SUB_SCHED).unwrap() as usize;
             for told in told {
                 let notice = self.exit_notice(pid, result);
@@ -418,6 +419,18 @@ impl Vm {
     /// (exit pid result)
     fn exit_notice(&mut self, pid: Word, result: Word) -> Word {
         self.list(PAIR, &[Word::sym(self.special.exit), pid, result])
+    }
+
+    /// (sched/joined? s pid): whether a monitor set by proc/join-race and
+    /// its kind is watching a process. Such a monitor is a joiner: the error
+    /// of a process that fails goes to it, so the process need not print it.
+    pub(crate) fn sched_joined(&mut self, s: Word, pid: Word) -> Step<Word> {
+        let pid = self.pid(pid)?;
+        let sched = self.sched(s)?;
+        let joined = sched.watched.get(&pid).is_some_and(|ids| {
+            ids.iter().any(|id| sched.monitors.get(id).is_some_and(|(_, _, joining)| *joining))
+        });
+        Ok(Word::bool(joined))
     }
 
     /// (sched/timers s): how many timers are waiting to send. Those with
@@ -586,7 +599,10 @@ impl Vm {
             // (proc/monitor pid) or (proc/monitor pid to)
             let rest = self.heap.get(payload, 1);
             let watched = self.heap.get(rest, 0);
-            let to = if self.heap.get(rest, 1) == Word::NIL { Word::int(pid as i32).unwrap() } else { self.nth(rest, 1) };
+            let more = self.heap.get(rest, 1);
+            let to = if more == Word::NIL { Word::int(pid as i32).unwrap() } else { self.heap.get(more, 0) };
+            // a third item, #true, is set by the join-several functions
+            let joining = more != Word::NIL && self.heap.is(self.heap.get(more, 1), PAIR) && self.nth(more, 1) == Word::TRUE;
             let bad = if !watched.is_int() || watched.as_int() < 0 {
                 Some(watched)
             } else if !to.is_int() && !self.heap.is(to, ADDR) {
@@ -606,7 +622,7 @@ impl Vm {
             let told = sched.told(&self.heap, to);
             let alive = sched.procs.contains_key(&(watched.as_int() as u32));
             let monitor = match told {
-                Some((told, _)) if alive => sched.watch(watched.as_int() as u32, told),
+                Some((told, _)) if alive => sched.watch(watched.as_int() as u32, told, joining),
                 Some((told, _)) => {
                     // it has ended already, and its result is not ours to know
                     let reason = self.fail("no-process", watched);

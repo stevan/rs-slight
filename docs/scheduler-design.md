@@ -151,6 +151,7 @@ Slight reaches the Rust half through these builtins:
 | `(sched/resume s pid k value)` | queue a continuation at the front, so it goes next |
 | `(sched/wake s pid k value)` | queue it at the back |
 | `(sched/kill s pid result)` | forget a process, and tell its monitors `(exit pid result)` |
+| `(sched/joined? s pid)` | whether one of the join-several functions is waiting for a process |
 | `(sched/timers s)` | how many timers are waiting to send, after dropping those with nobody to tell |
 | `(sched/free s)` | discard the scheduler |
 
@@ -323,6 +324,22 @@ A supervisor that restarts its children will therefore see each failure
 printed. Whether that is wanted is the owner's to say.
 
 `proc/ask` now costs 294 machine steps.
+
+**Joining several.** `proc/join-race`, `proc/join-any` and `proc/join-all`
+are written in Slight on monitors and one address: monitor every process
+to the address, then read notices. Three details:
+
+- Their monitors carry a mark, and `(sched/joined? s pid)` asks whether
+  one is watching a process. `proc/report` treats that as a joiner, so a
+  process that fails while one of these waits for it is silent, as it is
+  for `proc/join`.
+- Each notice is followed by `proc/detach` of that process, which drops
+  the result a parent would otherwise go on holding. That is a trip
+  through the Slight loop, and most of why `proc/join-all` costs about 285
+  machine steps more for each process than `proc/join` does.
+- A process that ended before it was monitored is told of as
+  `no-process`, because the host does not know results. Its parent may
+  hold the real one, so on that notice they try `proc/join`.
 
 ## Timers
 
