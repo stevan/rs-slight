@@ -33,15 +33,23 @@ fn session(cols: u16, rows: u16, keys: &[&str]) -> Vec<String> {
 const QUIT_SOON: &str = " (do (io/sleep 150) (proc/send 1 '(key \"q\" ctrl)))";
 
 fn run_browser(cols: u16, rows: u16, keys: &[&str], quit: bool) -> Vec<String> {
+    run_browser_on("shapes.slight", cols, rows, keys, quit)
+}
+
+/// `file` is the name PROGRAM is loaded under. If it is a path to a real
+/// file, the browser can save to it.
+fn run_browser_on(file: &str, cols: u16, rows: u16, keys: &[&str], quit: bool) -> Vec<String> {
     let mut vm = Vm::with_prelude();
     vm.out = Box::new(std::io::sink());
     tty::install(&mut vm, Mode::Test(cols, rows));
-    vm.eval_named("shapes.slight", PROGRAM).unwrap();
+    let program = std::fs::read_to_string(file).unwrap_or_else(|_| PROGRAM.to_string());
+    vm.eval_named(file, &program).unwrap();
     let keyboard = tty::events(&mut vm);
     for key in keys {
-        match key.strip_prefix(' ') {
-            Some(text) => text.chars().for_each(|c| keyboard.send(tty::key(&c.to_string(), true, &[]))),
-            None => keyboard.send(tty::key(key, false, &[])),
+        match (key.strip_prefix(' '), key.strip_prefix("ctrl-")) {
+            (Some(text), _) => text.chars().for_each(|c| keyboard.send(tty::key(&c.to_string(), true, &[]))),
+            (_, Some(letter)) => keyboard.send(tty::key(letter, true, &["ctrl"])),
+            _ => keyboard.send(tty::key(key, false, &[])),
         }
     }
     if quit {
@@ -194,9 +202,9 @@ fn the_source_cannot_be_scrolled_past_its_end() {
     let unscrolled = text(&browse(100, 30, &keys));
     let mut scrolled_keys = keys.clone();
     scrolled_keys.extend(["tab", "tab", "down", "down", "page-down"]);
-    let scrolled = text(&browse(100, 30, &scrolled_keys));
-    assert!(scrolled.contains("(defun- shape/secret (x) x)"), "{scrolled}");
-    assert_eq!(unscrolled, scrolled);
+    let scrolled = browse(100, 30, &scrolled_keys);
+    assert_eq!(source(&scrolled), ["(defun- shape/secret (x) x)"]);
+    assert!(unscrolled.contains("(defun- shape/secret (x) x)"), "{unscrolled}");
 }
 
 /// Keys that choose any name, by asking the browser's own index where it is.
@@ -418,4 +426,162 @@ fn the_browser_stays_alive_while_an_evaluation_waits() {
     let lines = transcript(&screen);
     assert_eq!(lines[lines.len() - 2..], ["> (+ 1 1)", "= 2"]);
     assert!(text(&screen).contains("┌Transcript (running)"), "{screen:#?}");
+}
+
+// -- editing ------------------------------------------------------------------
+
+/// A copy of PROGRAM in a real file, so that the browser can save to it.
+fn program_file(name: &str) -> String {
+    let path = std::env::temp_dir().join(format!("slight-browser-{}-{name}.slight", std::process::id()));
+    std::fs::write(&path, PROGRAM).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+/// Keys that choose a name and start editing its source.
+fn editing(name: &str) -> Vec<&'static str> {
+    let mut keys = to_name(name);
+    keys.extend(["right", "right", "enter"]);
+    keys
+}
+
+/// The lines inside the Source pane.
+fn source(screen: &[String]) -> Vec<String> {
+    let bottom = screen.iter().position(|line| line.starts_with("┌Transcript")).unwrap();
+    let top = screen[..bottom].iter().rposition(|line| line.starts_with('┌')).unwrap();
+    screen[top + 1..bottom - 1]
+        .iter()
+        .map(|line| line.trim_matches('│').trim_end().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+#[test]
+fn enter_on_the_source_opens_an_editor() {
+    let screen = browse(100, 40, &editing("area"));
+    let all = text(&screen);
+    assert!(all.contains("┌editing area"), "{all}");
+    assert!(all.contains("ctrl-s accepts   escape cancels"), "{all}");
+    // exactly the text of the file, comment and all
+    assert_eq!(
+        source(&screen),
+        [";; (area w h) is the area of a rectangle.", ";; Both sides are in the same unit.", "(defun area (w h)", "    (* w h))"]
+    );
+}
+
+#[test]
+fn an_accepted_edit_takes_effect_and_is_saved() {
+    let file = program_file("accept");
+    let mut keys = editing("area");
+    // on the last line, replace (* w h)) with (+ w h))
+    keys.extend(["page-down", "end"]);
+    keys.extend(std::iter::repeat_n("backspace", 8));
+    keys.extend([" (+ w h))", "ctrl-s"]);
+    // then ask for something that calls it: shape/square is unchanged, and
+    // must see the new area
+    // (saving waits on the disk, so let the session end itself)
+    keys.extend(["tab", " (shape/square 5)", "enter", QUIT_SOON, "enter"]);
+    let screen = run_browser_on(&file, 100, 40, &keys, false);
+    let lines = transcript(&screen);
+    assert!(lines[0].starts_with("accepted area, saved to slight-browser-"), "{lines:?}");
+    assert_eq!(lines[1..], ["> (shape/square 5)", "= 10"]);
+    // the editor has closed and the pane shows the new definition
+    assert!(text(&screen).contains("┌area: a function"), "{screen:#?}");
+    assert!(source(&screen).contains(&"    (+ w h))".to_string()), "{screen:#?}");
+
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(saved, PROGRAM.replace("(* w h))", "(+ w h))"));
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn a_longer_definition_moves_the_ones_after_it() {
+    let file = program_file("longer");
+    let mut keys = editing("area");
+    // add two lines of comment at the top
+    keys.extend([" ;; an extra line", "enter", " ;; and another", "enter", "ctrl-s"]);
+    run_browser_on(&file, 100, 40, &keys, true);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains(";; an extra line\n;; and another\n;; (area w h) is the area of a rectangle."), "{saved}");
+
+    // load the saved file afresh: everything after it is where it says
+    let mut vm = Vm::with_prelude();
+    tty::install(&mut vm, Mode::Test(10, 10));
+    vm.eval_named(&file, &saved).unwrap();
+    let v = vm.eval_str("(list (cadr (sys/source :area)) (cadr (sys/source :shape/square)) (shape/square 3))").unwrap();
+    assert_eq!(vm.show(v), "(6 12 9)");
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn escape_gives_up_the_changes() {
+    let file = program_file("escape");
+    let mut keys = editing("area");
+    keys.extend([" garbage ", "escape", "tab", " (area 2 3)", "enter"]);
+    let screen = run_browser_on(&file, 100, 40, &keys, true);
+    assert_eq!(transcript(&screen), ["> (area 2 3)", "= 6"]);
+    assert!(text(&screen).contains("┌area: a function"), "{screen:#?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), PROGRAM);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn text_that_will_not_do_is_refused_and_the_editor_stays() {
+    let file = program_file("refuse");
+    // unbalanced
+    let mut keys = editing("area");
+    keys.extend(["page-down", "end", "backspace", "ctrl-s"]);
+    let screen = run_browser_on(&file, 100, 40, &keys, true);
+    assert!(transcript(&screen)[0].starts_with("! not accepted: (syntax"), "{screen:#?}");
+    assert!(text(&screen).contains("┌editing area"), "{screen:#?}");
+
+    // a definition of something else
+    let mut keys = editing("area");
+    keys.extend(["down", "down", "end"]);
+    keys.extend(std::iter::repeat_n("left", 6));
+    keys.extend([" x", "ctrl-s"]); // (defun areax (w h)
+    let screen = run_browser_on(&file, 100, 40, &keys, true);
+    assert_eq!(transcript(&screen), ["! not accepted: (not-a-definition-of area)"]);
+    assert!(text(&screen).contains("┌editing area"), "{screen:#?}");
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), PROGRAM);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn a_builtin_cannot_be_edited() {
+    let mut keys = to_name("dict/del");
+    keys.extend(["right", "right", "enter"]);
+    let screen = browse(100, 40, &keys);
+    assert_eq!(transcript(&screen), ["dict/del is built into the interpreter: there is no source to edit"]);
+    assert!(!text(&screen).contains("┌editing"), "{screen:#?}");
+}
+
+#[test]
+fn what_is_not_in_a_file_is_changed_but_not_saved() {
+    // PROGRAM loaded under a name that is not a file
+    let mut keys = editing("shape/unit");
+    keys.extend(["end", "backspace", "backspace", " 7)", "ctrl-s", "tab", " shape/unit", "enter", QUIT_SOON, "enter"]);
+    let screen = run_browser(100, 40, &keys, false);
+    assert_eq!(
+        transcript(&screen),
+        ["accepted shape/unit, not saved: shapes.slight is not a file", "> shape/unit", "= 7"]
+    );
+}
+
+#[test]
+fn editing_an_alias_edits_what_it_stands_for() {
+    let keys = editing("inc");
+    let all = text(&browse(100, 40, &keys));
+    assert!(all.contains("┌editing math/inc"), "{all}");
+    assert!(all.contains("(defun math/inc (n) (math/+ n 1))"), "{all}");
+}
+
+#[test]
+fn keys_mean_editing_while_the_editor_is_open() {
+    // q, tab and the arrows belong to the editor, not to the browser
+    let mut keys = editing("shape/unit");
+    keys.extend(["end", " q", "tab", "left", "left"]);
+    let screen = browse(100, 40, &keys);
+    assert!(text(&screen).contains("┌editing shape/unit"), "{screen:#?}");
+    assert_eq!(source(&screen), ["(define shape/unit 1)q"]);
 }

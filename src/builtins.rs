@@ -130,6 +130,7 @@ builtins! {
     Parse "code/parse" 1, "(code/parse string)", "The first form in a string, as data; () if there is none.";
     Eval "code/eval" 1, "(code/eval data)", "Evaluate data as a top-level form, so it may define globals. Code made this way is never reclaimed.";
     Load "code/load" 2, "(code/load name text)", "Evaluate the first form in a string as a top-level form, as code/eval does, and remember the string as its source under the given file name. So what it defines can be shown by sys/source, with any comment above it as documentation.";
+    Reload "code/reload" 1, "(code/reload name)", "Evaluate the definition of a global again from its remembered source text. With sys/edit-source, this is how an edited definition takes effect.";
     Gensym "code/gensym" 0, "(code/gensym)", "A symbol different from every other.";
 
     // sys/: the running system, for tools such as the documentation browser
@@ -139,6 +140,8 @@ builtins! {
     SysDoc "sys/doc" 1, "(sys/doc name)", "The documentation of a global: the comment above its definition, or for a builtin its usage and description. () if there is none.";
     SysAlias "sys/alias" 1, "(sys/alias name)", "The name this one is an alias of, or ().";
     SysPrivate "sys/private?" 1, "(sys/private? name)", "Whether the name was defined with defun- or define-.";
+    SysSourceText "sys/source-text" 1, "(sys/source-text name)", "The definition of a global exactly as it is in its file, together with the comment above it; () if it has no source.";
+    SysEditSource "sys/edit-source" 2, "(sys/edit-source name text)", "Replace the definition of a global, and the comment above it, with new text in the remembered copy of its file. The text must begin with a definition of the same name. Nothing is evaluated and nothing is written to disk: follow with (code/reload name) and io/spew. Gives (file text), the file's name and its whole new contents.";
     SysUsers "sys/users" 1, "(sys/users name)", "The globals whose definitions mention this one, under any of its names, as a sorted list of symbols. Found by reading their source, so a local variable of the same name counts too.";
 
     // err/
@@ -573,7 +576,88 @@ impl Vm {
                 let names: Vec<Word> = names.into_iter().map(Word::sym).collect();
                 self.list(PAIR, &names)
             }
-            B::SysValue | B::SysSource | B::SysDoc | B::SysAlias | B::SysPrivate | B::SysUsers => {
+            B::SysEditSource => {
+                let Some(name) = x.as_imm(SUB_SYM) else {
+                    return self.raise("not-a-symbol", x);
+                };
+                let text = self.want_str(y)?;
+                let text = text.trim_end();
+                let Some((file, top, _, end)) = self.definition_range(name) else {
+                    return self.raise("no-source", x);
+                };
+                // The new text must start with a definition of the same name.
+                let mut reader = crate::reader::Reader::new(text);
+                let form_start = reader.next_start();
+                let datum = reader.next(self);
+                self.datum_lines.clear();
+                let form_end = reader.offset();
+                let datum = match datum {
+                    Ok(Some(datum)) => datum,
+                    Ok(None) => return self.raise("not-a-definition", x),
+                    Err(message) => {
+                        let message = self.heap.alloc_str(&message);
+                        return self.raise("syntax", message);
+                    }
+                };
+                let sp = self.special;
+                let parts = self.as_list(datum).unwrap_or_default();
+                let defines = parts.first().and_then(|w| w.as_imm(SUB_SYM)).is_some_and(|head| {
+                    [sp.define, sp.defun, sp.define_private, sp.defun_private, sp.alias].contains(&head)
+                });
+                if !defines || parts.get(1).and_then(|w| w.as_imm(SUB_SYM)) != Some(name) {
+                    return self.raise("not-a-definition-of", x);
+                }
+                // Splice it into the file's text, and move everything after it.
+                let old = &self.files[file as usize].1;
+                let last_line = old[..end].matches('\n').count() as u32 + 1;
+                let line_delta = text.matches('\n').count() as i64 - old[top..end].matches('\n').count() as i64;
+                self.shift_lines(file, last_line, line_delta);
+                let delta = text.len() as i64 - (end - top) as i64;
+                for (&other, span) in self.defs.iter_mut() {
+                    if span.0 == file && other != name && span.1 as usize >= end {
+                        span.1 = (span.1 as i64 + delta) as u32;
+                        span.2 = (span.2 as i64 + delta) as u32;
+                    }
+                }
+                self.defs.insert(name, (file, (top + form_start) as u32, (top + form_end) as u32));
+                let contents = &mut self.files[file as usize].1;
+                contents.replace_range(top..end, text);
+                let (file_name, contents) = self.files[file as usize].clone();
+                let items = [self.heap.alloc_str(&file_name), self.heap.alloc_str(&contents)];
+                self.list(PAIR, &items)
+            }
+            B::Reload => {
+                let Some(name) = x.as_imm(SUB_SYM) else {
+                    return self.raise("not-a-symbol", x);
+                };
+                let Some(&(file, start, end)) = self.defs.get(&name) else {
+                    return self.raise("no-source", x);
+                };
+                let (file_name, contents) = self.files[file as usize].clone();
+                let line = contents[..start as usize].matches('\n').count() as u32 + 1;
+                let current = self.sources.last().map(|(_, n, f)| (n.clone(), *f));
+                self.begin_source(&file_name, file);
+                let datum = crate::reader::Reader::new(&contents[start as usize..end as usize]).from_line(line).next(self);
+                self.cur_form = Some((file, start, end));
+                let code = datum.and_then(|d| d.map(|d| self.resolve_top(d)).transpose());
+                self.cur_form = None;
+                self.datum_lines.clear();
+                if let Some((n, f)) = current {
+                    self.begin_source(&n, f);
+                }
+                match code {
+                    Ok(Some(code)) => {
+                        self.eval_code(code);
+                        return Ok(());
+                    }
+                    Ok(None) => Word::NIL,
+                    Err(message) => {
+                        let message = self.heap.alloc_str(&message);
+                        return self.raise("syntax", message);
+                    }
+                }
+            }
+            B::SysValue | B::SysSource | B::SysSourceText | B::SysDoc | B::SysAlias | B::SysPrivate | B::SysUsers => {
                 let Some(name) = x.as_imm(SUB_SYM) else {
                     return self.raise("not-a-symbol", x);
                 };
@@ -584,6 +668,13 @@ impl Vm {
                     },
                     B::SysAlias => self.aliases.get(&name).map_or(Word::NIL, |&target| Word::sym(target)),
                     B::SysPrivate => Word::bool(self.private.contains(&name)),
+                    B::SysSourceText => match self.definition_range(name) {
+                        None => Word::NIL,
+                        Some((file, top, _, end)) => {
+                            let text = self.files[file as usize].1[top..end].to_string();
+                            self.heap.alloc_str(&text)
+                        }
+                    },
                     B::SysUsers => {
                         let users: Vec<Word> = self.users(name).into_iter().map(Word::sym).collect();
                         self.list(PAIR, &users)
@@ -634,23 +725,24 @@ impl Vm {
             }
             B::Load => {
                 let (name, text) = (self.want_str(x)?, self.want_str(y)?);
-                let current = self.sources.last().map(|(_, n)| n.clone());
-                self.begin_source(&name);
+                let current = self.sources.last().map(|(_, n, f)| (n.clone(), *f));
+                // the text is kept if it defines anything
+                let file = self.files.len() as u32;
+                self.files.push((name.clone(), String::new()));
+                self.begin_source(&name, file);
                 let mut reader = crate::reader::Reader::new(&text);
                 let start = reader.next_start();
                 let datum = reader.next(self);
-                // the text becomes a file of its own if it defines anything
-                let file = self.files.len() as u32;
                 self.def_recorded = false;
                 self.cur_form = Some((file, start as u32, reader.offset() as u32));
                 let code = datum.and_then(|d| d.map(|d| self.resolve_top(d)).transpose());
                 self.cur_form = None;
                 self.datum_lines.clear();
                 if self.def_recorded {
-                    self.files.push((name, text));
+                    self.files[file as usize].1 = text;
                 }
-                if let Some(n) = current {
-                    self.begin_source(&n);
+                if let Some((n, f)) = current {
+                    self.begin_source(&n, f);
                 }
                 match code {
                     Ok(Some(code)) => {
@@ -667,11 +759,11 @@ impl Vm {
             B::Eval => {
                 // Evaluate data as a top-level form, so it may define things.
                 // The code this makes is permanent: it is never reclaimed.
-                let current = self.sources.last().map(|(_, name)| name.clone());
-                self.begin_source("<eval>");
+                let current = self.sources.last().map(|(_, name, f)| (name.clone(), *f));
+                self.begin_source("<eval>", crate::debug::NO_FILE);
                 let code = self.resolve_top(x);
-                if let Some(name) = current {
-                    self.begin_source(&name);
+                if let Some((name, f)) = current {
+                    self.begin_source(&name, f);
                 }
                 match code {
                     Ok(code) => {

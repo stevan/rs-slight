@@ -240,7 +240,8 @@ fn describe(vm: &mut Vm, description: Word) -> Step<(Drawing, Option<Block<'stat
         "paragraph" => {
             // (text "one string") or (text ("line" "line" ...))
             let text = match o.one(vm, "text")? {
-                None => String::new(),
+                // no lines is no text, not the text "()"
+                None | Some(Word::NIL) => String::new(),
                 Some(w) if w != Word::NIL && vm.as_list(w).is_some() => {
                     let lines: Vec<String> = vm.as_list(w).unwrap().iter().map(|l| vm.display(*l)).collect();
                     lines.join("\n")

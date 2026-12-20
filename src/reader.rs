@@ -47,6 +47,12 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Count lines from `line`, for text that is part of a larger file.
+    pub fn from_line(mut self, line: u32) -> Self {
+        self.line = line;
+        self
+    }
+
     /// Where reading has got to, in bytes.
     pub fn offset(&self) -> usize {
         self.pos

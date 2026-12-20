@@ -428,6 +428,7 @@ Strings are indexed by character, starting at 0.
 A dictionary maps keys to values. Keys are integers, symbols or booleans.
 The empty dictionary is `()`, and every update gives a new dictionary that
 shares almost all of its structure with the old one.
+`(dict/with d key value ...)` changes several keys at once.
 
 ```lisp
 (define d (dict/put (dict/put () :a 1) :b 2))
@@ -794,6 +795,14 @@ functions on it; nothing holds state of its own.
 | `(ui/frame title focused)` | a `(block ...)` option, bright when focused |
 | `(ui/within rect thunk)` | draw inside a rectangle |
 
+**An editor.** `cli/lib/Edit.slight` is a multi-line text editor as a
+component of the same kind: `(edit/new text)` makes one,
+`(edit/key ed event rows)` gives the next one for a key, and
+`(edit/draw ed rect focused gutter)` draws it. `edit/text`, `edit/lines`,
+`edit/line`, `edit/position` and `edit/edits` read it. It knows nothing
+about files. `examples/editor.slight` wraps it in loading, saving and a
+status bar to make a file editor; the browser puts it in its Source pane.
+
 `cli/lib/Tty.slight` lists what each option accepts.
 `examples/widgets.slight` and `examples/editor.slight` are complete
 programs.
@@ -888,6 +897,24 @@ instead.
 Pressing enter on an entry of Used by goes to that definition, and
 backspace returns, so a chain of callers can be followed up and back.
 
+**Editing.** With the Source pane chosen, enter turns it into an editor
+on the definition, comment included. Ctrl-s accepts what you have typed:
+
+1. the new text takes the place of the old in the file's text;
+2. it is evaluated, so the definition changes at once;
+3. the file is written back to disk.
+
+Everything that calls the function uses the new one from its next call,
+including processes that are part way through a loop; nothing has to be
+restarted. Escape gives up the changes.
+
+The text must still begin with a definition of the same name, and must
+read as Slight. If it does not, nothing is changed and the editor stays
+open, with the reason in the transcript. A builtin has no source and
+cannot be edited. A definition that did not come from a file, such as one
+typed at the input line or one in the built-in libraries, is changed in
+the running system but not saved anywhere.
+
 **The input line.** Tab round to the bottom line, type an expression and
 press enter. It is evaluated in a process of its own, so the browser stays
 alive while it runs. The transcript shows the line, anything it printed,
@@ -907,7 +934,8 @@ program.
 | tab | move to the next pane, the input line included |
 | left, right | move between the upper panes |
 | up, down | choose; in the source pane, scroll; on the input line, recall |
-| enter | in Used by: go to that definition; on the input line: evaluate |
+| enter | in Used by: go to that definition; in the source: edit it; on the input line: evaluate |
+| ctrl-s, escape | while editing: accept the text, or give it up |
 | backspace | go back to where enter was last pressed |
 | page-up, page-down | scroll the source |
 | q, ctrl-q | quit; while typing, only ctrl-q |
@@ -920,6 +948,7 @@ functions below, which any program can use.
 | `(sys/globals)` | every defined name, as a sorted list of symbols |
 | `(sys/value name)` | the value of a global |
 | `(sys/source name)` | `(file line text)` of its definition, or `()` |
+| `(sys/source-text name)` | the definition with the comment above it, as written |
 | `(sys/doc name)` | its documentation, or `()` |
 | `(sys/alias name)` | what it is an alias of, or `()` |
 | `(sys/private? name)` | whether it was defined as private |
@@ -938,6 +967,28 @@ functions below, which any program can use.
 
 `(str/to-sym "name")` makes a symbol from a string, and `(concat :name)`
 the reverse.
+
+Two more are what the browser's editor is made of:
+
+| Call | |
+|---|---|
+| `(sys/edit-source name text)` | put new text in place of a definition and its comment, in the remembered text of its file. Gives `(file contents)`. Evaluates nothing and writes nothing |
+| `(code/reload name)` | evaluate a definition again from its remembered text |
+
+```lisp
+;; (half n) is n over two.
+(defun half (n) (/ n 2))
+(defun quarter (n) (half (half n)))
+(quarter 8)                               ; => 2
+(car (sys/edit-source :half ";; (half n) is n, wrongly.\n(defun half (n) n)"))   ; => "guide"
+(quarter 8)                               ; => 2
+(code/reload :half)
+(quarter 8)                               ; => 8
+(sys/doc :half)                           ; => "(half n) is n, wrongly."
+```
+
+`quarter` was not touched; it calls `half` through the global table, so it
+found the new one.
 
 ## When something goes wrong
 

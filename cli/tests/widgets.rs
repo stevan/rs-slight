@@ -71,6 +71,7 @@ fn paragraph() {
         screen(&mut vm, r#"(tty/clear) (tty/widget 0 0 12 4 (list :paragraph (list :text (list "one" 2 :three))))"#),
         ["one", "2", "three", ""]
     );
+    assert_eq!(screen(&mut vm, "(tty/clear) (tty/widget 0 0 12 4 '(paragraph (text ())))"), ["", "", "", ""]);
     assert_eq!(
         screen(
             &mut vm,

@@ -148,6 +148,17 @@
         (#true                                    (list/lookup k (list/cdr table)))))
 
 ;; -----------------------------------------------------------------------------
+;; dict/
+;; -----------------------------------------------------------------------------
+
+;; (dict/with dict key value ...) is dict with several keys changed at once.
+(defun dict/with (dict ...changes)
+    (if (type/nil? changes) dict
+        (ctl/apply dict/with
+            (list/cons (dict/put dict (list/car changes) (list/cadr changes))
+                       (list/cddr changes)))))
+
+;; -----------------------------------------------------------------------------
 ;; Short names
 ;;
 ;; An alias is another name for the same global, not a copy: redefine

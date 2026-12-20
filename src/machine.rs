@@ -112,7 +112,9 @@ pub struct Vm {
     pub(crate) noted_line: u32,
     pub(crate) lines: Vec<(u32, u32)>,
     pub(crate) functions: Vec<(u32, u32, u32)>,
-    pub(crate) sources: Vec<(u32, String)>,
+    /// (first code cell, name, file): which text each stretch of code is
+    /// from. `file` indexes `files`, or is NO_FILE for code made from data.
+    pub(crate) sources: Vec<(u32, String, u32)>,
     /// The call being applied, while a builtin runs.
     pub(crate) fault_site: Word,
 
@@ -448,11 +450,13 @@ impl Vm {
     /// On failure the error's first line is the message; any further lines
     /// are a stack trace.
     pub fn eval_named(&mut self, name: &str, src: &str) -> Result<Word, String> {
-        self.begin_source(name);
+        // Every text gets an entry of its own; the text itself is kept only
+        // if something in it defines a global.
+        let file = self.files.len() as u32;
+        self.files.push((name.to_string(), String::new()));
+        self.begin_source(name, file);
         let mut reader = Reader::new(src);
         let mut last = Word::NIL;
-        // The text is kept only if something in it defines a global.
-        let file = self.files.len() as u32;
         self.def_recorded = false;
         loop {
             let start = reader.next_start();
@@ -461,8 +465,8 @@ impl Vm {
             let code = datum.and_then(|d| d.map(|d| self.resolve_top(d)).transpose());
             self.cur_form = None;
             self.datum_lines.clear();
-            if self.def_recorded && self.files.len() as u32 == file {
-                self.files.push((name.to_string(), src.to_string()));
+            if self.def_recorded && self.files[file as usize].1.is_empty() {
+                self.files[file as usize].1 = src.to_string();
             }
             match code? {
                 Some(code) => last = self.run(code)?,

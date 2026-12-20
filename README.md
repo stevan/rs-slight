@@ -89,12 +89,13 @@ the slash, and the Prelude gives the most used ones a short name too:
 | `io/` | `print pprint now localtime`, and `sleep slurp spew read-line` inside a process |
 | `err/` | `try raise error?` |
 | `ctl/` | `handle perform resume trace apply dotimes` |
-| `code/` | `parse eval load gensym` |
+| `code/` | `parse eval load reload gensym` |
 | `proc/` | processes: `run spawn self parent send recv yield join kill` |
-| `sys/` | the running system: `globals value source doc alias private? users argv` |
+| `sys/` | the running system: `globals value source source-text edit-source doc alias private? users argv` |
 | `test/` | `run is ok diag` (in `lib/Test.slight`) |
 | `tty/` | the terminal and widgets (in the `slight` command) |
 | `ui/` | a line input and a log, for building screens |
+| `edit/` | a text editor as a component |
 | `browser/` | the documentation browser |
 | `sched/` | the host half of the scheduler; internal |
 
@@ -114,6 +115,10 @@ implementation detail. They work the same; tools show them as private.
 what uses each name, and its documentation and source, with a line at the
 bottom for evaluating expressions and a transcript of what they give and
 print. The documentation of a definition is the comment directly above it.
+
+The source can be edited in place. Accepting an edit replaces the
+definition in the running system, so that its callers use the new one from
+their next call, and writes its file back to disk.
 
 Differences from ts-slight worth knowing:
 
@@ -302,9 +307,11 @@ process.
 
 ### A text editor
 
-`examples/editor.slight` is a working editor in about 200 lines: it loads
-and saves files, scrolls in both directions, and evaluates the line under
-the cursor as Slight with ctrl-e.
+`examples/editor.slight` is a working editor: it loads and saves files,
+scrolls in both directions, and evaluates the line under the cursor as
+Slight with ctrl-e. The editing is a component, `cli/lib/Edit.slight`,
+which the browser uses as well; the example adds files, a status bar and a
+message line in about 90 lines.
 
 The document is a zipper: the lines above the cursor, the current line, and
 the lines below. Every edit happens at the split, so a key press costs the

@@ -21,13 +21,16 @@ use crate::machine::Vm;
 use crate::resolver::ANONYMOUS;
 use crate::word::Word;
 
+/// The file of code that came from data, not from a text.
+pub const NO_FILE: u32 = u32::MAX;
+
 /// A trace longer than this is cut, keeping the innermost entries.
 const MAX_LINES: usize = 24;
 
 impl Vm {
-    pub(crate) fn begin_source(&mut self, name: &str) {
-        if self.sources.last().is_none_or(|(_, last)| last != name) {
-            self.sources.push((self.heap.perm_mark(), name.to_string()));
+    pub(crate) fn begin_source(&mut self, name: &str, file: u32) {
+        if self.sources.last().is_none_or(|(_, last, f)| last != name || *f != file) {
+            self.sources.push((self.heap.perm_mark(), name.to_string(), file));
         }
         self.noted_line = u32::MAX; // line numbers start over
     }
@@ -55,7 +58,7 @@ impl Vm {
                 }
             });
         let before = |table_cell: u32| table_cell <= cell;
-        let source = match self.sources.partition_point(|(c, _)| before(*c)) {
+        let source = match self.sources.partition_point(|(c, _, _)| before(*c)) {
             0 => "?",
             i => &self.sources[i - 1].1,
         };
@@ -170,6 +173,49 @@ impl Vm {
         *self.profile.as_mut().unwrap().entry(name).or_insert(0) += 1;
     }
 
+    /// The text of a file has had lines put in or taken out after `line`:
+    /// move the line numbers recorded for code that came from below there.
+    pub(crate) fn shift_lines(&mut self, file: u32, after_line: u32, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        for i in 0..self.sources.len() {
+            if self.sources[i].2 != file {
+                continue;
+            }
+            let first = self.sources[i].0;
+            let end = self.sources.get(i + 1).map_or(u32::MAX, |next| next.0);
+            for entry in self.lines.iter_mut() {
+                if entry.0 >= first && entry.0 < end && entry.1 > after_line {
+                    entry.1 = (i64::from(entry.1) + delta) as u32;
+                }
+            }
+        }
+    }
+
+    /// The bytes a definition occupies in its file: (file, where its comment
+    /// block starts, where the form starts, where it ends).
+    pub(crate) fn definition_range(&self, name: u32) -> Option<(u32, usize, usize, usize)> {
+        let &(file, start, end) = self.defs.get(&name)?;
+        let (_, text) = self.files.get(file as usize)?;
+        let (start, end) = (start as usize, end as usize);
+        let mut top = start;
+        // Only a form that starts its line has a comment block above it.
+        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+        if text[line_start..start].trim().is_empty() {
+            let mut at = line_start;
+            while at > 0 {
+                let above = text[..at - 1].rfind('\n').map_or(0, |i| i + 1);
+                if !text[above..at - 1].trim_start().starts_with(';') {
+                    break;
+                }
+                at = above;
+                top = above;
+            }
+        }
+        Some((file, top, start, end))
+    }
+
     /// Where a global was defined: (file, line, text, comment above it).
     pub(crate) fn definition(&self, name: u32) -> Option<(String, usize, String, Option<String>)> {
         let &(file, start, end) = self.defs.get(&name)?;
@@ -255,6 +301,6 @@ impl Vm {
     pub fn debug_bytes(&self) -> usize {
         self.lines.len() * 8
             + self.functions.len() * 12
-            + self.sources.iter().map(|(_, name)| 4 + name.len()).sum::<usize>()
+            + self.sources.iter().map(|(_, name, _)| 8 + name.len()).sum::<usize>()
     }
 }

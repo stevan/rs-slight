@@ -21,9 +21,15 @@
 ;;   left, right         move between the upper panes
 ;;   up, down            choose; in the source pane, scroll
 ;;   enter               in Used by: go to that definition
+;;                       in the source: start editing it
 ;;   backspace           go back to where enter was last pressed
 ;;   page-up, page-down  scroll the source
 ;;   q, or ctrl-q        quit; only ctrl-q while typing
+;;
+;; Editing: with the source pane chosen, enter turns it into an editor.
+;; ctrl-s accepts the text: the definition is replaced in its file's text,
+;; evaluated, so that everything calling it uses the new one from then on,
+;; and the file is written back. Escape gives up the changes.
 ;;
 ;; On the bottom line: type an expression and press enter. It is evaluated
 ;; in a process of its own, so the browser stays alive while it runs, and
@@ -97,6 +103,10 @@
         ((lambda? value)  "a function")
         (#true            (str/concat "a value: " (type-of value)))))
 
+;; The last part of a path.
+(defun- browser/file-name (path)
+    (str/sub path (inc (str/last-index-of path "/")) (str/len path)))
+
 ;; The title of the Source pane: the name, what it is, and where it is.
 (defun- browser/title (name)
     (let target (sys/alias name))
@@ -111,7 +121,7 @@
         (if (sys/private? real) ", private" "")
         (if (nil? source)
             ", built in"
-            (str/concat ", " (car source) ":" (cadr source)))
+            (str/concat ", " (browser/file-name (car source)) ":" (cadr source)))
         (if (nil? others) "" (str/concat ", also called " (str/join ", " others)))))
 
 ;; The definitions that mention a name, under any of its names.
@@ -120,22 +130,21 @@
         (do (let target (sys/alias name))
             (sys/users (if (nil? target) name target)))))
 
-;; The text of the Source pane: the definition as it is in its file, with
-;; the comment above it. A builtin has no source, so its usage and
-;; description stand in. An alias shows what it is an alias of.
-(defun- browser/source (name)
+;; The global a name really is: itself, or what it is an alias of.
+(defun- browser/real (name)
     (let target (sys/alias name))
-    (let real   (if (nil? target) name target))
-    (let source (sys/source real))
-    (let doc    (sys/doc real))
+    (if (nil? target) name target))
+
+;; The text of the Source pane: the definition exactly as it is in its
+;; file, with the comment above it. A builtin has no source, so its usage
+;; and description stand in. An alias shows what it is an alias of.
+(defun- browser/source (name)
+    (let text (sys/source-text (browser/real name)))
+    (let doc  (sys/doc (browser/real name)))
     (cond
-        ((nil? source) (if (nil? doc) "" doc))
-        ((nil? doc)    (caddr source))
-        (#true
-            (str/concat
-                (str/join "\n" (map (lambda (line) (str/concat ";; " line)) (str/split doc "\n")))
-                "\n"
-                (caddr source)))))
+        ((not (nil? text)) text)
+        ((nil? doc)        "")
+        (#true             doc)))
 
 ;; Whether the Source pane is showing prose, which should be wrapped, and
 ;; not code, which should not.
@@ -159,13 +168,8 @@
 ;;   history  lines entered before, newest first
 ;;   recall   which of them is showing, or -1 for a fresh line
 ;;   workers  pids of evaluations still running
+;;   editing  the editor on the chosen definition (see edit/new), or ()
 ;; -----------------------------------------------------------------------------
-
-;; (browser/set st key value ...) is st with several keys changed.
-(defun- browser/set (st ...changes)
-    (if (nil? changes) st
-        (apply browser/set
-            (cons (dict/put st (car changes) (cadr changes)) (cddr changes)))))
 
 (defun- browser/names (st)
     (cdr (nth (dict/get st :ns 0) (dict/get st :index ()))))
@@ -201,7 +205,7 @@
 
 ;; Choose a namespace and a name within it, as if for the first time.
 (defun- browser/choose (st ns name)
-    (browser/set st :ns ns :name name :user 0 :scroll 0))
+    (dict/with st :ns ns :name name :user 0 :scroll 0))
 
 ;; Move the selection in the focused pane by `by`.
 (defun- browser/move (st by)
@@ -258,10 +262,65 @@
     (let name  (browser/chosen st))
     (let index (browser/index))
     (let place (if (nil? name) () (browser/locate name index 0)))
-    (let st    (browser/set st :index index :back ()))
+    (let st    (dict/with st :index index :back ()))
     (if (nil? place)
         (browser/choose st (browser/clamp (dict/get st :ns 0) 0 (dec (length index))) 0)
-        (browser/set st :ns (car place) :name (cdr place))))
+        (dict/with st :ns (car place) :name (cdr place))))
+
+;; -----------------------------------------------------------------------------
+;; Editing a definition
+;; -----------------------------------------------------------------------------
+
+(defun- browser/say (st text)
+    (dict/put st :log (ui/log-add (dict/get st :log ()) text)))
+
+;; Enter on the source: start editing it, if there is source to edit.
+(defun- browser/edit (st)
+    (let name (browser/chosen st))
+    (cond
+        ((nil? name) st)
+        ((nil? (sys/source-text (browser/real name)))
+            (browser/say st (str/concat (browser/real name) " is built into the interpreter: there is no source to edit")))
+        (#true (dict/put st :editing (edit/new (browser/source name))))))
+
+;; Write a file back, if it is one. The libraries built into the program,
+;; and anything typed at the input line, have names that are not files.
+(defun- browser/save (file text)
+    (try
+        (lambda ()
+            (io/slurp file)
+            (io/spew file text)
+            (str/concat "saved to " (browser/file-name file)))
+        (lambda (e) (str/concat "not saved: " file " is not a file"))))
+
+;; ctrl-s while editing: put the new text in place of the old in its file,
+;; evaluate it, and write the file. If the text is not a definition of the
+;; same name, or will not read, nothing is changed and the editor stays.
+(defun- browser/accept (st)
+    (let name (browser/real (browser/chosen st)))
+    (let text (edit/text (dict/get st :editing ())))
+    (let outcome
+        (try (lambda ()
+                 (let changed (sys/edit-source name text))
+                 (code/reload name)
+                 changed)
+             (lambda (e) e)))
+    (if (error? outcome)
+        (browser/say st (str/concat "! not accepted: " (str/repr (cdr outcome))))
+        (browser/reindex
+            (dict/put
+                (browser/say st
+                    (str/concat "accepted " name ", " (browser/save (car outcome) (cadr outcome))))
+                :editing ()))))
+
+;; A key while the editor has them.
+(defun- browser/edit-key (st event)
+    (cond
+        ((eq? event '(key "s" ctrl)) (browser/accept st))
+        ((eq? event '(key escape))   (dict/put st :editing ()))
+        (#true
+            (dict/put st :editing
+                (edit/key (dict/get st :editing ()) event (browser/source-rows st))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Evaluating what is typed
@@ -293,7 +352,7 @@
     (if (== text "") st
         (do (let me (proc/self))
             (let worker (fork (browser/evaluate me text)))
-            (browser/set st
+            (dict/with st
                 :log     (ui/log-add (dict/get st :log ()) (str/concat "> " text))
                 :history (cons text (dict/get st :history ()))
                 :recall  -1
@@ -305,7 +364,7 @@
 (defun- browser/finished (st worker outcome)
     (let log (dict/get st :log ()))
     (browser/reindex
-        (browser/set st
+        (dict/with st
             :workers (filter (lambda (pid) (== pid worker)) (dict/get st :workers ()))
             :log (if (eq? (car outcome) :ok)
                      (ui/log-add log (str/concat "= " (cadr outcome)))
@@ -317,7 +376,7 @@
 (defun- browser/recall (st by)
     (let history (dict/get st :history ()))
     (let at      (browser/clamp (+ (dict/get st :recall -1) by) -1 (dec (length history))))
-    (browser/set st
+    (dict/with st
         :recall at
         :line (ui/line (if (< at 0) "" (nth at history)))))
 
@@ -329,11 +388,17 @@
     (tty/widget (car rect) (cadr rect) (caddr rect) (car (cdr (cddr rect))) description))
 
 (defun- browser/hint (st)
-    (if (== (dict/get st :focus 0) 4)
-        "enter evaluates   up and down recall   tab leaves   ctrl-q quits"
+    (cond
+        ((not (nil? (dict/get st :editing ())))
+            "ctrl-s accepts   escape cancels   ctrl-q quits")
+        ((== (dict/get st :focus 0) 4)
+            "enter evaluates   up and down recall   tab leaves   ctrl-q quits")
+        ((== (dict/get st :focus 0) 3)
+            "enter edits   up and down scroll   tab and arrows move   q quits")
+        (#true
         (str/concat "tab and arrows move   enter follows a user"
                     (if (nil? (dict/get st :back ())) "" "   backspace returns")
-                    "   q quits")))
+                    "   q quits"))))
 
 (defun- browser/draw (st)
     (let focus  (dict/get st :focus 0))
@@ -362,13 +427,23 @@
                 (list :items users)
                 (list :selected (dict/get st :user 0))
                 (ui/frame (str/concat "Used by (" (length users) ")") (== focus 2)))))
-    (browser/widget (nth 3 panes)
-        (list :paragraph
-            (list :text (if (nil? name) "" (browser/source name)))
-            (list :wrap (and (not (nil? name)) (browser/prose? name)))
-            ;; clamped here too, in case the screen has just been resized
-            (list :scroll (min (dict/get st :scroll 0) (browser/max-scroll st)))
-            (ui/frame (if (nil? name) "Source" (browser/title name)) (== focus 3))))
+    (let editing (dict/get st :editing ()))
+    (if (nil? editing)
+        (browser/widget (nth 3 panes)
+            (list :paragraph
+                (list :text (if (nil? name) "" (browser/source name)))
+                (list :wrap (and (not (nil? name)) (browser/prose? name)))
+                ;; clamped here too, in case the screen has just been resized
+                (list :scroll (min (dict/get st :scroll 0) (browser/max-scroll st)))
+                (ui/frame (if (nil? name) "Source" (browser/title name)) (== focus 3))))
+        ;; the same border, with the editor inside it
+        (edit/draw editing
+            (browser/widget (nth 3 panes)
+                (list :block
+                    (list :title (str/concat "editing " (browser/real name)))
+                    '(border-style (bold (fg yellow)))
+                    '(title-style (bold))))
+            #true 0))
     (ui/log-draw (dict/get st :log ()) (nth 4 panes)
         (if (nil? (dict/get st :workers ())) "Transcript" "Transcript (running)")
         #false)
@@ -409,7 +484,11 @@
         ((eq? event '(key down))      (browser/move st 1))
         ((eq? event '(key left))      (dict/put st :focus (max 0 (dec (dict/get st :focus 0)))))
         ((eq? event '(key right))     (dict/put st :focus (min 3 (inc (dict/get st :focus 0)))))
-        ((eq? event '(key enter))     (if (== (dict/get st :focus 0) 2) (browser/enter st) st))
+        ((eq? event '(key enter))
+            (case (dict/get st :focus 0)
+                (2     (browser/enter st))
+                (3     (browser/edit st))
+                (#true st)))
         ((eq? event '(key backspace)) (browser/back st))
         ((eq? event '(key page-up))   (browser/scroll st (- 0 page)))
         ((eq? event '(key page-down)) (browser/scroll st page))
@@ -435,6 +514,8 @@
         ((eq? (car event) :result)
             (browser/loop (browser/finished (browser/printed st) (cadr event) (caddr event))))
         ((eq? event '(key "q" ctrl)) st)
+        ((not (nil? (dict/get st :editing ())))
+            (browser/loop (browser/edit-key st event)))
         ((and (eq? event '(key "q")) (not typing)) st)
         ((eq? event '(key tab))
             (browser/loop (dict/put st :focus (% (inc (dict/get st :focus 0)) 5))))
@@ -451,7 +532,7 @@
             (let outputs (fork (browser/outputs me)))
             (let final
                 (browser/loop
-                    (browser/set ()
+                    (dict/with ()
                         :index (browser/index)
                         :size  (tty/size)
                         :focus 0

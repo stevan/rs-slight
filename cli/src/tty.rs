@@ -30,6 +30,7 @@ use slight::{Vm, Word};
 
 const LIBRARY: &str = include_str!("../lib/Tty.slight");
 const UI: &str = include_str!("../lib/Ui.slight");
+const EDIT: &str = include_str!("../lib/Edit.slight");
 /// The documentation browser: `(browser/run)`.
 pub const BROWSER: &str = include_str!("../lib/Browser.slight");
 
@@ -132,6 +133,7 @@ pub fn install(vm: &mut Vm, mode: Mode) {
     vm.add_builtin("tty/widget", Some(5), crate::widgets::widget, "(tty/widget col row width height description)", "Draw a widget into a rectangle of the buffer, and give the rectangle left inside its border as (col row width height). A description is a kind and options, such as (list (items (\"a\" \"b\")) (selected 0) (block (title \"T\"))). Kinds: block paragraph list table gauge sparkline tabs.");
     vm.eval_named("Tty", LIBRARY).expect("the terminal library loads");
     vm.eval_named("Ui", UI).expect("the UI library loads");
+    vm.eval_named("Edit", EDIT).expect("the editor component loads");
     vm.eval_named("Browser", BROWSER).expect("the browser loads");
 }
 
