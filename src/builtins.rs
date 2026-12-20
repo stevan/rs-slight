@@ -138,6 +138,7 @@ builtins! {
     SysDoc "sys/doc" 1, "(sys/doc name)", "The documentation of a global: the comment above its definition, or for a builtin its usage and description. () if there is none.";
     SysAlias "sys/alias" 1, "(sys/alias name)", "The name this one is an alias of, or ().";
     SysPrivate "sys/private?" 1, "(sys/private? name)", "Whether the name was defined with defun- or define-.";
+    SysUsers "sys/users" 1, "(sys/users name)", "The globals whose definitions mention this one, under any of its names, as a sorted list of symbols. Found by reading their source, so a local variable of the same name counts too.";
 
     // err/
     Raise "err/raise" 1, "(err/raise value)", "Raise (error raised value).";
@@ -571,7 +572,7 @@ impl Vm {
                 let names: Vec<Word> = names.into_iter().map(Word::sym).collect();
                 self.list(PAIR, &names)
             }
-            B::SysValue | B::SysSource | B::SysDoc | B::SysAlias | B::SysPrivate => {
+            B::SysValue | B::SysSource | B::SysDoc | B::SysAlias | B::SysPrivate | B::SysUsers => {
                 let Some(name) = x.as_imm(SUB_SYM) else {
                     return self.raise("not-a-symbol", x);
                 };
@@ -582,6 +583,10 @@ impl Vm {
                     },
                     B::SysAlias => self.aliases.get(&name).map_or(Word::NIL, |&target| Word::sym(target)),
                     B::SysPrivate => Word::bool(self.private.contains(&name)),
+                    B::SysUsers => {
+                        let users: Vec<Word> = self.users(name).into_iter().map(Word::sym).collect();
+                        self.list(PAIR, &users)
+                    }
                     B::SysSource => match self.definition(name) {
                         None => Word::NIL,
                         Some((file, line, text, _)) => {

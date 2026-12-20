@@ -811,25 +811,27 @@ ok 2 - ordering
 everything that is defined.
 
 ```
-┌Namespaces──────┐┌Names───────────────────────┐┌About──────────────────────────┐
-│ctl             ││  cos                       ││math/inc                       │
-│dict            ││  dec                       ││                               │
-│err             ││  exp                       ││a function                     │
-│io              ││  floor                     ││defined in Prelude, line 12    │
-│list            ││  hex                       ││also called inc                │
-│math            ││  inc                       ││                               │
-└────────────────┘└────────────────────────────┘└───────────────────────────────┘
-┌Source─────────────────────────────────────────────────────────────────────────┐
-│;; (math/inc n) is n + 1.                                                      │
-│(defun math/inc (n) (math/+ n 1))                                              │
-│                                                                               │
-└───────────────────────────────────────────────────────────────────────────────┘
+┌Namespaces──────┐┌Names─────────────────────┐┌About───────────────────────────────┐
+│ctl             ││  cadr                    ││a builtin function, built in        │
+│dict            ││  car                     ││also called cons                    │
+│err             ││  cddr                    ││                                    │
+│io              ││  cdr                     ││used by 11: browser/group,          │
+│list            ││  cons                    ││browser/index, list/append,         │
+└────────────────┘└──────────────────────────┘└────────────────────────────────────┘
+┌Source────────────────────────────────────────────────────────────────────────────┐
+│(list/cons first rest)                                                            │
+│                                                                                  │
+│A pair. With a list as rest, the list with first added at the front.              │
+│                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 The left pane lists namespaces and the middle one the names in the chosen
 namespace, private ones with a dash. Names without a namespace are under
-`(top)`. The bottom pane shows the definition as it is in its file, with
-the comment above it; a builtin shows its usage and a description instead.
+`(top)`. The About pane says what the name is, where it is defined, what
+else it is called, and which other definitions use it. The bottom pane
+shows the definition as it is in its file, with the comment above it; a
+builtin shows its usage and a description instead.
 
 | Key | |
 |---|---|
@@ -849,6 +851,7 @@ functions below, which any program can use.
 | `(sys/doc name)` | its documentation, or `()` |
 | `(sys/alias name)` | what it is an alias of, or `()` |
 | `(sys/private? name)` | whether it was defined as private |
+| `(sys/users name)` | the globals whose definitions mention it |
 
 ```lisp
 (defun twice (x) (* 2 x))
@@ -857,6 +860,8 @@ functions below, which any program can use.
 (sys/alias :map)                          ; => list/map
 (sys/doc :str/len)                        ; => "(str/len s)\n\nThe number of characters in a string."
 (sys/source :str/len)                     ; => ()
+(defun four-times (x) (twice (twice x)))
+(sys/users :twice)                        ; => (four-times)
 ```
 
 `(str/to-sym "name")` makes a symbol from a string, and `(concat :name)`

@@ -185,6 +185,50 @@ impl Vm {
         Some((file.clone(), line, text[start..end].to_string(), doc))
     }
 
+    /// The globals whose source mentions `name`, or any other name for the
+    /// same global. It reads text, not code: a word in a definition counts
+    /// if it would resolve to the same slot at top level.
+    pub(crate) fn users(&self, name: u32) -> Vec<u32> {
+        let Some(&slot) = self.global_ids.get(&name) else { return Vec::new() };
+        let mut users: Vec<u32> = Vec::new();
+        for (&user, &(file, start, end)) in &self.defs {
+            // an alias "uses" its target only in the trivial sense
+            if self.global_ids.get(&user) == Some(&slot) || self.aliases.contains_key(&user) {
+                continue;
+            }
+            let Some((_, text)) = self.files.get(file as usize) else { continue };
+            let body = &text[start as usize..end as usize];
+            let mut in_string = false;
+            let mut in_comment = false;
+            let mut word = String::new();
+            let mut found = false;
+            for c in body.chars().chain([' ']) {
+                if in_comment {
+                    in_comment = c != '\n';
+                } else if in_string {
+                    in_string = c != '"';
+                } else if c.is_whitespace() || matches!(c, '(' | ')' | '\'' | '"' | ';') {
+                    // a leading colon is a quote: :name is data, not a use
+                    let mentions = self
+                        .symbol_id(&word)
+                        .and_then(|s| self.global_ids.get(&s))
+                        .is_some_and(|&s| s == slot);
+                    found |= mentions;
+                    word.clear();
+                    in_string = c == '"';
+                    in_comment = c == ';';
+                } else {
+                    word.push(c);
+                }
+            }
+            if found {
+                users.push(user);
+            }
+        }
+        users.sort_by(|a, b| self.symbols[*a as usize].cmp(&self.symbols[*b as usize]));
+        users
+    }
+
     /// The usage and description of a builtin, if the name is one.
     pub(crate) fn builtin_doc(&self, name: u32) -> Option<String> {
         let slot = *self.global_ids.get(&name)?;

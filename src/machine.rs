@@ -319,6 +319,11 @@ impl Vm {
         id
     }
 
+    /// The id of a symbol that already exists.
+    pub(crate) fn symbol_id(&self, name: &str) -> Option<u32> {
+        self.symbol_ids.get(name).copied()
+    }
+
     pub(crate) fn global_id(&mut self, sym: u32) -> u32 {
         if let Some(&g) = self.global_ids.get(&sym) {
             return g;

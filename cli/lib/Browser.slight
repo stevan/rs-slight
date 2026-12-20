@@ -5,7 +5,7 @@
 ;;   ┌Namespaces┐┌Names─────┐┌About──────────────┐
 ;;   │          ││          ││ what it is, where │
 ;;   │          ││          ││ it is defined,    │
-;;   │          ││          ││ its other names   │
+;;   │          ││          ││ and what uses it  │
 ;;   └──────────┘└──────────┘└───────────────────┘
 ;;   ┌Source─────────────────────────────────────┐
 ;;   │ ;; the comment above the definition       │
@@ -83,23 +83,30 @@
         ((lambda? value)  "a function")
         (#true            (str/concat "a value: " (type-of value)))))
 
-;; The lines of the About pane.
+;; The lines of the About pane: one line of facts, then where the name is
+;; used. (Tests and examples will go here in time.)
 (defun- browser/about (name)
     (let target (sys/alias name))
     (let real   (if (nil? target) name target))
     (let source (sys/source real))
     (let others (browser/also-known-as real name))
+    (let users  (sys/users real))
     (append
         (list
-            (str/concat name)
-            ""
-            (str/concat (browser/kind real) (if (sys/private? real) ", private" ""))
-            (if (nil? source)
-                "built into the interpreter"
-                (str/concat "defined in " (car source) ", line " (cadr source))))
+            (str/concat
+                (browser/kind real)
+                (if (sys/private? real) ", private" "")
+                (if (nil? source)
+                    ", built in"
+                    (str/concat ", " (car source) ":" (cadr source)))))
         (append
             (if (nil? target) () (list (str/concat "an alias of " target)))
-            (if (nil? others) () (list (str/concat "also called " (str/join ", " others)))))))
+            (append
+                (if (nil? others) () (list (str/concat "also called " (str/join ", " others))))
+                (list ""
+                      (if (nil? users)
+                          "not used by anything loaded"
+                          (str/concat "used by " (length users) ": " (str/join ", " users))))))))
 
 ;; The text of the Source pane: the definition as it is in its file, with
 ;; the comment above it. A builtin has no source, so its usage and
@@ -143,6 +150,28 @@
 
 (defun- browser/clamp (n low high) (max low (min n high)))
 
+;; How the screen is divided: (top left middle), the height of the upper
+;; panes and the widths of the first two.
+(defun- browser/layout (st)
+    (let cols (car (dict/get st :size ())))
+    (let rows (cadr (dict/get st :size ())))
+    (list (max 6 (trunc (/ (* (dec rows) 2) 5)))
+          (min 18 (trunc (/ cols 4)))
+          (min 30 (trunc (/ cols 3)))))
+
+;; How many lines of source fit in the Source pane.
+(defun- browser/source-rows (st)
+    (let rows (cadr (dict/get st :size ())))
+    (max 1 (- (- (dec rows) (car (browser/layout st))) 2)))
+
+;; The furthest the source may scroll: until its last line is at the bottom
+;; of the pane, and no further.
+(defun- browser/max-scroll (st)
+    (let name (browser/chosen st))
+    (if (nil? name) 0
+        (max 0 (- (length (str/split (browser/source name) "\n"))
+                  (browser/source-rows st)))))
+
 ;; Move the selection in the focused pane by `by`.
 (defun- browser/move (st by)
     (let focus (dict/get st :focus 0))
@@ -161,7 +190,8 @@
         (#true (browser/scroll st by))))
 
 (defun- browser/scroll (st by)
-    (dict/put st :scroll (max 0 (+ (dict/get st :scroll 0) by))))
+    (dict/put st :scroll
+        (browser/clamp (+ (dict/get st :scroll 0) by) 0 (browser/max-scroll st))))
 
 (defun- browser/focus (st by)
     (dict/put st :focus (browser/clamp (+ (dict/get st :focus 0) by) 0 2)))
@@ -181,9 +211,10 @@
     (let cols   (car (dict/get st :size ())))
     (let rows   (cadr (dict/get st :size ())))
     (let focus  (dict/get st :focus 0))
-    (let top    (max 6 (trunc (/ (* (dec rows) 2) 5))))
-    (let left   (min 18 (trunc (/ cols 4))))
-    (let middle (min 30 (trunc (/ cols 3))))
+    (let layout (browser/layout st))
+    (let top    (car layout))
+    (let left   (cadr layout))
+    (let middle (caddr layout))
     (let name   (browser/chosen st))
     (tty/clear)
     (tty/widget 0 0 left top
@@ -205,7 +236,8 @@
         (list :paragraph
             (list :text (if (nil? name) "" (browser/source name)))
             (list :wrap (and (not (nil? name)) (browser/prose? name)))
-            (list :scroll (dict/get st :scroll 0))
+            ;; clamped here too, in case the screen has just been resized
+            (list :scroll (min (dict/get st :scroll 0) (browser/max-scroll st)))
             (browser/frame "Source" (== focus 2))))
     (tty/put 1 (dec rows) "arrows and tab move   page-up page-down scroll   q quits" '(dim))
     (tty/flush))
@@ -217,7 +249,7 @@
 (defun- browser/loop (st)
     (browser/draw st)
     (let event (tty/read))
-    (let page  (max 1 (- (cadr (dict/get st :size ())) 12)))
+    (let page  (max 1 (dec (browser/source-rows st))))
     (cond
         ((eq? (car event) :resize)   (browser/loop (dict/put st :size (cdr event))))
         ((eq? event '(key "q"))      :done)

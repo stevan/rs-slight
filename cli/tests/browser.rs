@@ -72,9 +72,7 @@ fn shows_a_function_with_its_comment_and_source() {
     let screen = browse(100, 40, &keys);
     let all = text(&screen);
     assert!(all.contains("- secret"), "private names are marked\n{all}");
-    assert!(all.contains("shape/square"), "{all}");
-    assert!(all.contains("a function"), "{all}");
-    assert!(all.contains("defined in shapes.slight, line 10"), "{all}");
+    assert!(all.contains("a function, shapes.slight:10"), "{all}");
     assert!(all.contains(";; (shape/square n) is the area of a square of side n."), "{all}");
     assert!(all.contains("(defun shape/square (n) (area n n))"), "{all}");
 }
@@ -100,8 +98,7 @@ fn shows_a_builtin_by_its_usage_and_description() {
     let keys = to_namespace(&first, "dict");
     let all = text(&browse(100, 40, &keys));
     assert!(all.contains("dict/del"), "{all}");
-    assert!(all.contains("a builtin function"), "{all}");
-    assert!(all.contains("built into the interpreter"), "{all}");
+    assert!(all.contains("a builtin function, built in"), "{all}");
     assert!(all.contains("(dict/del dict key)"), "{all}");
     assert!(all.contains("A dictionary like dict but without key."), "{all}");
 }
@@ -122,7 +119,7 @@ fn an_alias_shows_what_it_stands_for() {
     keys.extend(std::iter::repeat_n("down", downs));
     let all = text(&browse(100, 40, &keys));
     assert!(all.contains("an alias of list/map"), "{all}");
-    assert!(all.contains("defined in Prelude"), "{all}");
+    assert!(all.contains("a function, Prelude:"), "{all}");
     assert!(all.contains(";; (list/map f lst) is the list of (f x) for each item."), "{all}");
     assert!(all.contains("(defun list/map (f lst)"), "{all}");
 }
@@ -147,7 +144,8 @@ fn a_users_own_top_level_function_is_under_top() {
     assert!(all.contains("  area"), "{all}");
     assert!(all.contains(";; (area w h) is the area of a rectangle."), "{all}");
     assert!(all.contains(";; Both sides are in the same unit."), "{all}");
-    assert!(all.contains("defined in shapes.slight, line 4"), "{all}");
+    assert!(all.contains("a function, shapes.slight:4"), "{all}");
+    assert!(all.contains("used by 1: shape/square"), "{all}");
 }
 
 #[test]
@@ -160,8 +158,48 @@ fn the_source_scrolls() {
     let before = text(&browse(100, 16, &keys));
     let after = text(&browse(100, 16, &scrolled));
     assert_ne!(before, after);
-    assert!(before.contains(";; The lines of the About pane."), "{before}");
-    assert!(!after.contains(";; The lines of the About pane."), "{after}");
+    assert!(before.contains(";; The lines of the About pane: one line of facts"), "{before}");
+    assert!(!after.contains(";; The lines of the About pane: one line of facts"), "{after}");
+}
+
+#[test]
+fn the_source_cannot_be_scrolled_past_its_end() {
+    let first = browse(100, 40, &[]);
+    let mut keys = to_namespace(&first, "browser");
+    // far more page-downs than browser/about has pages
+    keys.extend(std::iter::repeat_n("page-down", 50));
+    let screen = browse(100, 16, &keys);
+    // the last line of the definition sits on the last row of the pane
+    let last_row = &screen[screen.len() - 3];
+    assert!(last_row.contains("(str/concat \"used by \""), "{screen:#?}");
+    assert!(screen[screen.len() - 2].starts_with('└'), "{screen:#?}");
+
+    // a short definition does not scroll at all
+    let keys = to_namespace(&first, "shape");
+    let unscrolled = text(&browse(100, 30, &keys));
+    let mut scrolled_keys = keys.clone();
+    scrolled_keys.extend(["tab", "down", "down", "page-down"]);
+    let scrolled = text(&browse(100, 30, &scrolled_keys));
+    assert!(scrolled.contains("(defun- shape/secret (x) x)"), "{scrolled}");
+    assert_eq!(unscrolled, scrolled);
+}
+
+#[test]
+fn about_lists_what_uses_a_name() {
+    let mut vm = Vm::with_prelude();
+    vm.eval_named("shapes.slight", PROGRAM).unwrap();
+    let show = |vm: &mut Vm, src: &str| {
+        let v = vm.eval_str(src).unwrap();
+        vm.show(v)
+    };
+    assert_eq!(show(&mut vm, "(sys/users :area)"), "(shape/square)");
+    assert_eq!(show(&mut vm, "(sys/users :shape/square)"), "()");
+    // through an alias, and not counting the alias itself
+    assert_eq!(show(&mut vm, "(member? :list/map (sys/users :list/foldr))"), "#t");
+    assert_eq!(show(&mut vm, "(member? :foldr (sys/users :list/foldr))"), "#f");
+    // a mention in a string or a comment is not a use
+    vm.eval_named("more.slight", "(defun talks () \"area\") ; area\n(defun uses () (area 1 2))").unwrap();
+    assert_eq!(show(&mut vm, "(sys/users :area)"), "(shape/square uses)");
 }
 
 #[test]

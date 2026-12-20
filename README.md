@@ -91,7 +91,7 @@ the slash, and the Prelude gives the most used ones a short name too:
 | `ctl/` | `handle perform resume trace apply dotimes` |
 | `code/` | `parse eval gensym` |
 | `proc/` | processes: `run spawn self parent send recv yield join kill` |
-| `sys/` | the running system: `globals value source doc alias private? argv` |
+| `sys/` | the running system: `globals value source doc alias private? users argv` |
 | `test/` | `run is ok diag` (in `lib/Test.slight`) |
 | `tty/` | the terminal and widgets (in the `slight` command) |
 | `sched/` | the host half of the scheduler; internal |
