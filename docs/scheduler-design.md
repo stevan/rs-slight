@@ -286,7 +286,7 @@ with a request in hand wakes its asker instead of leaving it waiting.
 was a field in the process record, walked by `proc/reap`. Two things
 changed it.
 
-- An effect handled in the Slight loop costs about 156 machine steps, and
+- An effect handled in the Slight loop cost about 156 machine steps, and
   one handled in Rust about 3. An ask needs a monitor set and stopped, so
   it would have gone from 234 steps to about 550.
 - A monitor in the loop holds its address, which is a value, so the
@@ -323,7 +323,9 @@ is going somewhere; a monitor is handed it as data and may ignore it.
 A supervisor that restarts its children will therefore see each failure
 printed. Whether that is wanted is the owner's to say.
 
-`proc/ask` now costs 294 machine steps.
+`proc/ask` cost 294 machine steps with its monitor. It is 275 now that the
+scheduler's loop is written with `match`, which also brought an effect
+handled in that loop down from about 156 steps to about 110.
 
 **Joining several.** `proc/join-race`, `proc/join-any` and `proc/join-all`
 are written in Slight on monitors and one address: monitor every process
@@ -335,7 +337,7 @@ to the address, then read notices. Three details:
   for `proc/join`.
 - Each notice is followed by `proc/detach` of that process, which drops
   the result a parent would otherwise go on holding. That is a trip
-  through the Slight loop, and most of why `proc/join-all` costs about 285
+  through the Slight loop, and most of why `proc/join-all` costs about 240
   machine steps more for each process than `proc/join` does.
 - A process that ended before it was monitored is told of as
   `no-process`, because the host does not know results. Its parent may
@@ -379,7 +381,8 @@ it alive.
 dictionary and in a field of its reader's record. Setting one and taking
 it back were two trips through the loop and a good deal of list and
 dictionary work, and `proc/ask-within` cost about 1,250 machine steps
-against 294 for `proc/ask`. It now costs 365, and a process record is
+against 294 for `proc/ask`. It cost 365 once they had moved, and 346 now
+that the loop is written with `match`; and a process record is
 back to five fields.
 
 ## I/O

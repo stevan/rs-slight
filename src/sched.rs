@@ -3,8 +3,8 @@
 //! lib/Process.slight is still the scheduler: it decides what spawn, join,
 //! kill, exit, errors and I/O mean, and it is where a process's parent,
 //! joiners and unclaimed children are kept. What lives here is the part
-//! that runs for every message: the run queue, the mailboxes, and the four
-//! effects that are performed constantly.
+//! that runs for every message: the run queue, the mailboxes, addresses,
+//! monitors and timers, and the effects that are performed constantly.
 //!
 //!   (proc/send to msg)   (proc/recv)   (proc/yield)   (proc/self)
 //!   (proc/address)       (proc/read address)

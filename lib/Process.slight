@@ -41,7 +41,7 @@
 ;; A process is a continuation. Each of the calls above performs an effect,
 ;; and the scheduler is the handler.
 ;;
-;; The scheduler is in two parts. The run queue, the mailboxes and the four
+;; The scheduler is in two parts. The run queue, the mailboxes and the
 ;; effects performed constantly (send, recv, yield, self, address, read,
 ;; monitor, demonitor, after, cancel) are in the host
 ;; (src/sched.rs), because they run for every message. Everything else is

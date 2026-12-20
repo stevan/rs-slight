@@ -39,6 +39,16 @@ Keep clippy at zero warnings.
   the arguments of a loop. There is no mutation.
 - UI components are a value, a function giving the next value for an
   event, and a function drawing it into a rectangle.
+- Take a list, a message or an event apart with `match`, and write a
+  process's loop with `recv`. A clause is one machine step, so it is
+  cheaper than `car` and `cadr` as well as clearer. `^name` in a pattern
+  is the value of a variable.
+- A request and its reply go through `proc/ask` and `proc/reply`, not a
+  bare `proc/send` followed by `proc/recv`, which takes whatever message
+  comes next.
+- A child that will not be joined is detached: write its `fork` where the
+  value is thrown away, or use `proc/detach`. Otherwise its parent holds
+  its result for as long as the parent lives.
 
 ## Testing
 
@@ -53,6 +63,13 @@ Keep clippy at zero warnings.
   `docs/browser-design.md`.
 - Tests that use the temp directory must not depend on how long its path
   is. macOS paths are long, and one test failed there for that reason.
+- A test run collecting before every step costs by its steps times what
+  is live. A 5,000-item list in one made the suite take six minutes.
+  Keep such programs small, and assert that something stays bounded by
+  comparing a long run with a short one, not against a fixed number of
+  cells: the libraries' own data moves that number.
+- Something that must not grow gets a test that would catch it growing:
+  see the `..._leave_nothing_behind` tests in `tests/library.rs`.
 
 ## Things that have gone wrong before
 
@@ -67,10 +84,26 @@ Keep clippy at zero warnings.
 - A mass rename by script will also rename words in prose, test names and
   local function names. Check the diff.
 - An empty list given to a widget as text is no text, not `"()"`.
+- `let` at top level lasts for its own form only. A script that needs a
+  value in a later form uses `define`.
+- `filter` removes what matches; `grep` keeps it.
+- `map` calls its function on the last item first, since it is a
+  `foldr`. Do not rely on its order for effects; write a loop.
+- The reader has no dotted pairs. `(cons 1 2)` makes one.
+- An effect handled in `lib/Process.slight` costs about 110 machine steps
+  and one handled in `src/sched.rs` about 3. Measure before putting
+  something used for every message in the Slight loop.
+- The ring benchmark varies by several percent from run to run. Compare
+  two binaries by interleaving a dozen runs of each, or by machine steps
+  (`--stats`), which do not vary.
+- A benchmark's figures move when the example is rewritten, not only
+  when the interpreter changes. Say which it was.
 
 ## What the owner cares about
 
 - Memory first, then speed. Measure before claiming either.
+- Anything that can pile up in a long-lived process is a bug, however
+  small each piece is.
 - Honest reports: say what was tested and how, and what was not.
 - The owner knows Perl and JavaScript deeply, reads Rust, and prefers to
   understand things from first principles with a picture of the whole

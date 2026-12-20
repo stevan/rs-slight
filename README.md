@@ -470,7 +470,7 @@ immediate (symbol, boolean, `()`, builtin), or the index of a heap cell.
 
 **Cells.** The heap is an array of two-word cells plus one metadata byte
 each, nine bytes per cell. Pairs, environment links, closures, continuations,
-frames and boxed floats are all built from them. One size means a free list
+frames, boxed floats, dictionaries and addresses are all built from them. One size means a free list
 with no fragmentation and no compaction.
 
 **Text.** Strings are the one variable-size value. Their bytes live in a
@@ -493,7 +493,8 @@ environment.
 
 **Machine.** Two states, `Eval(expr, env)` and `Return(value)`, and five
 frame kinds (if, sequence, let, define, call), plus a marker left where a
-builtin fails. Frames are chains of cells on the heap, so recursion depth is
+builtin fails. A clause of a `match` is one operation that sets a pattern
+against a value, binds its names and goes on, with no frame. Frames are chains of cells on the heap, so recursion depth is
 limited by memory, not by the Rust stack. Every call pops its frame before
 the body runs, so tail calls take no space.
 
@@ -526,8 +527,10 @@ moves, whatever the depth of the stack.
 What remains (environments, closures, data) is reclaimed by mark-sweep. The
 collector only ever runs between machine steps, when every live reference is
 in a register or the global table, so the evaluator never has to protect
-temporaries. `--gc-stress` collects before every step; the test suite runs
-each program both ways and requires the same answer.
+temporaries. A sweep steps over the blocks that code is kept in, so a
+collection costs by what can be collected and not by how much is loaded.
+`--gc-stress` collects before every step; the test suite runs each program
+both ways and requires the same answer.
 
 ## Measurements
 
@@ -535,15 +538,17 @@ Release build on x86-64 Linux, one run each:
 
 | | |
 |---|---|
-| Binary, with the terminal, widgets and browser | 1.0 MB |
-| Resident memory at an idle REPL, all libraries loaded | 3.2 MB |
-| The libraries, browser and editor included | about 6,800 cells (61 KB) of permanent code, 11 KB of debug tables |
+| Binary, with the terminal, widgets and browser | 1.05 MB |
+| Resident memory at an idle REPL, all libraries loaded | 3.5 MB |
+| The libraries, browser and editor included | about 7,700 cells (69 KB) of permanent code, 12 KB of debug tables |
 | `fib 25` (5.6M steps) | 0.06 s; the heap does not grow beyond the libraries |
 | 100,000 parked continuations | 10 cells (90 bytes) each |
 | 1,000,000-iteration tail loop | the heap is no larger than after 1,000 iterations (asserted in the tests) |
-| `proc/ask`, against a send and a `proc/recv` to the same process | 294 machine steps against 131 |
-| `proc/ask-within` | 365 machine steps |
-| `proc/join-all`, against `proc/join` on each in turn | about 285 machine steps more for each process |
+| `proc/ask`, against a send and a `proc/recv` to the same process | 275 machine steps against 131 |
+| `proc/ask-within` | 346 machine steps |
+| A spawn, a join and an exit | 704 machine steps |
+| A clause of a `match`, whatever its pattern | one machine step |
+| `proc/join-all`, against `proc/join` on each in turn | about 240 machine steps more for each process |
 | 1,000,000 addresses held at once | 48 bytes each, with the list that holds them |
 | 1,000 processes asleep at once | 3.3 MB resident, one thread |
 | 10 MB of strings built and dropped | arena back under 64 KB (asserted in the tests) |

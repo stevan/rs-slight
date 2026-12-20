@@ -16,8 +16,8 @@ core of ts-slight and now does more than the original. Read these first:
   `docs/browser-design.md`: how it works.
 - `CLAUDE.md`: how to build, test and avoid the mistakes already made.
 
-The most recent work is a documentation browser, `slight --browse`, written
-in Slight. It has four of its five planned stages:
+The work before last was a documentation browser, `slight --browse`,
+written in Slight. It has four of its five planned stages:
 
 1. Namespaces for every global, aliases, private names, kept source text,
    introspection (`sys/*`). Done.
@@ -25,6 +25,22 @@ in Slight. It has four of its five planned stages:
 3. A third column of users, a transcript, an input line. Done.
 4. The editor as a pane: edit a definition, reload it, save its file. Done.
 5. **A tests column. Not started. This is the next piece of work.**
+
+The most recent work came from reading a64-slight, the compiler that
+followed ts-slight, for what would carry over. It did not touch the
+browser's plan. What it added, all of it in `README.md` and
+`docs/language.md`:
+
+- Children nobody joins no longer pile up in their parent: detached
+  children, and a parent's kill keeps nothing.
+- Addresses, `proc/ask`, monitors, timers, and `proc/join-race`,
+  `proc/join-any` and `proc/join-all`.
+- `match`, `recv` with patterns, and `^name`. The scheduler, the Prelude,
+  the browser, the editor and the examples are written with them.
+- A sweep that steps over code.
+
+"Addresses, timers and monitors" below has what was decided along the way
+and what the owner has not yet confirmed.
 
 ## What to build
 
@@ -110,12 +126,21 @@ confirm before building much:
 - **Run `cargo test --workspace` before and after.** 143 tests pass. The
   core tests take about 20 seconds because they run each program a second
   time collecting before every step.
+- **Use what is there now.** `match` and `recv` for taking things apart,
+  `proc/ask` for a request and its reply, `proc/after` for anything
+  later, a monitor to hear that a process has ended. `CLAUDE.md` has the
+  conventions. Results arriving as messages, as this document suggests
+  for the tests column, is a `recv` with a clause for each.
 - **Everything is in a namespace.** New functions go in one, and get a
   comment above them, which is their documentation. Internal ones use
   `defun-`.
 - **The browser's tests queue their keys in advance** and read the final
   screen. Read "Testing it" in `docs/browser-design.md` before adding any;
   the first two harnesses written for it were wrong in instructive ways.
+- **An evaluation can be watched and timed.** The browser forks one for
+  each line typed and detaches it. A monitor would tell the browser when
+  one dies, and `proc/after` could give one a time limit, though only
+  between its effects.
 - **There is no preemption.** Code that loops without performing an effect
   freezes everything, the browser included. The owner knows, and chose to
   build on and see when it hurts. Running tests from the browser is a
@@ -380,6 +405,24 @@ None of these is the next task, but each came up and was set aside:
   managers as a tiling workspace).
 - Small strings stored inside their cell; a one-character string costs 14
   bytes.
+- From a64-slight, looked at and not taken up:
+  - A virtual clock: when nothing can run, jump to the next timer and do
+    not wait. Timer tests wait real milliseconds now. Timers are in the
+    host, so this is small.
+  - Its benchmark programs (`thread-ring`, `fan-in`, `spawn`,
+    `idle-memory`, `tak`, `nqueens`, `deriv`, `binary-trees`). There is
+    only `ring` and `fib` here to measure against.
+  - How its devices are read: the owner of a file or a socket asks for
+    the next piece, in a mode it sets (lines, a count of bytes, chunks,
+    JSON values). That is the "pull first" suggested under Networking,
+    arrived at by experience.
+  - The security review in its `docs/`, as a list of what a server
+    written here would have to get right: time limits, descriptor limits,
+    line breaks injected into HTTP headers, parsing that is quadratic in
+    a slow header.
+  - Its array builtins, as a ready list of names for typed arrays.
+- `io/sleep` still makes a trip through the Slight loop each way. Made
+  of a timer and an address it might be cheaper; not measured.
 
 The owner has used the browser at each stage, and was about to try the
 editor as the last session ended. Ask how editing felt before building

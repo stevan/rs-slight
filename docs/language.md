@@ -1415,6 +1415,21 @@ took. `--profile` shows which functions the machine's steps were spent in.
   unhandled effect.
 - **`0` and `""` are true.** Only `#false` and `()` are false.
 - **`filter` removes** what matches; `grep` keeps it.
+- **`map` works from the end of the list.** Its function is called on the
+  last item first. The result is in order; anything the function prints
+  is not.
+- **A bare name in a pattern always binds.** `(match x (limit ...))` fits
+  anything and calls it `limit`. To compare with a variable write
+  `^limit`.
+- **`match` raises when nothing fits; `recv` drops the message and takes
+  the next.**
+- **A list function given something that is not a list** raises
+  `(error no-match value)`.
+- **A child nobody joins is held.** Its result stays with its parent
+  until the parent ends, unless the `fork` was written where its value is
+  thrown away, or the child was detached.
+- **`proc/recv` takes whatever comes next.** After a request, read the
+  reply at an address: `proc/ask` does.
 - **A quoted list is not evaluated inside.** `'(1 (+ 1 1))` contains the
   list `(+ 1 1)`, not `2`. Use `list` when parts must be computed.
 - **A `:name` inside a quoted list is still `(quote name)`.** Write plain
