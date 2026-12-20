@@ -282,6 +282,10 @@ arena, sweep. Marking follows the second word of each cell in a loop and
 queues the first, so long chains (lists, environments, frame chains) need
 almost no worklist.
 
+The sweep steps over code. Permanent cells are allocated in blocks of
+256, and the heap keeps where each block starts, so a collection costs by
+the cells that can be collected and not by how much has been loaded.
+
 The heap grows when a collection leaves less than a quarter of it free. A
 burst of string allocation triggers a collection even when cells are
 plentiful.

@@ -107,7 +107,7 @@ confirm before building much:
 
 ## Things to know before changing anything
 
-- **Run `cargo test --workspace` before and after.** 140 tests pass. The
+- **Run `cargo test --workspace` before and after.** 142 tests pass. The
   core tests take about 20 seconds because they run each program a second
   time collecting before every step.
 - **Everything is in a namespace.** New functions go in one, and get a
@@ -315,6 +315,19 @@ of them `proc/ask`, `proc/ask-within`, `proc/reply`, `proc/join-race`,
   a64-slight's `join/race`, to stay in the `proc/` namespace. And
   `proc/join-race` takes the winner's result, where a64-slight's left it
   to be joined again.
+
+**`match`** came from the same look at a64-slight, and is built:
+`(match topic (pattern body ...) ...)`, in `docs/language.md`. The
+scheduler's own effect dispatch in `lib/Process.slight` is written with
+it. Left open:
+
+- There is no `recv` form with patterns, as a64-slight has. A process
+  writes `(match (proc/recv) ...)`, and a message that fits no clause
+  ends it with `no-match` unless it has a `_` clause. a64-slight logs
+  such a message as a dead letter and carries on.
+- No guards, and a name cannot appear twice in a pattern.
+- The browser, the editor and the Prelude still take lists apart by
+  hand.
 
 **What would follow:**
 

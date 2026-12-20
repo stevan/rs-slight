@@ -325,13 +325,13 @@
 (defun- proc/rec-detached (rec) (cadr (cdr (cddr rec))))
 ;; A record with one field replaced.
 (defun- proc/with-joiners (rec joiners)
-    (list (proc/rec-parent rec) joiners (proc/rec-zombies rec) (proc/rec-ticket rec) (proc/rec-detached rec)))
+    (match rec ((parent _ zombies ticket detached) (list parent joiners zombies ticket detached))))
 (defun- proc/with-zombies (rec zombies)
-    (list (proc/rec-parent rec) (proc/rec-joiners rec) zombies (proc/rec-ticket rec) (proc/rec-detached rec)))
+    (match rec ((parent joiners _ ticket detached) (list parent joiners zombies ticket detached))))
 (defun- proc/with-ticket (rec ticket)
-    (list (proc/rec-parent rec) (proc/rec-joiners rec) (proc/rec-zombies rec) ticket (proc/rec-detached rec)))
+    (match rec ((parent joiners zombies _ detached) (list parent joiners zombies ticket detached))))
 (defun- proc/with-detached (rec)
-    (list (proc/rec-parent rec) (proc/rec-joiners rec) (proc/rec-zombies rec) (proc/rec-ticket rec) #true))
+    (match rec ((parent joiners zombies ticket _) (list parent joiners zombies ticket #true))))
 
 ;; What a process runs: its body, then an effect to say it has finished.
 (defun- proc/body (thunk)
@@ -341,20 +341,20 @@
 ;; failing that to its parent to hold, unless it was detached. Gives the new
 ;; process table.
 (defun- proc/reap (pid result s procs)
-    (let rec     (dict/get procs pid ()))
-    (let procs   (dict/del procs pid))
-    (let joiners (proc/rec-joiners rec))
-    (let prec    (dict/get procs (proc/rec-parent rec) ()))
-    (sched/kill s pid result)
-    (cond
-        ((not (nil? joiners))
-            (proc/wake joiners result s procs)
-            procs)
-        ((or (nil? prec) (proc/rec-detached rec))
-            procs)
-        (#true
-            (dict/put procs (proc/rec-parent rec)
-                (proc/with-zombies prec (dict/put (proc/rec-zombies prec) pid result))))))
+    (match (dict/get procs pid ())
+        ((parent joiners _ _ detached)
+            (let procs (dict/del procs pid))
+            (let prec  (dict/get procs parent ()))
+            (sched/kill s pid result)
+            (cond
+                ((not (nil? joiners))
+                    (proc/wake joiners result s procs)
+                    procs)
+                ((or (nil? prec) detached)
+                    procs)
+                (#true
+                    (dict/put procs parent
+                        (proc/with-zombies prec (dict/put (proc/rec-zombies prec) pid result))))))))
 
 (defun- proc/wake (joiners result s procs)
     (when (not (nil? joiners))
@@ -444,19 +444,19 @@
 ;; (sched/wake s pid k v) puts it at the back of the queue.
 (defun- proc/effect (pid eff k s procs next main io)
     (let rec (dict/get procs pid ()))
-    (case (if (cons? eff) (car eff) ())
-        (:proc/exit
-            (proc/exit pid (list :ok (cadr eff)) s procs next main io))
+    (match eff
+        ((:proc/exit value)
+            (proc/exit pid (list :ok value) s procs next main io))
 
-        (:proc/spawn
-            (sched/spawn s next (proc/body (cadr eff)))
+        ;; (:proc/spawn thunk), or (:proc/spawn thunk #true) for a detached one
+        ((:proc/spawn thunk ...detached)
+            (sched/spawn s next (proc/body thunk))
             (sched/resume s pid k next)
             (proc/loop s
-                (dict/put procs next (list pid () () () (not (nil? (cddr eff)))))
+                (dict/put procs next (list pid () () () (not (nil? detached))))
                 (+ next 1) main io))
 
-        (:proc/detach
-            (let to   (cadr eff))
+        ((:proc/detach to)
             (let trec (dict/get procs to ()))
             (sched/resume s pid k to)
             (proc/loop s
@@ -471,12 +471,11 @@
                     (#true procs))
                 next main io))
 
-        (:proc/parent
+        ((:proc/parent)
             (sched/resume s pid k (proc/rec-parent rec))
             (proc/loop s procs next main io))
 
-        (:proc/join
-            (let to   (cadr eff))
+        ((:proc/join to)
             (let trec (dict/get procs to ()))
             (let held (dict/get (proc/rec-zombies rec) to ()))
             (cond
@@ -497,8 +496,7 @@
                     (sched/resume s pid k (list :error (list :error :no-process to)))
                     (proc/loop s procs next main io))))
 
-        (:proc/kill
-            (let to   (cadr eff))
+        ((:proc/kill to)
             (let trec (dict/get procs to ()))
             (if (nil? trec)
                 (do (sched/wake s pid k to)
@@ -520,8 +518,8 @@
                         (sched/wake s pid k to))
                     (proc/loop s procs next main io))))
 
-        (:proc/io
-            (let ticket (io/submit (cadr eff)))
+        ((:proc/io request)
+            (let ticket (io/submit request))
             (if (num? ticket)
                 (proc/loop s
                     (dict/put procs pid (proc/with-ticket rec ticket))
@@ -532,12 +530,12 @@
                     (proc/loop s procs next main io))))
 
         ;; an error nothing inside the process handled: the process dies
-        (:error
+        ((:error ..._)
             (proc/report pid eff k rec s)
             (proc/exit pid (list :error eff) s procs next main io))
 
         ;; not ours: pass it to whatever handler is outside (run ...)
-        (#true
+        (_
             (sched/resume s pid k (perform eff))
             (proc/loop s procs next main io))))
 
