@@ -98,7 +98,7 @@ the slash, and the Prelude gives the most used ones a short name too:
 | `err/` | `try raise error?` |
 | `ctl/` | `handle perform resume trace apply dotimes` |
 | `code/` | `parse eval load reload gensym` |
-| `proc/` | processes: `run spawn self parent send recv yield join kill detach` |
+| `proc/` | processes: `run spawn self parent send recv yield join kill detach address read after cancel ask reply` |
 | `sys/` | the running system: `globals value source source-text edit-source doc alias private? users argv` |
 | `test/` | `run is ok diag` (in `lib/Test.slight`) |
 | `tty/` | the terminal and widgets (in the `slight` command) |
@@ -170,6 +170,12 @@ control primitives.
 | `(proc/join pid)` | wait for a process; gives its value or raises its error |
 | `(proc/kill pid)` | end a process, which may be the caller |
 | `(proc/detach pid)` | say that nobody will join a child of the caller; gives its pid |
+| `(proc/address)` | a new inbox that only the caller reads |
+| `(proc/read address)` | take the next message sent to it, waiting if there is none |
+| `(proc/after ms to msg)` | send `msg` to a pid or an address in `ms` milliseconds; gives a timer |
+| `(proc/cancel timer)` | take a timer back; `#true` if it had not fired |
+| `(proc/ask pid msg)`, `(proc/reply to value)` | send `msg` with an address to answer at, and wait there for the answer |
+| `(proc/ask-within ms pid msg)` | the same, raising `(error timeout pid)` after `ms` milliseconds |
 | `(io/sleep ms)` | wait, while other processes run |
 | `(io/slurp path)`, `(io/spew path data)` | read or write a whole file |
 | `(io/read-line)` | a line of standard input, or `()` at the end |
@@ -212,6 +218,16 @@ How it behaves:
 - **Ending.** `proc/run` returns when nothing is left to run. Processes still
   waiting in `proc/recv` are dropped if process 1 has finished; if process 1 is
   itself stuck, `proc/run` raises `(error deadlock pids)`.
+- **Addresses.** `proc/recv` takes the oldest message, whatever it is, so
+  a process waiting for one reply could be handed something else. An
+  address is a second inbox: what is sent to it is read only with
+  `proc/read`, and `proc/recv` never sees it. `proc/ask` makes one, sends
+  it along with the request, and reads the answer there. An address is
+  never closed by hand: when nothing holds it any more, the collector
+  frees it.
+- **Timers are messages.** `proc/after` does not wait; the message arrives
+  like any other. A timer for a process that ends is dropped with it, so
+  it does not keep the program running.
 - **Other effects pass through.** An effect the scheduler does not know is
   performed again outside `proc/run`, and the answer is handed back.
 - **I/O stops only the caller.** `io/sleep`, `io/slurp`, `io/spew` and `io/read-line`
@@ -226,11 +242,11 @@ The scheduler is in two parts.
   process table as an argument, and it is where a process's parent, joiners
   and unclaimed children are kept.
 - **`src/sched.rs`** holds the run queue and the mailboxes, and handles
-  the four effects that are performed constantly: `proc/send`, `proc/recv`, `proc/yield`
-  and `proc/self`.
+  the six effects that are performed constantly: `proc/send`, `proc/recv`,
+  `proc/yield`, `proc/self`, `proc/address` and `proc/read`.
 
 They meet at one call. A scheduler value is callable and is installed as
-the handler of every process. When a process performs one of the four hot
+the handler of every process. When a process performs one of the six hot
 effects, the handler updates the queue and resumes the next process
 directly, and no Slight code runs. Any other effect comes back to the
 Slight loop as `(pid effect k)`, the value of `(sched/run s)`.
@@ -509,6 +525,9 @@ Release build on x86-64 Linux, one run each:
 | `fib 25` (5.6M steps) | 0.06 s; the heap does not grow beyond the libraries |
 | 100,000 parked continuations | 10 cells (90 bytes) each |
 | 1,000,000-iteration tail loop | the heap is no larger than after 1,000 iterations (asserted in the tests) |
+| `proc/ask`, against a send and a `proc/recv` to the same process | 234 machine steps against 131 |
+| `proc/ask-within` | about 1,190 machine steps, most of them setting and taking back the timer |
+| 1,000,000 addresses held at once | 48 bytes each, with the list that holds them |
 | 1,000 processes asleep at once | 3.3 MB resident, one thread |
 | 10 MB of strings built and dropped | arena back under 64 KB (asserted in the tests) |
 
@@ -536,7 +555,9 @@ written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 - Styled runs of text within a line, charts, scrollbars.
 - Mouse events. Sockets. Reading a file in pieces.
 - I/O outside `proc/run`: top-level code is not a process, so it cannot `io/sleep`.
-- Selective receive, links and monitors, `proc/recv` with a timeout.
+- Links and monitors, so `proc/ask` waits for ever on a process that has
+  died; use `proc/ask-within`. Selective receive is not planned: addresses
+  do its job.
 - Small strings stored inside the cell. A one-character string currently
   costs 14 bytes.
 - Preemption. A scheduler written in the language is cooperative; preempting

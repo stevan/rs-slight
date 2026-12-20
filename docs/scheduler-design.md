@@ -136,6 +136,8 @@ timer and key press.
 | I/O tickets | | yes |
 | Next pid; process 1's result | | yes |
 | Which pids are alive | a set | the keys of the process table |
+| Addresses: their mailboxes, owners and readers | yes | |
+| Timers: what each will send, and to whom | | yes |
 
 Slight reaches the Rust half through these builtins:
 
@@ -147,6 +149,8 @@ Slight reaches the Rust half through these builtins:
 | `(sched/resume s pid k value)` | queue a continuation at the front, so it goes next |
 | `(sched/wake s pid k value)` | queue it at the back |
 | `(sched/kill s pid)` | forget a process |
+| `(sched/send s to msg)` | deliver a message as `proc/send` does, from no process |
+| `(sched/owner s to)` | the live process that reads a pid or an address, or `()` |
 | `(sched/free s)` | discard the scheduler |
 
 ### The Rust half
@@ -156,6 +160,8 @@ Sched
   queue     entries of (pid, start thunk) or (pid, continuation, value)
   procs     pid → { mailbox, receiver }
   current   the pid running now
+  serial    which scheduler this is, of all the machine has made
+  addrs     slot → { owner, mailbox, receiver }
 ```
 
 `receiver` is the continuation of a process parked in `proc/recv`, or `()`. A
@@ -174,10 +180,10 @@ The loop's state is its arguments:
 (proc/loop s procs next main io)
 
   s       the scheduler value
-  procs   dict: pid → (proc/parent joiners zombies ticket detached)
+  procs   dict: pid → (proc/parent joiners zombies ticket detached timers)
   next    the next pid to hand out
   main    () until process 1 finishes, then its result
-  io      dict: ticket → (pid . k)
+  io      dict: ticket → (pid . k), or (:after owner to msg) for a timer
 ```
 
 Nothing here is mutated. Each turn of the loop calls itself with new
@@ -195,6 +201,8 @@ values, and the dictionaries share structure with their predecessors.
 | `proc/kill` | cancel any I/O ticket, then as for exit with `(error killed pid)` |
 | `proc/io` | submit the request, park the process against its ticket |
 | `proc/parent` | resume with the parent's pid |
+| `proc/after` | submit a sleep, and record what to send when it is over (Timers, below) |
+| `proc/cancel` | cancel a timer's ticket and forget it |
 | anything else | perform it again outside `proc/run`, and resume with the answer |
 
 **Passing on a result** (`proc/reap`): if anyone is joining, they are all
@@ -215,6 +223,76 @@ holds the pid to join with. The rule goes by where the `fork` is written,
 and looks no further: a `fork` that is the last form of a `do` or an `if`
 is not detached, even if that form's own value is thrown away. The same
 100,000 children then peak at 234 cells.
+
+## Addresses
+
+`proc/recv` takes the oldest message. Erlang's answer to "but I am waiting
+for one reply in particular" is selective receive: search the mailbox for
+a match and leave the rest. The answer here is a second inbox.
+
+```
+            pid 7's mailbox  ──►  (proc/recv)       anyone may send
+process 7
+            address A        ──►  (proc/read A)     only 7 reads
+```
+
+**An address is a cell.** `(proc/address)` allocates a cell of kind `ADDR`
+holding two raw numbers, a slot and the scheduler's serial, and makes the
+entry for that slot in the scheduler's table: the owner's pid, a mailbox,
+and the owner's continuation while it waits in `proc/read`. Like a
+process's mailbox, the entry is mutable state beside the heap; the cell
+never changes.
+
+**The collector closes it.** Nothing in the heap points at a table entry
+but the cell. So when the sweep frees an `ADDR` cell, it notes the slot,
+and the machine clears the entry and puts the slot on a free list. That is
+all the lifetime management there is: no call to close one, no list of
+addresses per process, and no identifier that runs out, since a slot is
+only given out again once no reference to it can exist. Twenty thousand
+asks leave the table and the heap no larger than one does (asserted in
+the tests).
+
+What that costs: a message sent to an address nobody holds any more
+stays until the next collection, since mailboxes in the table are roots.
+
+**An owner that ends.** `sched/kill` does not look for the addresses of
+the process it forgets. An entry whose owner is no longer alive is emptied
+when it is next sent to, or before the next collection, whichever comes
+first, so a dead process's continuation does not outlive it by more than
+one collection.
+
+**`proc/send` to an address** takes one more branch than to a pid, and only
+when the target is not a number. `proc/address` and `proc/read` are handled
+in Rust, like the other hot effects, so a `proc/ask` costs 234 machine
+steps where a send and a `proc/recv` to the same process cost 131; the
+difference is building the message with the address on its end and
+unwrapping the reply.
+
+**A scheduler's serial** is needed because scheduler slots are used again.
+An address made under one `proc/run` and used under another names a
+scheduler that is gone: sending to it does nothing, and reading it is an
+error.
+
+## Timers
+
+`(proc/after ms to msg)` is a cold effect. The loop submits an ordinary
+`(sleep ms)` request and records the ticket in `io` as
+`(:after owner to msg)` where a sleeping process would have `(pid . k)`.
+When the ticket comes back, `proc/deliver` calls `sched/send` instead of
+waking anyone. `proc/cancel` cancels the ticket and removes the entry.
+
+`owner` is the process that will read the message: `to` itself, or the
+process whose address it is (`sched/owner`). The ticket is also added to
+the `timers` field of that process's record, and when the process is
+reaped its timers are cancelled. Without that a timer for a dead process
+would keep `io` from being empty, and the program would wait for it before
+ending.
+
+Timers are not cheap. `proc/ask-within` sets one and takes it back, and
+costs about 1,190 machine steps against 234 for `proc/ask`: two trips
+through the Slight loop at about 156 steps each, the bookkeeping above,
+and the polling the loop does while any ticket is outstanding. If that
+comes to matter, the timer table could move into the host.
 
 ## I/O
 
@@ -276,7 +354,7 @@ scheduling, about 820 per message. And the garbage those steps produced
 was what made the collector's cost grow with the number of live processes:
 with 100,000 parked processes, nearly half the run time was collection.
 
-Moving only the four hot effects to Rust brought a message down to about 90
+Moving only the four hot effects of the time to Rust brought a message down to about 90
 steps, nearly all of them the program's own, and the collector's share on
 the same benchmark from 47% to about a quarter of a much shorter run.
 
@@ -297,9 +375,11 @@ What was given up:
 
 - **Cooperative only.** Nothing interrupts a process that does not perform
   an effect.
-- **No selective receive.** `proc/recv` takes the oldest message.
+- **No selective receive.** `proc/recv` takes the oldest message; a reply
+  is read at an address instead.
 - **No links or monitors.** `proc/join` is the only way to learn that a process
-  has ended.
+  has ended, so `proc/ask` of a process that has died waits for ever.
+  Monitors are the next stage: see `next-session.md`.
 - **An inner scheduler waiting for I/O blocks the outer one.** Its loop
   waits in `io/poll`, which stops the whole machine.
 - **A `try` between a process and the scheduler adds a hop** to every

@@ -68,6 +68,8 @@ pub struct Special {
     pub proc_recv: u32,
     pub proc_yield: u32,
     pub proc_self: u32,
+    pub proc_address: u32,
+    pub proc_read: u32,
     pub poll: u32,
     pub eq: u32,
     pub error: u32,
@@ -122,6 +124,9 @@ pub struct Vm {
     pub io: crate::io::Io,
     pub(crate) host_fns: Vec<(String, Option<usize>, HostFn, String, String)>,
     pub(crate) scheds: Vec<Option<crate::sched::Sched>>,
+    /// Schedulers made so far. An address names its scheduler by this, since
+    /// a slot in `scheds` is used again.
+    pub(crate) sched_serial: u32,
     /// State belonging to the host's builtins.
     pub host: Option<Box<dyn std::any::Any>>,
 }
@@ -164,6 +169,8 @@ impl Vm {
                 proc_recv: 0,
                 proc_yield: 0,
                 proc_self: 0,
+                proc_address: 0,
+                proc_read: 0,
                 poll: 0,
                 eq: 0,
                 error: 0,
@@ -191,6 +198,7 @@ impl Vm {
             io: crate::io::Io::new(),
             host_fns: Vec::new(),
             scheds: Vec::new(),
+            sched_serial: 0,
             host: None,
         };
         vm.special = Special {
@@ -216,6 +224,8 @@ impl Vm {
             proc_recv: vm.intern("proc/recv"),
             proc_yield: vm.intern("proc/yield"),
             proc_self: vm.intern("proc/self"),
+            proc_address: vm.intern("proc/address"),
+            proc_read: vm.intern("proc/read"),
             poll: vm.intern("poll"),
             eq: vm.intern("cmp/eq?"),
             error: vm.intern("error"),
@@ -533,8 +543,18 @@ impl Vm {
 
     pub fn collect(&mut self) {
         let registers = [self.c, self.e, self.k, self.m];
+        for sched in self.scheds.iter_mut().flatten() {
+            sched.prune();
+        }
         let scheduled = self.scheds.iter().flatten().flat_map(|s| s.roots());
         self.heap.collect(registers.into_iter().chain(self.globals.iter().copied()).chain(scheduled));
+        // An address nothing refers to any more is closed, and its slot
+        // can be given out again.
+        for (slot, serial) in std::mem::take(&mut self.heap.dead_addrs) {
+            if let Some(sched) = self.scheds.iter_mut().flatten().find(|s| s.serial == serial) {
+                sched.close(slot);
+            }
+        }
         // If a collection frees little, the next one is close behind. Grow
         // so the collector's work stays proportional to allocation.
         let capacity = self.heap.dynamic_capacity();

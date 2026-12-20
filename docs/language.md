@@ -555,6 +555,13 @@ share nothing and communicate by sending each other messages.
 | `(proc/join pid)` | wait for a process to finish; gives its value |
 | `(proc/kill pid)` | end a process; a process may kill itself |
 | `(proc/detach pid)` | say that nobody will join a child; gives its pid |
+| `(proc/address)` | a new inbox that only the caller reads |
+| `(proc/read address)` | take the next message sent to an address, waiting if there is none |
+| `(proc/after ms to msg)` | send `msg` to a pid or an address after `ms` milliseconds; gives a timer |
+| `(proc/cancel timer)` | take a timer back; `#true` if it had not fired |
+| `(proc/ask pid msg)` | send `msg` with an address to answer at, and wait for the answer |
+| `(proc/ask-within ms pid msg)` | the same, giving up after `ms` milliseconds |
+| `(proc/reply to value)` | answer an ask |
 
 Process calls only work inside `proc/run`. Top-level code is not a process.
 
@@ -642,6 +649,94 @@ How processes behave:
           (try (lambda () (proc/join dropped)) cadr))))
 ; => (working wanted no-process)
 ```
+
+### Asking, and addresses
+
+`proc/recv` takes the oldest message, whatever it is. A process that sends
+a request and then calls `proc/recv` for the answer may be handed something
+else that arrived first. An **address** is the way round that: a second
+inbox, which only the process that made it reads.
+
+```lisp
+(proc/run (lambda ()
+    (let me (proc/self))
+    (let a  (proc/address))
+    (proc/send me :to-my-pid)
+    (proc/send a  :to-my-address)
+    (list (proc/read a) (proc/recv) (type-of a))))
+; => (to-my-address to-my-pid address)
+```
+
+- `proc/send` takes an address wherever it takes a pid, so an address can
+  go in a message for another process to answer at.
+- `proc/read` takes only what was sent to that address, in order, and
+  `proc/recv` never takes it.
+- Only the process that made an address can read it. `proc/read` of
+  anything else is `(error not-an-address value)`, and ends the caller.
+- What is sent to an address whose process has ended is dropped.
+- There is nothing to close. When no value refers to an address any more
+  it is gone, with whatever was still waiting there.
+
+`proc/ask` is the usual way to use one. It adds a new address to the end
+of a message, sends it, and reads the answer there; the other process
+answers with `proc/reply`.
+
+```lisp
+(defun counter (n)
+    (let msg (proc/recv))
+    (case (car msg)
+        (:add (counter (+ n (cadr msg))))
+        (:get (proc/reply (cadr msg) n) (counter n))))
+
+(proc/run (lambda ()
+    (let c (proc/detach (fork (counter 0))))
+    (proc/send c (list :add 5))
+    (proc/send (proc/self) :something-else)
+    (list (proc/ask c (list :get)) (proc/recv))))
+; => (5 something-else)
+```
+
+`proc/ask` waits for ever if the process never answers, and that includes
+a process that has died. `(proc/ask-within ms pid msg)` raises
+`(error timeout pid)` instead once `ms` milliseconds have passed.
+
+```lisp
+(defun deaf () (proc/recv) (deaf))
+
+(proc/run (lambda ()
+    (let d (proc/detach (fork (deaf))))
+    (try (lambda () (proc/ask-within 5 d (list :hello))) (lambda (e) e))))
+; => (error timeout 2)
+```
+
+### Timers
+
+`(proc/after ms to msg)` sends `msg` to a pid or an address once `ms`
+milliseconds have passed. The caller does not wait: the message arrives
+later like any other. It gives a timer, a number, and `(proc/cancel timer)`
+takes the timer back.
+
+```lisp
+(proc/run (lambda ()
+    (let me (proc/self))
+    (proc/after 2 me :second)
+    (proc/after 1 me :first)
+    (let never (proc/after 60000 me :never))
+    (list (proc/recv) (proc/recv) (proc/cancel never) (proc/cancel never))))
+; => (first second #t #f)
+```
+
+- `proc/cancel` gives `#false` for a timer that has fired. Its message has
+  been sent by then, and may still be waiting to be read.
+- A pending timer keeps the program running, as a sleeping process does.
+  One whose process has ended is dropped, and does not.
+- A timer set for a process that had already ended is never set, and the
+  timer given is `0`.
+- A timer outlives the process that set it. It belongs to the process it
+  will send to.
+- To time out a wait on the main mailbox, send yourself a message with
+  `proc/after` and handle it in the loop like the rest. There is no
+  `proc/recv` with a time limit.
 
 ## Input and output
 

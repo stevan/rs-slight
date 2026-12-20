@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::io::Write;
 
-use crate::heap::{CLOSURE, CONT, DICT, EXT, FLOAT, PAIR, STR};
+use crate::heap::{ADDR, CLOSURE, CONT, DICT, EXT, FLOAT, PAIR, STR};
 use crate::io::{Done, Request};
 use crate::machine::{Fault, Step, Vm};
 use crate::word::*;
@@ -83,7 +83,7 @@ builtins! {
     Not "cmp/not" 1, "(cmp/not value)", "#true if the value is #false or (), and #false otherwise.";
 
     // type/
-    TypeOf "type/of" 1, "(type/of value)", "The kind of a value, as a symbol: num str sym bool nil cons lambda builtin continuation dict scheduler.";
+    TypeOf "type/of" 1, "(type/of value)", "The kind of a value, as a symbol: num str sym bool nil cons lambda builtin continuation dict address scheduler.";
     IsNil "type/nil?" 1, "(type/nil? value)", "Whether the value is (), the empty list.";
     IsAtom "type/atom?" 1, "(type/atom? value)", "Whether the value is neither a pair nor ().";
     IsList "type/list?" 1, "(type/list? value)", "Whether the value is a pair or ().";
@@ -162,6 +162,8 @@ builtins! {
     SchedWake "sched/wake" 4, "(sched/wake s pid k value)", "Queue a parked process at the back. Internal to the process library.";
     SchedResume "sched/resume" 4, "(sched/resume s pid k value)", "Queue a parked process at the front, so that it runs next. Internal to the process library.";
     SchedKill "sched/kill" 2, "(sched/kill s pid)", "Forget a process. Internal to the process library.";
+    SchedSend "sched/send" 3, "(sched/send s to message)", "Put a message in the inbox of a pid or an address, as proc/send does, from no process. Internal to the process library.";
+    SchedOwner "sched/owner" 2, "(sched/owner s to)", "The pid of the live process that reads what is sent to a pid or an address, or () if there is none. Internal to the process library.";
 }
 
 impl Vm {
@@ -432,6 +434,7 @@ impl Vm {
                         CLOSURE => "lambda",
                         CONT => "continuation",
                         DICT => "dict",
+                        ADDR => "address",
                         _ => "unknown",
                     }
                 };
@@ -789,6 +792,8 @@ impl Vm {
             B::SchedWake => self.sched_enqueue(x, y, z, w, false)?,
             B::SchedResume => self.sched_enqueue(x, y, z, w, true)?,
             B::SchedKill => self.sched_kill(x, y)?,
+            B::SchedSend => self.sched_send(x, y, z)?,
+            B::SchedOwner => self.sched_owner(x, y)?,
 
             B::Handle => return self.handle(x, y),
             B::Perform => return self.perform(x),

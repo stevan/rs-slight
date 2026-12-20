@@ -170,3 +170,48 @@ fn many_processes() {
     assert_eq!(ok(&program(10)), "(forked)");
     assert_eq!(ok_fast(&program(500)), "(forked)");
 }
+
+#[test]
+fn addresses_survive_collecting_before_every_step() {
+    // The collector closes an address nothing refers to, so the same
+    // programs are run collecting before every step, when an address held
+    // only by a parked reader, a mailbox or a timer would be lost at once.
+    let server = "(defun server (n)
+                      (let m (proc/recv))
+                      (if (eq? (car m) :slow) (io/sleep 2) ())
+                      (proc/reply (cadr m) n)
+                      (server (inc n)))";
+    assert_eq!(
+        ok(&format!(
+            "{server}
+             (proc/run (lambda ()
+                 (let s (proc/detach (fork (server 0))))
+                 (let a (proc/address))
+                 (proc/send a :kept-in-a-mailbox)
+                 (proc/after 1 a :kept-by-a-timer)
+                 (list (proc/ask s (list :get)) (proc/ask s (list :slow)) (proc/ask-within 5000 s (list :get))
+                       (proc/read a) (proc/read a))))"
+        )),
+        "(0 1 2 kept-in-a-mailbox kept-by-a-timer)"
+    );
+    // an address that only a message in another address's mailbox holds
+    assert_eq!(
+        ok("(proc/run (lambda ()
+                (let outer (proc/address))
+                (proc/send outer (proc/address))
+                (let inner (proc/read outer))
+                (proc/send inner :through)
+                (proc/read inner)))"),
+        "through"
+    );
+    // a reader nobody can ever send to is left behind, and harms nothing
+    assert_eq!(
+        ok("(proc/run (lambda ()
+                (fork (proc/read (proc/address)))
+                (proc/yield) (proc/yield)
+                (let a (proc/address))
+                (proc/send a :fine)
+                (proc/read a)))"),
+        "fine"
+    );
+}

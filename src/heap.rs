@@ -27,6 +27,7 @@ pub const FLOAT: u8 = 10; // the two halves of an f64; not references
 pub const STR: u8 = 11; // (arena offset . byte length); not references
 pub const K_AT: u8 = 13; // fields: position. Marks where a builtin failed; passes a value through
 pub const DICT: u8 = 12; // (value-or-UNBOUND . kids); kids is () or an EXT (zero . one)
+pub const ADDR: u8 = 14; // (slot . scheduler serial): an inbox in a scheduler's table; not references
 
 const KIND_MASK: u8 = 0x0f;
 const PERM: u8 = 0x40; // resolved code: never collected, never traversed
@@ -58,6 +59,9 @@ pub struct Heap {
     pub collect_time: std::time::Duration,
     pub peak_live: usize,
     pub cells_marked: u64,
+    /// The ADDR cells the last collection freed, as (slot, scheduler
+    /// serial), for the machine to close.
+    pub dead_addrs: Vec<(u32, u32)>,
 }
 
 impl Heap {
@@ -79,6 +83,7 @@ impl Heap {
             collect_time: std::time::Duration::ZERO,
             peak_live: 0,
             cells_marked: 0,
+            dead_addrs: Vec::new(),
         };
         h.grow(initial_cells);
         h
@@ -232,6 +237,9 @@ impl Heap {
             if m & MARK != 0 {
                 self.meta[i] = m & !MARK;
             } else {
+                if m & KIND_MASK == ADDR {
+                    self.dead_addrs.push((self.cells[i][0].0, self.cells[i][1].0));
+                }
                 self.meta[i] = FREE;
                 self.cells[i] = [Word::NIL, Word(self.free_head)];
                 self.free_head = i as u32;
@@ -280,7 +288,7 @@ impl Heap {
             }
             debug_assert!(m & KIND_MASK != FREE, "live reference to a free cell");
             self.meta[i] = m | MARK;
-            if matches!(m & KIND_MASK, FLOAT | STR) {
+            if matches!(m & KIND_MASK, FLOAT | STR | ADDR) {
                 return; // leaves: their words are raw bits
             }
             let first = self.cells[i][0];

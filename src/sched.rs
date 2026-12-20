@@ -7,6 +7,12 @@
 //! effects that are performed constantly.
 //!
 //!   (proc/send to msg)   (proc/recv)   (proc/yield)   (proc/self)
+//!   (proc/address)       (proc/read address)
+//!
+//! An address is a second inbox, which only the process that made it reads.
+//! The value a program holds is an ADDR cell naming a slot in this
+//! scheduler's table; the mailbox is in the table. Nothing closes an
+//! address: when the collector frees the cell, the machine frees the slot.
 //!
 //! A scheduler value is callable, and is installed as the handler of every
 //! process it runs. When a process performs one of the effects above, the
@@ -48,6 +54,26 @@ struct Proc {
     receiver: Word,
 }
 
+/// An inbox of its owner's making. `owner` is NOBODY once that process has
+/// ended; what is sent to it then is dropped.
+struct Addr {
+    owner: u32,
+    /// The owner's continuation, while it waits in (proc/read); else ().
+    receiver: Word,
+    #[allow(clippy::box_collection)]
+    mailbox: Option<Box<VecDeque<Word>>>,
+}
+
+const NOBODY: u32 = u32::MAX;
+
+impl Addr {
+    fn end(&mut self) {
+        self.owner = NOBODY;
+        self.receiver = Word::NIL;
+        self.mailbox = None;
+    }
+}
+
 impl Default for Proc {
     fn default() -> Self {
         Proc { mailbox: None, receiver: Word::NIL }
@@ -60,6 +86,10 @@ pub struct Sched {
     procs: HashMap<u32, Proc>,
     current: u32,
     until_poll: u32,
+    /// Which scheduler this is, of all the machine has made.
+    pub(crate) serial: u32,
+    addrs: Vec<Option<Addr>>,
+    free_addrs: Vec<u32>,
 }
 
 impl Sched {
@@ -73,7 +103,74 @@ impl Sched {
             .procs
             .values()
             .flat_map(|p| p.mailbox.iter().flat_map(|m| m.iter().copied()).chain([p.receiver]));
-        queued.chain(parked)
+        let addressed = self
+            .addrs
+            .iter()
+            .flatten()
+            .flat_map(|a| a.mailbox.iter().flat_map(|m| m.iter().copied()).chain([a.receiver]));
+        queued.chain(parked).chain(addressed)
+    }
+
+    /// Before a collection: an address whose owner has ended holds nothing.
+    pub(crate) fn prune(&mut self) {
+        for addr in self.addrs.iter_mut().flatten() {
+            if addr.owner != NOBODY && !self.procs.contains_key(&addr.owner) {
+                addr.end();
+            }
+        }
+    }
+
+    /// After a collection: nothing refers to the address in this slot.
+    pub(crate) fn close(&mut self, slot: u32) {
+        if let Some(entry) = self.addrs.get_mut(slot as usize) {
+            if entry.take().is_some() {
+                self.free_addrs.push(slot);
+            }
+        }
+    }
+
+    /// The live address a value names here.
+    #[cold]
+    fn addr(&mut self, heap: &Heap, a: Word) -> Option<&mut Addr> {
+        if !heap.is(a, ADDR) || heap.get(a, 1).0 != self.serial {
+            return None;
+        }
+        let addr = self.addrs.get_mut(heap.get(a, 0).0 as usize)?.as_mut()?;
+        if addr.owner == NOBODY {
+            return None;
+        }
+        if !self.procs.contains_key(&addr.owner) {
+            addr.end();
+            return None;
+        }
+        Some(addr)
+    }
+
+    /// Put a message in the inbox of a pid or an address, or hand it to
+    /// whoever waits there. What is sent to nobody is dropped.
+    #[inline]
+    fn deliver(&mut self, heap: &Heap, to: Word, message: Word) {
+        if to.is_int() {
+            if let Some(target) = self.procs.get_mut(&(to.as_int() as u32)) {
+                let waiting = std::mem::replace(&mut target.receiver, Word::NIL);
+                if waiting == Word::NIL {
+                    target.mailbox.get_or_insert_with(Default::default).push_back(message);
+                } else {
+                    // it is waiting in recv: hand the message straight over
+                    let entry = Entry::Resume { k: waiting, value: message, owned: true };
+                    self.queue.push_back((to.as_int() as u32, entry));
+                }
+            }
+        } else if let Some(addr) = self.addr(heap, to) {
+            let waiting = std::mem::replace(&mut addr.receiver, Word::NIL);
+            if waiting == Word::NIL {
+                addr.mailbox.get_or_insert_with(Default::default).push_back(message);
+            } else {
+                let owner = addr.owner;
+                let entry = Entry::Resume { k: waiting, value: message, owned: true };
+                self.queue.push_back((owner, entry));
+            }
+        }
     }
 }
 
@@ -102,7 +199,8 @@ impl Vm {
                 self.scheds.len() - 1
             }
         };
-        self.scheds[slot] = Some(Sched { until_poll: POLL_EVERY, ..Sched::default() });
+        self.sched_serial += 1;
+        self.scheds[slot] = Some(Sched { until_poll: POLL_EVERY, serial: self.sched_serial, ..Sched::default() });
         Word::imm(SUB_SCHED, slot as u32)
     }
 
@@ -145,6 +243,32 @@ impl Vm {
         let pid = self.pid(pid)?;
         let was_alive = self.sched(s)?.procs.remove(&pid).is_some();
         Ok(Word::bool(was_alive))
+    }
+
+    /// (sched/send s to message): what (proc/send to message) does, from
+    /// nobody. Timers send with it.
+    pub(crate) fn sched_send(&mut self, s: Word, to: Word, message: Word) -> Step<Word> {
+        if !to.is_int() && !self.heap.is(to, ADDR) {
+            return self.raise("not-a-pid", to);
+        }
+        self.sched(s)?;
+        let index = s.as_imm(SUB_SCHED).unwrap() as usize;
+        self.scheds[index].as_mut().unwrap().deliver(&self.heap, to, message);
+        Ok(message)
+    }
+
+    /// (sched/owner s to): the pid of the live process that reads what is
+    /// sent to a pid or an address, or () if there is none.
+    pub(crate) fn sched_owner(&mut self, s: Word, to: Word) -> Step<Word> {
+        self.sched(s)?;
+        let index = s.as_imm(SUB_SCHED).unwrap() as usize;
+        let sched = self.scheds[index].as_mut().unwrap();
+        let owner = if to.is_int() {
+            Some(to.as_int() as u32).filter(|pid| sched.procs.contains_key(pid))
+        } else {
+            sched.addr(&self.heap, to).map(|addr| addr.owner)
+        };
+        Ok(owner.and_then(|pid| Word::int(pid as i32)).unwrap_or(Word::NIL))
     }
 
     /// (sched/run s): run processes until one performs an effect this file
@@ -226,12 +350,55 @@ impl Vm {
                 Some(message) => sched.queue.push_back(back(k, message)),
                 None => me.receiver = k,
             }
+        } else if head == Some(sp.proc_address) {
+            let sched = self.sched(s)?;
+            let serial = sched.serial;
+            let addr = Some(Addr { owner: pid, receiver: Word::NIL, mailbox: None });
+            let slot = match sched.free_addrs.pop() {
+                Some(slot) => {
+                    sched.addrs[slot as usize] = addr;
+                    slot
+                }
+                None => {
+                    sched.addrs.push(addr);
+                    sched.addrs.len() as u32 - 1
+                }
+            };
+            let cell = self.heap.alloc(ADDR, Word(slot), Word(serial));
+            self.sched(s)?.queue.push_front(back(k, cell));
+        } else if head == Some(sp.proc_read) {
+            // (proc/read address)
+            let from = self.nth(payload, 1);
+            let index = s.as_imm(SUB_SCHED).unwrap() as usize;
+            let sched = self.scheds[index].as_mut().unwrap();
+            let taken = match sched.addr(&self.heap, from) {
+                Some(addr) if addr.owner == pid => match addr.mailbox.as_mut().and_then(|m| m.pop_front()) {
+                    Some(message) => Some(Some(message)),
+                    None => {
+                        addr.receiver = k;
+                        Some(None)
+                    }
+                },
+                _ => None,
+            };
+            match taken {
+                Some(Some(message)) => sched.queue.push_back(back(k, message)),
+                Some(None) => {}
+                None => {
+                    // not an address of this process: an error in it
+                    let error = self.fail("not-an-address", from);
+                    let crate::machine::Fault::Raise(error) = error else { unreachable!() };
+                    let event = self.list(PAIR, &[Word::int(pid as i32).unwrap(), error, k]);
+                    self.ret(event);
+                    return Ok(());
+                }
+            }
         } else if head == Some(sp.proc_send) {
             // (proc/send to message)
             let rest = self.heap.get(payload, 1);
             let to = self.heap.get(rest, 0);
             let message = self.nth(rest, 1);
-            if !to.is_int() {
+            if !to.is_int() && !self.heap.is(to, ADDR) {
                 // not ours to judge: the Slight loop sees it as an error
                 let error = self.fail("not-a-pid", to);
                 let crate::machine::Fault::Raise(error) = error else { unreachable!() };
@@ -239,19 +406,12 @@ impl Vm {
                 self.ret(event);
                 return Ok(());
             }
-            let sched = self.sched(s)?;
+            self.sched(s)?;
+            let index = s.as_imm(SUB_SCHED).unwrap() as usize;
+            let sched = self.scheds[index].as_mut().unwrap();
             sched.queue.push_back(back(k, message));
             // Sending to a process that is gone is not an error.
-            if let Some(target) = sched.procs.get_mut(&(to.as_int() as u32)) {
-                let waiting = std::mem::replace(&mut target.receiver, Word::NIL);
-                if waiting == Word::NIL {
-                    target.mailbox.get_or_insert_with(Default::default).push_back(message);
-                } else {
-                    // it is waiting in recv: hand the message straight over
-                    let entry = Entry::Resume { k: waiting, value: message, owned: true };
-                    sched.queue.push_back((to.as_int() as u32, entry));
-                }
-            }
+            sched.deliver(&self.heap, to, message);
         } else {
             // Everything else is the Slight loop's business.
             let event = self.list(PAIR, &[Word::int(pid as i32).unwrap(), payload, k]);

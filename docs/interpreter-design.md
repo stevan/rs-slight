@@ -79,6 +79,7 @@ Everything is built from cells:
 | float | low half | high half |
 | string | offset in the text arena | length in bytes |
 | dictionary node | value | children |
+| address | slot in its scheduler's table | the scheduler's serial |
 | frame | a field | the next cell of the frame |
 
 An environment is a chain of pairs, and so is code.

@@ -4,6 +4,14 @@
 ;;   (proc/spawn thunk)    start a process; gives its pid
 ;;   (fork body ...)       sugar for (proc/spawn (lambda () body ...))
 ;;   (proc/detach pid)     say that nobody will join a child; gives its pid
+;;
+;;   (proc/address)        a new inbox of the caller's own
+;;   (proc/read address)   take the next message sent to it, waiting if need be
+;;   (proc/after ms to msg)   send msg to a pid or an address later; gives a timer
+;;   (proc/cancel timer)   take a timer back; #true if it had not fired
+;;   (proc/ask pid msg)    send msg with an address to answer at, and wait there
+;;   (proc/ask-within ms pid msg)   the same, giving up after ms milliseconds
+;;   (proc/reply to value) answer an ask
 ;;   (proc/self)           this process's pid
 ;;   (proc/parent)         the pid of the process that spawned this one
 ;;   (proc/send pid msg)   put msg in a mailbox; never blocks; gives msg
@@ -25,7 +33,7 @@
 ;; and the scheduler is the handler.
 ;;
 ;; The scheduler is in two parts. The run queue, the mailboxes and the four
-;; effects performed constantly (send, recv, yield, self) are in the host
+;; effects performed constantly (send, recv, yield, self, address, read) are in the host
 ;; (src/sched.rs), because they run for every message. Everything else is
 ;; here: what spawning, exiting, joining, killing, failing and waiting for
 ;; I/O mean. (sched/run s) runs processes until one performs an effect the
@@ -65,6 +73,58 @@
 ;; (proc/recv) takes the oldest message from the caller's mailbox, waiting
 ;; until there is one.
 (defun proc/recv () (perform '(proc/recv)))
+
+;; (proc/address) makes an inbox that only the caller reads, and gives its
+;; address. proc/send and proc/after take an address where they take a pid,
+;; so it can go in a message for another process to answer at. Nothing sent
+;; to the caller's pid arrives there, and proc/recv takes nothing sent to
+;; it, so a reply cannot be taken for another message. An address needs no
+;; closing: once nothing holds it, it is gone.
+(defun proc/address () (perform '(proc/address)))
+
+;; (proc/read address) takes the oldest message sent to an address of the
+;; caller's, waiting until there is one. Anything else in its place is the
+;; error (error not-an-address value), which ends the caller.
+(defun proc/read (address) (perform (list :proc/read address)))
+
+;; (proc/after ms to msg) sends msg to a pid or an address once ms
+;; milliseconds have passed, and gives a timer, a number, for proc/cancel.
+;; The caller does not wait. A timer for a process that has ended is
+;; dropped, and does not keep the program running; one for a process that
+;; had already ended is never set, and the timer given is 0.
+(defun proc/after (ms to msg)
+    (let timer (perform (list :proc/after ms to msg)))
+    (if (num? timer) timer (perform timer)))
+
+;; (proc/cancel timer) takes back a timer that has not fired, so that its
+;; message is never sent. Gives #true if it did; #false if the timer had
+;; fired already, when its message has been sent and may still be waiting
+;; to be read, or was never a timer.
+(defun proc/cancel (timer) (perform (list :proc/cancel timer)))
+
+;; (proc/reply to value) answers an ask: to is the address that came at the
+;; end of the message.
+(defun proc/reply (to value) (proc/send to (list :reply value)))
+
+;; (proc/ask pid msg) sends a process the list msg with an address added at
+;; its end, waits for (proc/reply address value), and gives the value. If
+;; the process never answers, it waits for ever.
+(defun proc/ask (pid msg)
+    (let to (proc/address))
+    (proc/send pid (append msg (list to)))
+    (cadr (proc/read to)))
+
+;; (proc/ask-within ms pid msg) is proc/ask that raises (error timeout pid)
+;; if no answer has come after ms milliseconds.
+(defun proc/ask-within (ms pid msg)
+    (let to    (proc/address))
+    (let timer (proc/after ms to :timeout))
+    (proc/send pid (append msg (list to)))
+    (let got   (proc/read to))
+    (if (eq? got :timeout)
+        (perform (list :error :timeout pid))
+        (do (proc/cancel timer)
+            (cadr got))))
 
 ;; (proc/yield) lets every other runnable process take a turn first.
 (defun proc/yield () (perform '(proc/yield)))
@@ -107,13 +167,15 @@
 ;; -----------------------------------------------------------------------------
 ;; The process table is a dict from pid to a record:
 ;;
-;;   (parent joiners zombies ticket detached)
+;;   (parent joiners zombies ticket detached timers)
 ;;
 ;;   parent     pid of the process that spawned it
 ;;   joiners    list of (pid . continuation) waiting in (join) on this one
 ;;   zombies    dict of finished children nobody has joined: pid -> result
 ;;   ticket     the I/O ticket, while the process waits for one
 ;;   detached   #true if its parent will not ask for its result
+;;   timers     tickets of the timers that will send to it or to an address
+;;              of its own
 ;;
 ;; A pid is alive exactly while it has a record. Mailboxes are not here:
 ;; they belong to the host half of the scheduler.
@@ -126,14 +188,38 @@
 (defun- proc/rec-zombies (rec) (caddr rec))
 (defun- proc/rec-ticket  (rec) (car (cdr (cddr rec))))
 (defun- proc/rec-detached (rec) (cadr (cdr (cddr rec))))
+(defun- proc/rec-timers  (rec) (caddr (cdr (cddr rec))))
 
 ;; A record with one field replaced.
 (defun- proc/with-joiners (rec joiners)
-    (list (proc/rec-parent rec) joiners (proc/rec-zombies rec) (proc/rec-ticket rec) (proc/rec-detached rec)))
+    (list (proc/rec-parent rec) joiners (proc/rec-zombies rec) (proc/rec-ticket rec)
+          (proc/rec-detached rec) (proc/rec-timers rec)))
 (defun- proc/with-zombies (rec zombies)
-    (list (proc/rec-parent rec) (proc/rec-joiners rec) zombies (proc/rec-ticket rec) (proc/rec-detached rec)))
+    (list (proc/rec-parent rec) (proc/rec-joiners rec) zombies (proc/rec-ticket rec)
+          (proc/rec-detached rec) (proc/rec-timers rec)))
 (defun- proc/with-ticket (rec ticket)
-    (list (proc/rec-parent rec) (proc/rec-joiners rec) (proc/rec-zombies rec) ticket (proc/rec-detached rec)))
+    (list (proc/rec-parent rec) (proc/rec-joiners rec) (proc/rec-zombies rec) ticket
+          (proc/rec-detached rec) (proc/rec-timers rec)))
+(defun- proc/with-detached (rec)
+    (list (proc/rec-parent rec) (proc/rec-joiners rec) (proc/rec-zombies rec) (proc/rec-ticket rec)
+          #true (proc/rec-timers rec)))
+(defun- proc/with-timers (rec timers)
+    (list (proc/rec-parent rec) (proc/rec-joiners rec) (proc/rec-zombies rec) (proc/rec-ticket rec)
+          (proc/rec-detached rec) timers))
+
+;; A timer has fired or been taken back: its owner, if still alive, no
+;; longer has it to drop. Gives the new process table.
+(defun- proc/forget-timer (procs owner ticket)
+    (let rec (dict/get procs owner ()))
+    (if (nil? rec) procs
+        (dict/put procs owner
+            (proc/with-timers rec (filter (lambda (t) (== t ticket)) (proc/rec-timers rec))))))
+
+;; A process has ended: nothing it was to be sent later will be. Gives the
+;; new table of I/O.
+(defun- proc/drop-timers (timers io)
+    (if (nil? timers) io
+        (proc/drop-timers (cdr timers) (dict/del io (io/cancel (car timers))))))
 
 ;; What a process runs: its body, then an effect to say it has finished.
 (defun- proc/body (thunk)
@@ -183,7 +269,8 @@
 ;;   procs   the process table
 ;;   next    the next pid to hand out
 ;;   main    () until process 1 finishes, then its result
-;;   io      dict from ticket to (pid . k), for processes waiting on I/O
+;;   io      dict from ticket to (pid . k), for processes waiting on I/O,
+;;           or to (:after owner to msg), for a timer
 ;; -----------------------------------------------------------------------------
 
 ;; (proc/run thunk) runs thunk as process 1, together with every process
@@ -193,7 +280,7 @@
 (defun proc/run (main)
     (let s (sched/new))
     (sched/spawn s 1 (proc/body main))
-    (proc/loop s (dict/put () 1 (list 0 () () () #false)) 2 () ()))
+    (proc/loop s (dict/put () 1 (list 0 () () () #false ())) 2 () ()))
 
 ;; (sched/run s) gives one of three things:
 ;;
@@ -222,17 +309,24 @@
             (proc/loop s procs next main io))
         (do
             (let waiter (dict/get io (car done) ()))
-            (let rec    (if (nil? waiter) () (dict/get procs (car waiter) ())))
+            (let timer  (and (cons? waiter) (eq? (car waiter) :after)))
+            (let rec    (if (or (nil? waiter) timer) () (dict/get procs (car waiter) ())))
             (let io     (dict/del io (car done)))
-            (if (nil? rec)
-                (proc/loop s procs next main io)
-                (do
+            (cond
+                ;; a timer: send what it was set to send
+                (timer
+                    (sched/send s (caddr waiter) (car (cdr (cddr waiter))))
+                    (proc/loop s (proc/forget-timer procs (cadr waiter) (car done)) next main io))
+                ((nil? rec)
+                    (proc/loop s procs next main io))
+                (#true
                     (sched/wake s (car waiter) (cdr waiter) (cadr done))
                     (proc/loop s
                         (dict/put procs (car waiter) (proc/with-ticket rec ()))
                         next main io))))))
 
 (defun- proc/exit (pid result s procs next main io)
+    (let io (proc/drop-timers (proc/rec-timers (dict/get procs pid ())) io))
     (proc/loop s (proc/reap pid result s procs) next (if (== pid 1) result main) io))
 
 ;; (sched/resume s pid k v) lets the process carry on at once;
@@ -247,7 +341,7 @@
             (sched/spawn s next (proc/body (cadr eff)))
             (sched/resume s pid k next)
             (proc/loop s
-                (dict/put procs next (list pid () () () (not (nil? (cddr eff)))))
+                (dict/put procs next (list pid () () () (not (nil? (cddr eff))) ()))
                 (+ next 1) main io))
 
         (:proc/detach
@@ -258,9 +352,7 @@
                 (cond
                     ;; a running child of ours: mark it
                     ((and (not (nil? trec)) (== (proc/rec-parent trec) pid))
-                        (dict/put procs to
-                            (list pid (proc/rec-joiners trec) (proc/rec-zombies trec)
-                                  (proc/rec-ticket trec) #true)))
+                        (dict/put procs to (proc/with-detached trec)))
                     ;; a finished one: let its result go
                     ((dict/has? (proc/rec-zombies rec) to)
                         (dict/put procs pid
@@ -308,6 +400,7 @@
                     (let io     (if (nil? (proc/rec-ticket trec))
                                     io
                                     (dict/del io (io/cancel (proc/rec-ticket trec)))))
+                    (let io     (proc/drop-timers (proc/rec-timers trec) io))
                     (when (!= to pid)
                         (sched/wake s pid k to))
                     (proc/loop s procs next main io))))
@@ -321,6 +414,34 @@
                     (dict/put io ticket (cons pid k)))
                 ;; not a request the host understands: raise in the process
                 (do (sched/resume s pid k ticket)
+                    (proc/loop s procs next main io))))
+
+        (:proc/after
+            (let to    (caddr eff))
+            (let owner (if (or (num? to) (eq? (type-of to) :address)) (sched/owner s to) :bad))
+            (let ticket
+                (cond
+                    ((eq? owner :bad) (list :error :not-a-pid to))
+                    ;; nobody will ever read it: no timer
+                    ((nil? owner)     0)
+                    (#true            (io/submit (list :sleep (cadr eff))))))
+            (sched/resume s pid k ticket)
+            (if (and (num? ticket) (> ticket 0))
+                (do (let orec (dict/get procs owner ()))
+                    (proc/loop s
+                        (dict/put procs owner (proc/with-timers orec (cons ticket (proc/rec-timers orec))))
+                        next main
+                        (dict/put io ticket (list :after owner to (car (cdr (cddr eff)))))))
+                (proc/loop s procs next main io)))
+
+        (:proc/cancel
+            (let ticket (cadr eff))
+            (let entry  (if (num? ticket) (dict/get io ticket ()) ()))
+            (if (and (cons? entry) (eq? (car entry) :after))
+                (do (io/cancel ticket)
+                    (sched/resume s pid k #true)
+                    (proc/loop s (proc/forget-timer procs (cadr entry) ticket) next main (dict/del io ticket)))
+                (do (sched/resume s pid k #false)
                     (proc/loop s procs next main io))))
 
         ;; an error nothing inside the process handled: the process dies

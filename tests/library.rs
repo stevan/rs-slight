@@ -116,6 +116,32 @@ fn finished_processes_leave_nothing_behind() {
 }
 
 #[test]
+fn addresses_nobody_holds_are_closed() {
+    // 20,000 asks, each with an address of its own. The collector closes an
+    // address once nothing refers to it, and its slot is given out again:
+    // an address made afterwards must be in a low slot, and the heap small.
+    let mut vm = Vm::with_prelude();
+    let v = vm
+        .eval_str(
+            "(defun server (n) (let m (proc/recv)) (proc/reply (car m) n) (server (inc n)))
+             (defun churn (s n) (when (> n 0) (proc/ask s ()) (churn s (dec n))))
+             (proc/run (lambda ()
+                 (let s (proc/detach (fork (server 0))))
+                 (churn s 20000)
+                 (list (proc/ask s ()) (str/repr (proc/address)))))",
+        )
+        .unwrap();
+    let shown = vm.show(v);
+    let slot: u32 = shown
+        .strip_prefix("(20000 \"#<address ")
+        .and_then(|rest| rest.strip_suffix(">\")"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected result {shown}"));
+    assert!(slot < 4096, "address slots are not reused: {slot}");
+    assert!(vm.heap.capacity() < 8192, "heap grew to {} cells", vm.heap.capacity());
+}
+
+#[test]
 fn children_nobody_joins_leave_nothing_behind() {
     // 20,000 children, none joined. A fork whose pid is thrown away is
     // detached, and so is one given to proc/detach; neither result may be
