@@ -72,6 +72,8 @@ pub struct Special {
     pub proc_read: u32,
     pub proc_monitor: u32,
     pub proc_demonitor: u32,
+    pub proc_after: u32,
+    pub proc_cancel: u32,
     pub exit: u32,
     pub poll: u32,
     pub eq: u32,
@@ -176,6 +178,8 @@ impl Vm {
                 proc_read: 0,
                 proc_monitor: 0,
                 proc_demonitor: 0,
+                proc_after: 0,
+                proc_cancel: 0,
                 exit: 0,
                 poll: 0,
                 eq: 0,
@@ -234,6 +238,8 @@ impl Vm {
             proc_read: vm.intern("proc/read"),
             proc_monitor: vm.intern("proc/monitor"),
             proc_demonitor: vm.intern("proc/demonitor"),
+            proc_after: vm.intern("proc/after"),
+            proc_cancel: vm.intern("proc/cancel"),
             exit: vm.intern("exit"),
             poll: vm.intern("poll"),
             eq: vm.intern("cmp/eq?"),
@@ -500,6 +506,7 @@ impl Vm {
     pub fn run(&mut self, code: Word) -> Result<Word, String> {
         self.k = Word::NIL;
         self.m = Word::NIL;
+        self.cancel_timers(None);
         self.scheds.clear(); // none outlives the form that made it
         self.eval(code, Word::NIL);
         loop {
@@ -552,8 +559,9 @@ impl Vm {
 
     pub fn collect(&mut self) {
         let registers = [self.c, self.e, self.k, self.m];
-        for sched in self.scheds.iter_mut().flatten() {
-            sched.prune();
+        let dead: Vec<u32> = self.scheds.iter_mut().flatten().flat_map(|sched| sched.prune()).collect();
+        for ticket in dead {
+            self.io.cancel(ticket);
         }
         let scheduled = self.scheds.iter().flatten().flat_map(|s| s.roots());
         self.heap.collect(registers.into_iter().chain(self.globals.iter().copied()).chain(scheduled));

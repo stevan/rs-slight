@@ -139,7 +139,7 @@ timer and key press.
 | Addresses: their mailboxes, owners and readers | yes | |
 | Monitors: who is to be told of whose end | yes | |
 | When a process has ended, and its result | | yes |
-| Timers: what each will send, and to whom | | yes |
+| Timers: what each will send, and to whom | yes | |
 
 Slight reaches the Rust half through these builtins:
 
@@ -151,8 +151,7 @@ Slight reaches the Rust half through these builtins:
 | `(sched/resume s pid k value)` | queue a continuation at the front, so it goes next |
 | `(sched/wake s pid k value)` | queue it at the back |
 | `(sched/kill s pid result)` | forget a process, and tell its monitors `(exit pid result)` |
-| `(sched/send s to msg)` | deliver a message as `proc/send` does, from no process |
-| `(sched/owner s to)` | the live process that reads a pid or an address, or `()` |
+| `(sched/timers s)` | how many timers are waiting to send, after dropping those with nobody to tell |
 | `(sched/free s)` | discard the scheduler |
 
 ### The Rust half
@@ -184,10 +183,10 @@ The loop's state is its arguments:
 (proc/loop s procs next main io)
 
   s       the scheduler value
-  procs   dict: pid → (proc/parent joiners zombies ticket detached timers)
+  procs   dict: pid → (proc/parent joiners zombies ticket detached)
   next    the next pid to hand out
   main    () until process 1 finishes, then its result
-  io      dict: ticket → (pid . k), or (:after owner to msg) for a timer
+  io      dict: ticket → (pid . k)
 ```
 
 Nothing here is mutated. Each turn of the loop calls itself with new
@@ -205,8 +204,6 @@ values, and the dictionaries share structure with their predecessors.
 | `proc/kill` | cancel any I/O ticket, then as for exit with `(error killed pid)` |
 | `proc/io` | submit the request, park the process against its ticket |
 | `proc/parent` | resume with the parent's pid |
-| `proc/after` | submit a sleep, and record what to send when it is over (Timers, below) |
-| `proc/cancel` | cancel a timer's ticket and forget it |
 | anything else | perform it again outside `proc/run`, and resume with the answer |
 
 **Passing on a result** (`proc/reap`): if anyone is joining, they are all
@@ -329,24 +326,44 @@ printed. Whether that is wanted is the owner's to say.
 
 ## Timers
 
-`(proc/after ms to msg)` is a cold effect. The loop submits an ordinary
-`(sleep ms)` request and records the ticket in `io` as
-`(:after owner to msg)` where a sleeping process would have `(pid . k)`.
-When the ticket comes back, `proc/deliver` calls `sched/send` instead of
-waking anyone. `proc/cancel` cancels the ticket and removes the entry.
+`(proc/after ms to msg)` sends a message later. Like monitors, timers are
+in the Rust half, and like monitors they were not at first.
 
-`owner` is the process that will read the message: `to` itself, or the
-process whose address it is (`sched/owner`). The ticket is also added to
-the `timers` field of that process's record, and when the process is
-reaped its timers are cancelled. Without that a timer for a dead process
-would keep `io` from being empty, and the program would wait for it before
-ending.
+```
+Sched
+  timers    sleep ticket → (where to send, what to send)
+  timed     pid → the timers that will send to it, or to an address of its
+```
 
-Timers are not cheap. `proc/ask-within` sets one and takes it back, and
-costs about 1,250 machine steps against 294 for `proc/ask`: two trips
-through the Slight loop at about 156 steps each, the bookkeeping above,
-and the polling the loop does while any ticket is outstanding. If that
-comes to matter, the timer table could move into the host.
+**Setting one** submits an ordinary sleep to the host's I/O queue and
+records the ticket in `timers`. The ticket is the timer a program holds,
+and `proc/cancel` removes the entry and cancels the ticket.
+
+**Firing.** The Slight loop still does the polling, since that is where
+the machine waits. But `io/poll` asks the schedulers about each sleep
+that ends, and if it was a timer's, the message is delivered there and
+then and `io/poll` gives `#true`, which the loop takes to mean "go
+round again". It asks every scheduler, not only the one whose loop is
+polling, so a timer that ends while an inner `proc/run` is waiting still
+sends.
+
+**A timer belongs to whoever will read its message**, not to whoever set
+it: `timed` is keyed by that process, and `sched/kill` cancels what it
+finds there. Without that, a timer for a process that has ended would
+hold up the end of the program until it fired. For the same reason the
+loop asks `(sched/timers s)` before deciding that nothing is left to wait
+for, and timers with nobody to tell are dropped at that moment and
+before each collection.
+
+**A timer names an address by slot**, as a monitor does, and does not keep
+it alive.
+
+**Why they moved.** The first version kept each timer in the loop's `io`
+dictionary and in a field of its reader's record. Setting one and taking
+it back were two trips through the loop and a good deal of list and
+dictionary work, and `proc/ask-within` cost about 1,250 machine steps
+against 294 for `proc/ask`. It now costs 365, and a process record is
+back to five fields.
 
 ## I/O
 
@@ -431,6 +448,9 @@ What was given up:
   an effect.
 - **No selective receive.** `proc/recv` takes the oldest message; a reply
   is read at an address instead.
+- **A timer for an address nobody holds** is only dropped once the
+  collector has closed the address. If nothing else is left to run, the
+  program waits for such a timer to end.
 - **No links.** A process can be told of another's end with a monitor,
   but nothing ends one process because another did.
 - **An inner scheduler waiting for I/O blocks the outer one.** Its loop

@@ -297,8 +297,9 @@ ts-slight, which had arrived at them by a long road (its D243, D277).
   a64-slight's needed `disconnect`.
 - `proc/recv` has no time limit.
 - Anyone holding a timer's or a monitor's number may stop it.
-- Monitors are in the Rust half of the scheduler. The first design had
-  them in the Slight loop; `scheduler-design.md` says why that changed.
+- Monitors and timers are in the Rust half of the scheduler. The first
+  design had both in the Slight loop; `scheduler-design.md` says why that
+  changed. The Rust half now handles ten effects where it handled four.
 - `proc/ask` is the safe one: it monitors the process it asks and raises
   `(error ended pid)`. a64-slight made the same choice.
 - A failing process still prints its error when it is monitored but not
@@ -310,9 +311,8 @@ ts-slight, which had arrived at them by a long road (its D243, D277).
 
 - `join/race`, `join/any` and `join/all`, as a64-slight has them. Each is
   a few lines on monitors and an address.
-- Timers are dear: `proc/ask-within` is about 1,250 machine steps against
-  294 for `proc/ask`. Moving the timer table into the host, as monitors
-  were, would bring it near the cost of an ask.
+- `io/sleep` still goes through the Slight loop each way. It could be
+  made of a timer and an address, which might be cheaper; not measured.
 
 ### A sensible order
 

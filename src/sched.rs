@@ -9,6 +9,7 @@
 //!   (proc/send to msg)   (proc/recv)   (proc/yield)   (proc/self)
 //!   (proc/address)       (proc/read address)
 //!   (proc/monitor pid [to])   (proc/demonitor monitor)
+//!   (proc/after ms to msg)    (proc/cancel timer)
 //!
 //! An address is a second inbox, which only the process that made it reads.
 //! The value a program holds is an ADDR cell naming a slot in this
@@ -20,6 +21,11 @@
 //! (sched/kill s pid result); what happens here is only the telling. A
 //! monitor names an address by its slot, not by the cell, so it does not
 //! keep the address alive.
+//!
+//! A timer is a sleep in the host's I/O queue and an entry here saying what
+//! to send when it is over, and where. (io/poll) asks here about every
+//! sleep that ends, and a timer's is dealt with before the Slight loop sees
+//! it.
 //!
 //! A scheduler value is callable, and is installed as the handler of every
 //! process it runs. When a process performs one of the effects above, the
@@ -116,6 +122,11 @@ pub struct Sched {
     /// process → the monitors watching it, some of which may be gone
     watched: HashMap<u32, Vec<u32>>,
     last_monitor: u32,
+    /// sleep ticket → (where to send, what to send)
+    timers: HashMap<u32, (Told, Word)>,
+    /// process → the timers that will send to it or to an address of its,
+    /// some of which may be gone
+    timed: HashMap<u32, Vec<u32>>,
 }
 
 impl Sched {
@@ -134,32 +145,48 @@ impl Sched {
             .iter()
             .flatten()
             .flat_map(|a| a.mailbox.iter().flat_map(|m| m.iter().copied()).chain([a.receiver]));
-        queued.chain(parked).chain(addressed)
+        let timed = self.timers.values().map(|(_, message)| *message);
+        queued.chain(parked).chain(addressed).chain(timed)
     }
 
     /// Before a collection: an address whose owner has ended holds nothing,
-    /// and a monitor that has nobody left to tell is forgotten.
-    pub(crate) fn prune(&mut self) {
+    /// and a monitor or a timer that has nobody left to tell is forgotten.
+    /// Gives the tickets of the timers forgotten, for the machine to cancel.
+    pub(crate) fn prune(&mut self) -> Vec<u32> {
         for addr in self.addrs.iter_mut().flatten() {
             if addr.owner != NOBODY && !self.procs.contains_key(&addr.owner) {
                 addr.end();
             }
         }
-        if self.monitors.is_empty() && self.watched.is_empty() {
-            return;
+        let mut dead = Vec::new();
+        if self.monitors.is_empty() && self.watched.is_empty() && self.timers.is_empty() && self.timed.is_empty() {
+            return dead;
         }
         let (procs, addrs) = (&self.procs, &self.addrs);
-        self.monitors.retain(|_, (_, told)| match *told {
+        let there = |told: &Told| match *told {
             Told::Pid(pid) => procs.contains_key(&pid),
             Told::Addr { slot, made } => {
                 matches!(addrs.get(slot as usize), Some(Some(a)) if a.made == made && a.owner != NOBODY)
             }
+        };
+        self.monitors.retain(|_, (_, told)| there(told));
+        self.timers.retain(|ticket, (told, _)| {
+            let keep = there(told);
+            if !keep {
+                dead.push(*ticket);
+            }
+            keep
         });
-        let monitors = &self.monitors;
+        let (monitors, timers) = (&self.monitors, &self.timers);
         self.watched.retain(|_, ids| {
             ids.retain(|id| monitors.contains_key(id));
             !ids.is_empty()
         });
+        self.timed.retain(|_, tickets| {
+            tickets.retain(|ticket| timers.contains_key(ticket));
+            !tickets.is_empty()
+        });
+        dead
     }
 
     /// After a collection: nothing refers to the address in this slot.
@@ -249,14 +276,15 @@ impl Sched {
         }
     }
 
-    /// Where a monitor may tell: a live process, or a live address.
-    fn told(&mut self, heap: &Heap, to: Word) -> Option<Told> {
+    /// Where a monitor or a timer may tell: a live process, or a live
+    /// address. Also gives the process that will read it.
+    fn told(&mut self, heap: &Heap, to: Word) -> Option<(Told, u32)> {
         if to.is_int() {
             let pid = to.as_int() as u32;
-            self.procs.contains_key(&pid).then_some(Told::Pid(pid))
+            self.procs.contains_key(&pid).then_some((Told::Pid(pid), pid))
         } else {
             let slot = heap.get(to, 0).0;
-            self.addr(heap, to).map(|addr| Told::Addr { slot, made: addr.made })
+            self.addr(heap, to).map(|addr| (Told::Addr { slot, made: addr.made }, addr.owner))
         }
     }
 
@@ -330,7 +358,9 @@ impl Vm {
     /// (sched/free s)
     pub(crate) fn sched_free(&mut self, s: Word) -> Step<Word> {
         self.sched(s)?;
-        self.scheds[s.as_imm(SUB_SCHED).unwrap() as usize] = None;
+        let slot = s.as_imm(SUB_SCHED).unwrap() as usize;
+        self.cancel_timers(Some(slot));
+        self.scheds[slot] = None;
         Ok(Word::NIL)
     }
 
@@ -367,6 +397,13 @@ impl Vm {
         let number = self.pid(pid)?;
         let sched = self.sched(s)?;
         let was_alive = sched.procs.remove(&number).is_some();
+        // nothing is to be sent to it later
+        let timed = sched.timed.remove(&number).unwrap_or_default();
+        let cancelled: Vec<u32> = timed.into_iter().filter(|ticket| sched.timers.remove(ticket).is_some()).collect();
+        for ticket in cancelled {
+            self.io.cancel(ticket);
+        }
+        let sched = self.sched(s)?;
         if let Some(ids) = sched.watched.remove(&number) {
             let told: Vec<Told> = ids.iter().filter_map(|id| sched.monitors.remove(id)).map(|(_, told)| told).collect();
             let index = s.as_imm(SUB_SCHED).unwrap() as usize;
@@ -383,30 +420,43 @@ impl Vm {
         self.list(PAIR, &[Word::sym(self.special.exit), pid, result])
     }
 
-    /// (sched/send s to message): what (proc/send to message) does, from
-    /// nobody. Timers send with it.
-    pub(crate) fn sched_send(&mut self, s: Word, to: Word, message: Word) -> Step<Word> {
-        if !to.is_int() && !self.heap.is(to, ADDR) {
-            return self.raise("not-a-pid", to);
+    /// (sched/timers s): how many timers are waiting to send. Those with
+    /// nobody left to tell are dropped first, so that they do not keep a
+    /// program waiting.
+    pub(crate) fn sched_timers(&mut self, s: Word) -> Step<Word> {
+        let dead = self.sched(s)?.prune();
+        let waiting = self.sched(s)?.timers.len();
+        for ticket in dead {
+            self.io.cancel(ticket);
         }
-        self.sched(s)?;
-        let index = s.as_imm(SUB_SCHED).unwrap() as usize;
-        self.scheds[index].as_mut().unwrap().deliver(&self.heap, to, message);
-        Ok(message)
+        Ok(Word::int(waiting as i32).unwrap())
     }
 
-    /// (sched/owner s to): the pid of the live process that reads what is
-    /// sent to a pid or an address, or () if there is none.
-    pub(crate) fn sched_owner(&mut self, s: Word, to: Word) -> Step<Word> {
-        self.sched(s)?;
-        let index = s.as_imm(SUB_SCHED).unwrap() as usize;
-        let sched = self.scheds[index].as_mut().unwrap();
-        let owner = if to.is_int() {
-            Some(to.as_int() as u32).filter(|pid| sched.procs.contains_key(pid))
-        } else {
-            sched.addr(&self.heap, to).map(|addr| addr.owner)
-        };
-        Ok(owner.and_then(|pid| Word::int(pid as i32)).unwrap_or(Word::NIL))
+    /// A sleep is over. If it was a timer's, send what the timer was set to
+    /// send and say so.
+    pub(crate) fn fire_timer(&mut self, ticket: u32) -> bool {
+        for sched in self.scheds.iter_mut().flatten() {
+            if let Some((told, message)) = sched.timers.remove(&ticket) {
+                sched.tell(told, message);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Schedulers are going: nothing is to wait for their timers.
+    pub(crate) fn cancel_timers(&mut self, slot: Option<usize>) {
+        let tickets: Vec<u32> = self
+            .scheds
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| slot.is_none_or(|slot| slot == *i))
+            .filter_map(|(_, sched)| sched.as_ref())
+            .flat_map(|sched| sched.timers.keys().copied())
+            .collect();
+        for ticket in tickets {
+            self.io.cancel(ticket);
+        }
     }
 
     /// (sched/run s): run processes until one performs an effect this file
@@ -556,8 +606,8 @@ impl Vm {
             let told = sched.told(&self.heap, to);
             let alive = sched.procs.contains_key(&(watched.as_int() as u32));
             let monitor = match told {
-                Some(told) if alive => sched.watch(watched.as_int() as u32, told),
-                Some(told) => {
+                Some((told, _)) if alive => sched.watch(watched.as_int() as u32, told),
+                Some((told, _)) => {
                     // it has ended already, and its result is not ours to know
                     let reason = self.fail("no-process", watched);
                     let crate::machine::Fault::Raise(reason) = reason else { unreachable!() };
@@ -574,6 +624,55 @@ impl Vm {
             let sched = self.sched(s)?;
             let was = monitor.is_int() && monitor.as_int() > 0 && sched.unwatch(monitor.as_int() as u32);
             sched.queue.push_front(back(k, Word::bool(was)));
+        } else if head == Some(sp.proc_after) {
+            // (proc/after ms to message). What is wrong with it is given
+            // back as an error for the caller to raise, not raised here.
+            let rest = self.heap.get(payload, 1);
+            let (ms, to, message) = (self.heap.get(rest, 0), self.nth(rest, 1), self.nth(rest, 2));
+            let length = self.num_of(ms);
+            let answer = if !to.is_int() && !self.heap.is(to, ADDR) {
+                let crate::machine::Fault::Raise(error) = self.fail("not-a-pid", to) else { unreachable!() };
+                error
+            } else if let Some(length) = length {
+                let index = s.as_imm(SUB_SCHED).unwrap() as usize;
+                match self.scheds[index].as_mut().unwrap().told(&self.heap, to) {
+                    // nobody will ever read it: no timer
+                    None => Word::int(0).unwrap(),
+                    Some((told, reader)) => {
+                        let length = std::time::Duration::from_secs_f64(length.max(0.0) / 1000.0);
+                        let ticket = self.io.submit(crate::io::Request::Sleep(length));
+                        let sched = self.scheds[index].as_mut().unwrap();
+                        sched.timers.insert(ticket, (told, message));
+                        sched.timed.entry(reader).or_default().push(ticket);
+                        Word::int(ticket as i32).unwrap()
+                    }
+                }
+            } else {
+                let crate::machine::Fault::Raise(error) = self.fail("not-a-number", ms) else { unreachable!() };
+                error
+            };
+            self.sched(s)?.queue.push_front(back(k, answer));
+        } else if head == Some(sp.proc_cancel) {
+            let timer = self.nth(payload, 1);
+            let sched = self.sched(s)?;
+            let ticket = if timer.is_int() && timer.as_int() > 0 { timer.as_int() as u32 } else { 0 };
+            let reader = match sched.timers.remove(&ticket) {
+                Some((Told::Pid(pid), _)) => Some(pid),
+                Some((Told::Addr { slot, .. }, _)) => Some(sched.live(slot).map_or(NOBODY, |addr| addr.owner)),
+                None => None,
+            };
+            if let Some(reader) = reader {
+                if let Some(tickets) = sched.timed.get_mut(&reader) {
+                    if tickets.last() == Some(&ticket) {
+                        tickets.pop();
+                        if tickets.is_empty() {
+                            sched.timed.remove(&reader);
+                        }
+                    }
+                }
+                self.io.cancel(ticket);
+            }
+            self.sched(s)?.queue.push_front(back(k, Word::bool(reader.is_some())));
         } else if head == Some(sp.proc_send) {
             // (proc/send to message)
             let rest = self.heap.get(payload, 1);

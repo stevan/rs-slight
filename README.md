@@ -250,12 +250,12 @@ The scheduler is in two parts.
   process table as an argument, and it is where a process's parent, joiners
   and unclaimed children are kept.
 - **`src/sched.rs`** holds the run queue and the mailboxes, and handles
-  the eight effects that are performed constantly: `proc/send`, `proc/recv`,
-  `proc/yield`, `proc/self`, `proc/address`, `proc/read`, `proc/monitor`
-  and `proc/demonitor`.
+  the ten effects that are performed constantly: `proc/send`, `proc/recv`,
+  `proc/yield`, `proc/self`, `proc/address`, `proc/read`, `proc/monitor`,
+  `proc/demonitor`, `proc/after` and `proc/cancel`.
 
 They meet at one call. A scheduler value is callable and is installed as
-the handler of every process. When a process performs one of the eight hot
+the handler of every process. When a process performs one of the ten hot
 effects, the handler updates the queue and resumes the next process
 directly, and no Slight code runs. Any other effect comes back to the
 Slight loop as `(pid effect k)`, the value of `(sched/run s)`.
@@ -275,7 +275,7 @@ queue through four builtins:
 | Call | Meaning |
 |---|---|
 | `(io/submit request)` | start an operation; gives a ticket at once |
-| `(io/poll ms)` | the next finished `(ticket result)`, waiting at most `ms`; `()` if none. `(io/poll ())` waits as long as anything is pending |
+| `(io/poll ms)` | the next finished `(ticket result)`, waiting at most `ms`; `()` if none; `#true` if what finished was a `proc/after` timer, which the scheduler has dealt with. `(io/poll ())` waits as long as anything is pending |
 | `(io/cancel ticket)` | lose interest in a ticket |
 | `(io/pending)` | how many tickets are outstanding |
 
@@ -535,7 +535,7 @@ Release build on x86-64 Linux, one run each:
 | 100,000 parked continuations | 10 cells (90 bytes) each |
 | 1,000,000-iteration tail loop | the heap is no larger than after 1,000 iterations (asserted in the tests) |
 | `proc/ask`, against a send and a `proc/recv` to the same process | 294 machine steps against 131 |
-| `proc/ask-within` | about 1,250 machine steps, most of them setting and taking back the timer |
+| `proc/ask-within` | 365 machine steps |
 | 1,000,000 addresses held at once | 48 bytes each, with the list that holds them |
 | 1,000 processes asleep at once | 3.3 MB resident, one thread |
 | 10 MB of strings built and dropped | arena back under 64 KB (asserted in the tests) |

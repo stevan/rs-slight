@@ -122,7 +122,7 @@ builtins! {
     Now "io/now" 0, "(io/now)", "Milliseconds since the start of 1970.";
     Localtime "io/localtime" 0, "(io/localtime)", "The date and time, in UTC, as a string.";
     IoSubmit "io/submit" 1, "(io/submit request)", "Start an operation and give its ticket at once. Requests: (sleep ms) (slurp path) (spew path data) (read-line) (next stream). A request that makes no sense gives (error payload) instead of a ticket. Used by the scheduler; programs call io/sleep and the like.";
-    IoPoll "io/poll" 1, "(io/poll ms)", "The next finished operation, as (ticket result), waiting at most ms milliseconds; () if there is none. With () for ms, waits as long as anything is outstanding.";
+    IoPoll "io/poll" 1, "(io/poll ms)", "The next finished operation, as (ticket result), waiting at most ms milliseconds; () if there is none. With () for ms, waits as long as anything is outstanding. Gives #true when what finished was a timer set with proc/after, which has been dealt with.";
     IoCancel "io/cancel" 1, "(io/cancel ticket)", "Lose interest in an operation. Gives the ticket.";
     IoPending "io/pending" 0, "(io/pending)", "How many operations are outstanding.";
 
@@ -162,8 +162,7 @@ builtins! {
     SchedWake "sched/wake" 4, "(sched/wake s pid k value)", "Queue a parked process at the back. Internal to the process library.";
     SchedResume "sched/resume" 4, "(sched/resume s pid k value)", "Queue a parked process at the front, so that it runs next. Internal to the process library.";
     SchedKill "sched/kill" 3, "(sched/kill s pid result)", "Forget a process, and send (exit pid result) to whatever monitors it. Internal to the process library.";
-    SchedSend "sched/send" 3, "(sched/send s to message)", "Put a message in the inbox of a pid or an address, as proc/send does, from no process. Internal to the process library.";
-    SchedOwner "sched/owner" 2, "(sched/owner s to)", "The pid of the live process that reads what is sent to a pid or an address, or () if there is none. Internal to the process library.";
+    SchedTimers "sched/timers" 1, "(sched/timers s)", "How many timers are waiting to send, not counting those with nobody left to tell. Internal to the process library.";
 }
 
 impl Vm {
@@ -516,6 +515,9 @@ impl Vm {
                 }
                 match polled {
                     None => Word::NIL,
+                    // a timer's sleep: the scheduler it belongs to has
+                    // sent what it was set to send
+                    Some((ticket, _)) if self.fire_timer(ticket) => Word::TRUE,
                     Some((ticket, outcome)) => {
                         let result = match outcome {
                             Ok(done) => {
@@ -792,8 +794,7 @@ impl Vm {
             B::SchedWake => self.sched_enqueue(x, y, z, w, false)?,
             B::SchedResume => self.sched_enqueue(x, y, z, w, true)?,
             B::SchedKill => self.sched_kill(x, y, z)?,
-            B::SchedSend => self.sched_send(x, y, z)?,
-            B::SchedOwner => self.sched_owner(x, y)?,
+            B::SchedTimers => self.sched_timers(x)?,
 
             B::Handle => return self.handle(x, y),
             B::Perform => return self.perform(x),
@@ -823,7 +824,7 @@ impl Vm {
         w.is_int() || self.heap.is(w, FLOAT)
     }
 
-    fn num_of(&self, w: Word) -> Option<f64> {
+    pub(crate) fn num_of(&self, w: Word) -> Option<f64> {
         if w.is_int() {
             Some(w.as_int() as f64)
         } else if self.heap.is(w, FLOAT) {
