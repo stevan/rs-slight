@@ -126,12 +126,173 @@ confirm before building much:
   `code/load` will grow the heap; parse once and keep the data, or accept
   it and say so.
 
+## Three designs discussed and decided in outline
+
+These came up at the end of the last session. None is started. The owner's
+decisions are recorded with each; the rest is the reasoning behind them,
+so that it does not have to be worked out again.
+
+The tests column is still the next task. These are what follows it, and
+preemption may be worth doing first if running tests from the browser
+turns out to freeze it.
+
+### Preemption
+
+**Decided:** it should be a choice. A program picks whether its processes
+are preempted, per `proc/run` or per scheduler. Not on by default without
+being asked for, and not absent.
+
+**Why it is cheap.** The machine's whole state between steps is in four
+registers. A process stopped at a moment when it is returning a value
+needs nothing new to describe it: what is left is its frames, resumed with
+that value, which is what a continuation already is. So preempting is
+doing what `(proc/yield)` does, after a budget of steps, at the next
+return. The run loop in `src/machine.rs` already checks a counter every
+4,096 steps for the interrupt flag; `sched_dispatch` in `src/sched.rs`
+already has the yield path.
+
+**Why it is safe.** No mutation and no shared state: a process cannot
+observe being interrupted. Erlang preempts on the same grounds.
+
+**The catch: nested handlers.** A process inside a `try`, or any
+`ctl/handle`, runs in an inner segment, and a continuation is one segment.
+Two ways to go:
+
+- Preempt only when the process is directly under the scheduler (the top
+  of `m` is the scheduler value). About 30 lines. But a process whose body
+  is wrapped in a `try` is never preempted, and the browser evaluates
+  typed code inside a `handle` (`browser/evaluate`), so this alone does
+  not fix the freeze that most wants fixing.
+- Multi-segment continuations: a continuation holds its frames plus the
+  `m` entries stacked above the scheduler's. Perhaps 100 lines. This was
+  the recommendation, because it is also the foundation for tagged
+  effects, which would remove the extra hop a `try` adds to every
+  `proc/send`.
+
+Do not get round it by injecting a yield effect into the process. An inner
+handler would receive it: a generator using `list` as its handler would be
+handed a `(proc/yield)` it never asked for.
+
+**Where it is not safe: host state.** The screen buffer and its view
+(`tty/view`) are shared and mutable. A process preempted between setting a
+view and drawing lets another draw in the wrong place. The convention that
+one process owns the screen covers it, but with preemption it becomes a
+rule that matters. A way to mark a stretch as not to be interrupted may be
+wanted.
+
+**What it would allow.** The browser's keyboard process would keep getting
+turns during a runaway evaluation, so the browser could offer a key that
+kills it. A server would stay fair under one busy connection.
+
+**Open:** the size of the quantum (a few thousand steps was suggested),
+and what the switch looks like: an argument to `proc/run`, or to
+`sched/new`.
+
+### Typed arrays
+
+**Decided:** immutable arrays with whole-array operations first. Mutable
+buffers later, possibly as a different datatype altogether.
+
+**The model is Erlang's binaries, not JavaScript's typed arrays.** In a
+language without mutation the useful thing is an immutable block of
+numbers with cheap slices and operations that work on all of it at once.
+
+**Storage follows strings.** Generalise the text arena in `src/heap.rs`:
+a cell holding an offset and a length, the sole owner of its bytes,
+compacted by the collector. A string is then a byte array with a UTF-8
+guarantee, and `str/to-bytes` and its validating inverse are cheap.
+One thing strings did not need: an array above a few kilobytes should be
+allocated on its own and never moved, or every collection slides
+megabytes.
+
+**Three things make immutable arrays usable:**
+
+- Slices that do not copy. A view cell that points at its parent array
+  and holds a range. The parent stays alive through the reference, and
+  compaction is unaffected because the view holds no offset of its own.
+  It needs three fields (parent, start, length), so two cells.
+- Whole-array operations as builtins: add, scale, sum, dot product,
+  concatenate, search. A builtin cannot call a lambda, but it can loop
+  over a million elements natively; this is where the speed comes from,
+  in the numpy or APL manner.
+- Field readers for binary data: "the 16-bit big-endian number at offset
+  4", as JavaScript's `DataView` does.
+
+**Which types, in order:** bytes, because networking and files need them;
+then 64-bit floats and 32-bit integers.
+
+**On mutability, for when it comes up again.** The collector would not
+mind: array contents are not references, so changing them cannot break
+the heap. The cost is in meaning. A mutable buffer sent in a message is
+shared between two processes, and with preemption the sharing becomes
+observable. Hence a separate, explicitly mutable type if one is wanted,
+and not a flag on this one.
+
+**Open:** namespaces and names (`bytes/`, `f64s/`, or one `arr/` with an
+element type), and whether there is a literal syntax.
+
+### Networking
+
+**The line:** the interpreter moves bytes and waits on sockets; Slight
+does everything that involves deciding. It is the line already drawn for
+files, the terminal and the scheduler.
+
+**In the host:**
+
+- Sockets: listen, accept, connect, read, write, close, as requests
+  through the completion queue (`src/io.rs`), so a process waiting on a
+  socket parks like one waiting on a timer.
+- Anything that is a byte-level algorithm: TLS, DNS, compression, and
+  probably JSON. A character at a time in Slight costs around a hundred
+  machine steps and a small string each.
+- Reads that do the scanning: a line, exactly n bytes, up to n bytes.
+
+**In Slight:**
+
+- One process per connection: an accept loop that forks a handler. A
+  parked process costs about 500 bytes.
+- Protocols. HTTP request lines and headers are string splitting, which
+  `str/` does at host speed.
+- Routing, timeouts, retries, supervision, back-pressure.
+- Distribution between machines, later. For plain data `str/repr` and
+  `code/parse` are already a wire format.
+
+**What has to exist first:**
+
+- A bytes type. This is why typed arrays come before networking.
+- Ownership of connections. A socket would be a handle into a host table,
+  and leaks if its process dies without closing it. The Erlang answer
+  fits: the scheduler records each process's handles and closes them when
+  it reaps the process (`proc/reap` in `lib/Process.slight`).
+- `proc/recv` with a timeout. Network code needs it constantly. The
+  pieces exist (timers, cancellation) but it is not built.
+- Readiness polling. Files use worker threads because they cannot be
+  polled; sockets can, and a thread per waiting connection would not
+  scale. This is where `mio` goes in behind `io/submit`. It belongs in
+  the `cli` package, to keep the core free of dependencies.
+
+**Open, and the owner's to decide:**
+
+- Pull or push. A process asks for data, which gives back-pressure for
+  free; or data is delivered to its mailbox, as with Erlang's active
+  sockets. Pull first was the suggestion; the event streams built for
+  keys would support push later.
+- Whether a server is where the lack of preemption bites, and so whether
+  preemption should come first.
+
+### A sensible order
+
+1. The tests column.
+2. Preemption, as a choice, with multi-segment continuations.
+3. Typed arrays: bytes first.
+4. `proc/recv` with a timeout, and process-owned handles.
+5. Networking.
+
 ## Other things left open
 
 None of these is the next task, but each came up and was set aside:
 
 - Adding, renaming and deleting definitions from the browser.
-- Preemption, at least for code run from the browser.
 - Reclaiming code.
 - A generational collector. Profiling showed it is not needed for message
   passing since the scheduler's hot path moved to Rust; a program with a
@@ -140,5 +301,9 @@ None of these is the next task, but each came up and was set aside:
 - A WebAssembly build of the core, and a browser host for it.
 - Porting ts-slight's remaining examples (the game of life, the window
   managers as a tiling workspace).
-- The browser has never been used by a person at a real terminal. Ask the
-  owner how it felt before building more on it.
+- Small strings stored inside their cell; a one-character string costs 14
+  bytes.
+
+The owner has used the browser at each stage, and was about to try the
+editor as the last session ended. Ask how editing felt before building
+more on it.

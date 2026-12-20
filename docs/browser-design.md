@@ -199,5 +199,3 @@ pictures for the documentation.
 - `(top)` holds about a hundred short names, with a program's own
   unprefixed functions mixed among them.
 - A long title is cut at the pane's width.
-- It has been driven by scripted pseudo-terminal and by tests, never yet
-  by a person at a terminal.
