@@ -137,6 +137,8 @@ pub struct Vm {
     /// The parts a pattern names, while a MATCH is deciding. Kept so that a
     /// match allocates nothing but the environment it makes.
     match_parts: Vec<Word>,
+    /// The variables the pattern being resolved asks for with ^name.
+    pub(crate) pattern_held: Vec<u32>,
     /// Schedulers made so far. An address names its scheduler by this, since
     /// a slot in `scheds` is used again.
     pub(crate) sched_serial: u32,
@@ -222,6 +224,7 @@ impl Vm {
             host_fns: Vec::new(),
             scheds: Vec::new(),
             match_parts: Vec::new(),
+            pattern_held: Vec::new(),
             sched_serial: 0,
             host: None,
         };
@@ -655,7 +658,8 @@ impl Vm {
                 let topic = self.heap.get(cell, 0);
                 let mut parts = std::mem::take(&mut self.match_parts);
                 parts.clear();
-                if self.fits(pattern, topic, &mut parts) {
+                let fitted = self.fits(pattern, topic, env, &mut parts);
+                if fitted == Ok(true) {
                     let mut inner = env;
                     for &part in &parts {
                         inner = self.cons(part, inner);
@@ -665,6 +669,9 @@ impl Vm {
                     self.eval(self.nth(rest, 1), env);
                 }
                 self.match_parts = parts;
+                if let Err(global) = fitted {
+                    return self.raise("unbound", Word::sym(self.global_syms[global as usize]));
+                }
             }
             Some(OP_LAMBDA) => {
                 let closure = self.heap.alloc(CLOSURE, expr, env);
@@ -687,26 +694,41 @@ impl Vm {
 
     /// Whether a value fits a pattern, as the resolver stores one; and the
     /// parts of the value the pattern names, in order.
-    fn fits(&self, mut pattern: Word, mut value: Word, parts: &mut Vec<Word>) -> bool {
+    ///
+    /// `env` is where the match is: a pattern can hold a variable, to be
+    /// compared with the value. An unbound global there is the one way this
+    /// can fail, and it is given back by number.
+    fn fits(&self, mut pattern: Word, mut value: Word, env: Word, parts: &mut Vec<Word>) -> Result<bool, u32> {
         loop {
             if let Some(op) = pattern.as_imm(SUB_OP) {
                 if op == PAT_BIND {
                     parts.push(value);
                 }
-                return true;
+                return Ok(true);
             }
             if !pattern.is_cell() {
-                return pattern == value; // (), a number, a symbol, a boolean
+                if let Some(depth) = pattern.as_imm(SUB_VAR) {
+                    let mut cell = env;
+                    for _ in 0..depth {
+                        cell = self.heap.get(cell, 1);
+                    }
+                    return Ok(self.equal(self.heap.get(cell, 0), value));
+                }
+                if let Some(global) = pattern.as_imm(SUB_GLOBAL) {
+                    let held = self.globals[global as usize];
+                    return if held == Word::UNBOUND { Err(global) } else { Ok(self.equal(held, value)) };
+                }
+                return Ok(pattern == value); // (), a number, a symbol, a boolean
             }
             if self.heap.kind(pattern) != PAIR {
-                return self.equal(pattern, value); // a string or a float
+                return Ok(self.equal(pattern, value)); // a string or a float
             }
             let first = self.heap.get(pattern, 0);
             if first == Word::op(OP_QUOTE) {
-                return self.equal(self.nth(pattern, 1), value);
+                return Ok(self.equal(self.nth(pattern, 1), value));
             }
-            if !self.heap.is(value, PAIR) || !self.fits(first, self.heap.get(value, 0), parts) {
-                return false;
+            if !self.heap.is(value, PAIR) || !self.fits(first, self.heap.get(value, 0), env, parts)? {
+                return Ok(false);
             }
             pattern = self.heap.get(pattern, 1);
             value = self.heap.get(value, 1);

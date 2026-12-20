@@ -35,6 +35,9 @@
         (()           n)
         ((_ ...rest)  (match-length rest (inc n)))))
 
+(define match-limit-value 10)
+(defun match-limit (n) (match n (^match-limit-value :at-limit) (_ :other)))
+
 (run-tests (list
     (diag "keywords")
     (is :foo 'foo ":name is a quoted symbol")
@@ -92,6 +95,21 @@
         "(...rest) alone takes anything")
     (is (match '(a b c) ((_ ..._) :some) (_ :none)) :some "..._ takes the rest and binds nothing")
     (is (match (cons 1 2) ((a ...b) (list a b))) (list 1 2) "...rest takes the tail of a pair, list or not")
+
+    (diag "match against a variable")
+    (is ((lambda (want) (map (lambda (v) (match v (^want :same) (_ :other))) (list 1 2 "two" '(1 2)))) 2)
+        (list :other :same :other :other) "^name fits the value a variable has")
+    (is ((lambda (want) (match '(1 2) (^want :same) (_ :other))) (list 1 2)) :same "compared as eq? compares")
+    (is ((lambda (key) (match '(b 2) ((^key value) value) (_ :other))) :b) 2 "inside a list, beside names")
+    (is (match-limit 10) :at-limit "a global can be asked for too")
+    (is ((lambda (key) (match '(a 1) ((^key value) value) ((other value) (list other value)))) :b) (list :a 1)
+        "a value that differs goes to the next clause")
+    (is ((lambda (a) (match 5 (a (match 5 (^a :inner-same))))) 1) :inner-same
+        "it is whatever the name means there, a name bound by an outer match included")
+    (is (try (lambda () (match 1 (^no-such-variable-anywhere 1))) (lambda (e) e))
+        (list :error :unbound :no-such-variable-anywhere) "a variable that does not exist is an error")
+    (is (list (lookup :b '((a 1) (b 2 extra) (c 3))) (lookup :z '((a 1))) (member? 2 '(1 2 3)) (member? 9 '(1 2 3)))
+        (list 2 :not-found #true #false) "lookup and member? are written with it")
 
     (diag "and / or")
     (is (and 1 2 3) 3 "and gives the last value")

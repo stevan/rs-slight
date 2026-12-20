@@ -374,6 +374,7 @@ A pattern is one of:
 | `name` | anything, and binds it to `name` |
 | `5`, `"text"`, `#true`, `()` | that value |
 | `:tag`, `'name`, `'(1 2)` | that quoted data, compared whole with `eq?` |
+| `^name` | whatever the variable `name` holds, compared with `eq?` |
 | `(p1 p2 ...)` | a list of exactly that many items, each fitting its pattern |
 | `(p1 p2 ...rest)` | a list of at least that many; `rest` is bound to what is left |
 
@@ -397,10 +398,27 @@ A pattern is one of:
   bound once in a pattern; to ask that two parts be equal, bind both and
   compare them in the body.
 - A bare name always binds. To compare with the value of a variable,
-  bind and test: `((:get key) (if (eq? key wanted) ...))`.
+  write `^name`:
+
+  ```lisp
+  (defun price (item table)
+      (match table
+          (()                      :unknown)
+          (((^item cost) ..._)     cost)
+          ((_ ...rest)             (price item rest))))
+  (price :tea '((coffee 3) (tea 2)))    ; => 2
+  (price :milk '((coffee 3) (tea 2)))   ; => unknown
+  ```
+
+  `^name` means what `name` would mean as an expression at that place: a
+  local variable or a global, from outside the match. A pattern cannot
+  both bind a name and ask for it, and a variable that does not exist is
+  the error `(error unbound name)` when the clause is tried.
 - If no clause fits, the error `(error no-match value)` is raised. End
   with a `_` clause to make that impossible.
 - There are no guards. Match the shape, and test the rest in the body.
+  `^name` covers the commonest test, equality with something already
+  known.
 - A clause's body is in tail position, so a function that loops through
   `match` runs in constant space.
 - It costs less than the same thing written by hand. A clause is tried

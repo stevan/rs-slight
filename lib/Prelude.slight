@@ -130,7 +130,8 @@
 (defun list/member? (x lst)
     (match lst
         (()            #false)
-        ((y ...rest)   (if (cmp/eq? x y) #true (list/member? x rest)))))
+        ((^x ..._)     #true)
+        ((_ ...rest)   (list/member? x rest))))
 
 ;; (list/range start end step) counts from start to end. Both ends are
 ;; included when the step lands on end.
@@ -147,8 +148,9 @@
 ;; list, or the symbol not-found.
 (defun list/lookup (k table)
     (match table
-        (()                       :not-found)
-        (((key value) ...rest)    (if (cmp/eq? k key) value (list/lookup k rest)))))
+        (()                     :not-found)
+        (((^k value ..._) ..._) value)
+        ((_ ...rest)            (list/lookup k rest))))
 
 ;; -----------------------------------------------------------------------------
 ;; dict/

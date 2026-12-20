@@ -233,7 +233,8 @@
     (defun position (names i)
         (match names
             (()               ())
-            ((name ...rest)   (if (eq? name target) i (position rest (inc i))))))
+            ((^target ..._)   i)
+            ((_ ...rest)      (position rest (inc i)))))
     (match groups
         (() ())
         (((_ ...names) ...rest)

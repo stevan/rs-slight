@@ -352,6 +352,7 @@ impl Vm {
     //   name           anything, bound to name
     //   a literal      a number, a string, #true, #false or (), by eq?
     //   'x  :x  '(..)  quoted data, by eq?
+    //   ^name          the value the variable name has, by eq?
     //   (p ...)        a list of exactly that many items, each fitting its
     //                  pattern
     //   (p ... ...r)   a list of at least that many; r is bound to the rest
@@ -374,7 +375,10 @@ impl Vm {
     // The pattern is stored in the shape of what it fits: a pair for a
     // pair, () for (), a number or a symbol or a string for itself, and
     // PAT_BIND or PAT_ANY where anything will do. Quoted data that is a
-    // pair is kept as (QUOTE data), to tell it from a pattern.
+    // pair is kept as (QUOTE data), to tell it from a pattern. ^name is the
+    // VAR or GLOBAL that name would be as an expression there: a variable
+    // outside the match, never a name the same pattern binds, since those
+    // are not in the environment until the whole pattern has fitted.
 
     /// (recv (pattern body ...) ...) takes the next message and matches it.
     /// A message nothing fits is handed to proc/dead-letter, and the next is
@@ -393,7 +397,7 @@ impl Vm {
         let receive = self.code(&[receive]);
         let last = *clauses.last().unwrap();
         let fits_anything = if self.heap.is(last, PAIR) {
-            let pattern = self.pattern(self.heap.get(last, 0), &mut Vec::new())?;
+            let pattern = self.pattern(self.heap.get(last, 0), &mut Vec::new(), scope)?;
             pattern.as_imm(SUB_OP).is_some()
         } else {
             false
@@ -453,7 +457,14 @@ impl Vm {
         scope: &mut Vec<u32>,
     ) -> Res {
         let mut names = Vec::new();
-        let pattern = self.pattern(items[0], &mut names)?;
+        self.pattern_held.clear();
+        let pattern = self.pattern(items[0], &mut names, scope)?;
+        // ^name is a variable outside the match. With the same name bound
+        // in the pattern it would read as that one, which it is not.
+        if let Some(&both) = self.pattern_held.iter().find(|held| names.contains(held)) {
+            let name = &self.symbols[both as usize];
+            return Err(format!("a pattern both binds {name} and asks for ^{name}, which is the {name} outside it"));
+        }
         let depth = Word::int((scope.len() - 1 - at) as i32).unwrap();
         let outer = scope.len();
         scope.extend_from_slice(&names);
@@ -474,7 +485,7 @@ impl Vm {
 
     /// A pattern as the machine wants it, and the names it binds, in the
     /// order the machine will bind them: left to right.
-    fn pattern(&mut self, p: Word, names: &mut Vec<u32>) -> Res {
+    fn pattern(&mut self, p: Word, names: &mut Vec<u32>, scope: &[u32]) -> Res {
         let sp = self.special;
         let mut name = |vm: &Vm, s: u32| {
             if s == sp.underscore {
@@ -489,6 +500,18 @@ impl Vm {
         if let Some(s) = p.as_imm(SUB_SYM) {
             if self.symbols[s as usize].starts_with("...") {
                 return Err(format!("a rest pattern must come last in a list: {}", self.show(p)));
+            }
+            // ^name: the value a variable has now, as a reference to it
+            if let Some(held) = self.symbols[s as usize].strip_prefix('^').map(str::to_string) {
+                if held.is_empty() {
+                    return Err("^ in a pattern must be followed by a variable's name".to_string());
+                }
+                let held = self.intern(&held);
+                self.pattern_held.push(held);
+                return Ok(match scope.iter().rposition(|&x| x == held) {
+                    Some(pos) => Word::var((scope.len() - 1 - pos) as u32),
+                    None => Word::global(self.global_id(held)),
+                });
             }
             return name(self, s);
         }
@@ -519,7 +542,7 @@ impl Vm {
         };
         let mut patterns = Vec::new();
         for &item in &items {
-            patterns.push(self.pattern(item, names)?);
+            patterns.push(self.pattern(item, names, scope)?);
         }
         let mut pattern = match rest {
             Some(rest) => {

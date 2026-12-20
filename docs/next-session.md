@@ -324,6 +324,9 @@ it. Left open:
 - `(recv (pattern body ...) ...)` is a match on the next message that
   drops what fits nothing, as a64-slight's does. It reads the mailbox
   only; there is no such form for an address.
+- `^name` in a pattern compares with a variable, which was added after
+  the count below showed that half of what guards would be used for is
+  that.
 - No guards, and a name cannot appear twice in a pattern. How much
   guards would be used was counted, in a64-slight's examples and
   libraries, which are written with `match` and have none either, and
