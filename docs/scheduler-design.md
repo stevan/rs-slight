@@ -12,7 +12,7 @@ use processes, see [language.md](language.md#processes).
 ## The picture
 
 ```
-   your processes        (send p msg)  (recv)  (join p)  (sleep 100) ...
+   your processes        (proc/send p msg)  (proc/recv)  (proc/join p)  (io/sleep 100) ...
           │ perform
           ▼
    ┌──────────────────────────────────────────────────────────────┐
@@ -51,10 +51,10 @@ the Rust half gets in.
 The functions a program calls are one line each in `lib/Process.slight`:
 
 ```
-(defun send  (pid msg) (perform (list :proc/send pid msg)))
-(defun recv  ()        (perform '(proc/recv)))
-(defun yield ()        (perform '(proc/yield)))
-(defun spawn (thunk)   (perform (list :proc/spawn thunk)))
+(defun proc/send  (pid msg) (perform (list :proc/send pid msg)))
+(defun proc/recv  ()        (perform '(proc/recv)))
+(defun proc/yield ()        (perform '(proc/yield)))
+(defun proc/spawn (thunk)   (perform (list :proc/spawn thunk)))
 ...
 ```
 
@@ -82,7 +82,7 @@ k:  the process's frames
 
 The process runs.
 
-**3. The process calls `(send p msg)`**, which performs
+**3. The process calls `(proc/send p msg)`**, which performs
 `(proc/send p msg)`. The machine pops `m`, so `k` is `K_L` again, and calls
 the handler `s` with the payload and the process's continuation.
 
@@ -90,14 +90,14 @@ the handler `s` with the payload and the process's continuation.
 running:
 
 - the sender's continuation goes to the back of the run queue;
-- if `p` is waiting in `recv`, it is queued with the message; otherwise the
+- if `p` is waiting in `proc/recv`, it is queued with the message; otherwise the
   message goes into `p`'s mailbox;
 - it calls `sched_run` again, which is step 2 for the next process.
 
 `K_L` is not touched by any of this. It sits underneath while any number of
 processes take turns.
 
-**5. Eventually a process performs something else**, say `(join p)`. The
+**5. Eventually a process performs something else**, say `(proc/join p)`. The
 handler does not recognise it, so it returns a value:
 
 ```
@@ -131,7 +131,7 @@ timer and key press.
 |---|---|---|
 | Run queue | yes | |
 | Mailboxes | yes | |
-| Who is waiting in `recv` | yes | |
+| Who is waiting in `proc/recv` | yes | |
 | Parent, joiners, unclaimed children | | yes |
 | I/O tickets | | yes |
 | Next pid; process 1's result | | yes |
@@ -158,7 +158,7 @@ Sched
   current   the pid running now
 ```
 
-`receiver` is the continuation of a process parked in `recv`, or `()`. A
+`receiver` is the continuation of a process parked in `proc/recv`, or `()`. A
 mailbox is only allocated when a message has to wait, since most processes
 have an empty one most of the time.
 
@@ -174,7 +174,7 @@ The loop's state is its arguments:
 (proc/loop s procs next main io)
 
   s       the scheduler value
-  procs   dict: pid → (parent joiners zombies ticket)
+  procs   dict: pid → (proc/parent joiners zombies ticket)
   next    the next pid to hand out
   main    () until process 1 finishes, then its result
   io      dict: ticket → (pid . k)
@@ -194,23 +194,23 @@ values, and the dictionaries share structure with their predecessors.
 | `proc/kill` | cancel any I/O ticket, then as for exit with `(error killed pid)` |
 | `proc/io` | submit the request, park the process against its ticket |
 | `proc/parent` | resume with the parent's pid |
-| anything else | perform it again outside `run`, and resume with the answer |
+| anything else | perform it again outside `proc/run`, and resume with the answer |
 
 **Passing on a result** (`proc/reap`): if anyone is joining, they are all
 woken with it. Otherwise, if the parent is alive, it is recorded among the
-parent's zombies, to be collected by a later `join` or discarded when the
+parent's zombies, to be collected by a later `proc/join` or discarded when the
 parent itself ends. That bounds how long a result can linger: no longer
 than the process that might ask for it.
 
 ## I/O
 
-A process that calls `(sleep 100)` performs `(proc/io (sleep 100))`. The
+A process that calls `(io/sleep 100)` performs `(proc/io (io/sleep 100))`. The
 loop submits the request to the host's completion queue, gets a ticket, and
 records `ticket → (pid . k)` in `io` and the ticket in the process's
 record. The process is now parked: it is in neither the run queue nor a
 mailbox.
 
-When `io-poll` returns that ticket, `proc/deliver` wakes the process with
+When `io/poll` returns that ticket, `proc/deliver` wakes the process with
 the result. If the process was killed meanwhile, the ticket had already
 been cancelled and removed.
 
@@ -231,14 +231,14 @@ else can hold it, and its cell is freed the moment it is resumed. This is
 why the hot path creates no garbage. Continuations Slight has seen, such as
 a joiner's, are left to the collector.
 
-**A scheduler is a value, not a global.** Each `run` makes its own, and the
+**A scheduler is a value, not a global.** Each `proc/run` makes its own, and the
 handler installed on a process is that particular scheduler. A process can
-call `run` itself, and the outer scheduler can interleave two such inner
+call `proc/run` itself, and the outer scheduler can interleave two such inner
 ones without their queues or pids mixing.
 
-**Scheduling order.** `send` and `recv` put the calling process at the back
+**Scheduling order.** `proc/send` and `proc/recv` put the calling process at the back
 of the queue even when it could continue, so processes that communicate
-take turns. `self`, `spawn` and `parent` let the caller continue at once.
+take turns. `proc/self`, `proc/spawn` and `proc/parent` let the caller continue at once.
 
 ## Where the mutable state sits
 
@@ -274,7 +274,7 @@ the same benchmark from 47% to about a quarter of a much shorter run.
 
 What was given up:
 
-- The hot path is no longer written in the language. How `send` and `recv`
+- The hot path is no longer written in the language. How `proc/send` and `proc/recv`
   schedule cannot be changed from Slight; everything rare still can.
 - One piece of mutable state now exists outside the language.
 - The idea of "a process" is split across two files that must agree.
@@ -283,13 +283,13 @@ What was given up:
 
 - **Cooperative only.** Nothing interrupts a process that does not perform
   an effect.
-- **No selective receive.** `recv` takes the oldest message.
-- **No links or monitors.** `join` is the only way to learn that a process
+- **No selective receive.** `proc/recv` takes the oldest message.
+- **No links or monitors.** `proc/join` is the only way to learn that a process
   has ended.
 - **An inner scheduler waiting for I/O blocks the outer one.** Its loop
-  waits in `io-poll`, which stops the whole machine.
+  waits in `io/poll`, which stops the whole machine.
 - **A `try` between a process and the scheduler adds a hop** to every
-  `send` and `recv` made inside it, because it must pass them outward by
+  `proc/send` and `proc/recv` made inside it, because it must pass them outward by
   hand.
 
 ## Reading order

@@ -74,34 +74,43 @@ integer overflow becomes a float instead of an error.
 **Strings** are immutable UTF-8, indexed by character. Literals understand
 `\n \t \r \e \" \\`.
 
-**Builtins**
+**Names.** Every global lives in a namespace, the part of its name before
+the slash, and the Prelude gives the most used ones a short name too:
+`(map f xs)` is `(list/map f xs)`.
 
-- Numbers: `+ - * / % max min pow abs sqrt exp sin cos tan floor ceil round
-  trunc rand hex str/format-num PI`
-- Strings: `~ concat str/join str/len str/sub str/split str/split-at
-  str/splice-at str/repeat str/index-of str/last-index-of str/starts-with str/ends-with
-  str/pad-start str/pad-end uc lc`
-- Ordering: `== != < <= > >=` on two numbers, two strings or two booleans
-  (`=` is the same as `==`)
-- Equality: `eq? ne?`, structural
-- Predicates: `nil? atom? list? cons? sym? str? num? bool? literal? lambda?
-  builtin? callable? true? false? not type-of`
-- Lists: `cons car cdr cadr cddr caddr head tail list`
-- Dictionaries: `dict/get dict/put dict/del dict/has? dict/keys`. Immutable
-  maps keyed by integers, symbols or booleans; `()` is the empty one, and
-  `dict/put` gives a new dictionary that shares all but one path with the old
-- Utilities: `print` (any number of arguments, strings shown raw), `pprint`,
-  `str/repr`, `code/gensym`, `apply`, `raise`
-- Code as data: `(code/parse string)` gives the first form in a string;
-  `(code/eval datum)` evaluates data as a top-level form, so it can define and
-  redefine globals while a program runs
-- Control: `handle perform resume`
+| Namespace | What is in it |
+|---|---|
+| `math/` | arithmetic and numeric functions; `math/PI` |
+| `cmp/` | `== != < <= > >=`, `eq?`, `ne?`, `not` |
+| `type/` | `type/of` and the predicates `nil? cons? str? num?` ... |
+| `list/` | pairs, and `map grep filter foldl foldr length reverse append take skip nth find range` ... |
+| `str/` | `len sub split join concat repeat index-of starts-with pad-start uc lc repr to-sym` ... |
+| `dict/` | immutable maps: `get put del has? keys` |
+| `io/` | `print pprint now localtime`, and `sleep slurp spew read-line` inside a process |
+| `err/` | `try raise error?` |
+| `ctl/` | `handle perform resume trace apply dotimes` |
+| `code/` | `parse eval gensym` |
+| `proc/` | processes: `run spawn self parent send recv yield join kill` |
+| `sys/` | the running system: `globals value source doc alias private? argv` |
+| `test/` | `run is ok diag` (in `lib/Test.slight`) |
+| `tty/` | the terminal and widgets (in the `slight` command) |
+| `sched/` | the host half of the scheduler; internal |
 
-**Prelude** (`lib/Prelude.slight`, written in the language): `try error? inc
-dec dotimes foldl foldr length reverse append list/join sum product map grep filter
-skip take nth find member? range assoc lookup`.
+Short names exist for arithmetic and comparison, the type predicates, the
+pair and list functions, `concat`, `print`, `pprint`, `handle`, `perform`,
+`resume`, `apply`, `try` and `raise`. The process, string, dictionary and
+I/O functions are always written in full.
 
-**Tests** (`lib/Test.slight`): `run-tests`, `ok`, `is`, `diag`, producing TAP.
+`(alias new old)` makes a short name. It is another name for the same
+global, not a copy, so redefining `list/map` is seen through `map`. A
+program that defines its own `map` simply takes the short name back.
+
+`defun-` and `define-` are `defun` and `define` for names that are an
+implementation detail. They work the same; tools show them as private.
+
+`slight --browse [files]` opens a browser on all of it: namespaces, names,
+and for each name its documentation and source. The documentation of a
+definition is the comment directly above it.
 
 Differences from ts-slight worth knowing:
 
@@ -109,7 +118,7 @@ Differences from ts-slight worth knowing:
 - A closure does not see `let` bindings made after it was created.
 - `foldl` and `foldr` are ordinary functions, so they can be passed around.
 - `type-of` gives a symbol (`:num`, `:str`, `:cons`, ...), not a string.
-- `apply` is a builtin and needs no `eval`.
+- `apply` is a builtin and needs no `code/eval`.
 
 ## Control
 
@@ -168,26 +177,26 @@ control primitives.
 How it behaves:
 
 - **Scheduling is cooperative.** A process runs until it performs an
-  effect. `send`, `recv` and `yield` each give the other processes a turn,
+  effect. `proc/send`, `proc/recv` and `proc/yield` each give the other processes a turn,
   so processes that communicate share time fairly; one that loops without
   doing any of these holds everything up.
 - **State lives in the loop.** There is no mutation, so a process keeps its
   state in the arguments of its own recursion, as `counter` does.
 - **Errors.** An uncaught error ends the process. Whoever joins it has the
   error raised in turn; if nobody is waiting, the process prints the error
-  and its stack trace. An error in process 1 is raised by `run`.
+  and its stack trace. An error in process 1 is raised by `proc/run`.
 - **Results.** A finished process's result goes to whoever is joining it.
   If nobody is, its parent holds it until the parent joins or exits, so a
   result can be collected once, and only a parent can collect it late.
-- **Ending.** `run` returns when nothing is left to run. Processes still
-  waiting in `recv` are dropped if process 1 has finished; if process 1 is
-  itself stuck, `run` raises `(error deadlock pids)`.
+- **Ending.** `proc/run` returns when nothing is left to run. Processes still
+  waiting in `proc/recv` are dropped if process 1 has finished; if process 1 is
+  itself stuck, `proc/run` raises `(error deadlock pids)`.
 - **Other effects pass through.** An effect the scheduler does not know is
-  performed again outside `run`, and the answer is handed back.
-- **I/O stops only the caller.** `sleep`, `slurp`, `spew` and `io/read-line`
+  performed again outside `proc/run`, and the answer is handed back.
+- **I/O stops only the caller.** `io/sleep`, `io/slurp`, `io/spew` and `io/read-line`
   park the calling process until the host has an answer. A failure is
   raised in that process as `(error io "message")`. Killing a process that
-  is waiting cancels its request. These calls only work inside `run`.
+  is waiting cancels its request. These calls only work inside `proc/run`.
 
 The scheduler is in two parts.
 
@@ -196,8 +205,8 @@ The scheduler is in two parts.
   process table as an argument, and it is where a process's parent, joiners
   and unclaimed children are kept.
 - **`src/sched.rs`** holds the run queue and the mailboxes, and handles
-  the four effects that are performed constantly: `send`, `recv`, `yield`
-  and `self`.
+  the four effects that are performed constantly: `proc/send`, `proc/recv`, `proc/yield`
+  and `proc/self`.
 
 They meet at one call. A scheduler value is callable and is installed as
 the handler of every process. When a process performs one of the four hot
@@ -308,7 +317,7 @@ How it fits together:
   everything each time or only what changed; either way only differences
   reach the terminal.
 - **Keys are a stream.** A host thread reads the keyboard and feeds an
-  event stream; `tty/read` is an I/O request like `sleep`, so it parks only
+  event stream; `tty/read` is an I/O request like `io/sleep`, so it parks only
   the process that calls it. Unread events are kept, and killing a process
   that is waiting for a key does not lose the next one.
 - **Ctrl-c is an ordinary key**, since the terminal is in raw mode. Pressed
@@ -491,12 +500,12 @@ written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 ## Not here yet
 
 - Macros.
-- Reclaiming code. What `eval` compiles is permanent, like all code, so a
+- Reclaiming code. What `code/eval` compiles is permanent, like all code, so a
   program that evaluates fresh text forever grows.
 - Styled runs of text within a line, layout helpers, charts, scrollbars.
 - Mouse events. Sockets. Reading a file in pieces.
-- I/O outside `run`: top-level code is not a process, so it cannot `sleep`.
-- Selective receive, links and monitors, `recv` with a timeout.
+- I/O outside `proc/run`: top-level code is not a process, so it cannot `io/sleep`.
+- Selective receive, links and monitors, `proc/recv` with a timeout.
 - Small strings stored inside the cell. A one-character string currently
   costs 14 bytes.
 - Preemption. A scheduler written in the language is cooperative; preempting
@@ -504,7 +513,7 @@ written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 - Tagged effects. `perform` goes to the nearest handler, so a handler that
   only wants some effects must pass the rest on by hand, as `try` does. Each
   such handler between a process and the scheduler adds a hop to every
-  `send` and `recv`.
+  `proc/send` and `proc/recv`.
 - A generational collector. Every collection re-marks everything live, so
   a program with a great deal of long-lived data pays for it repeatedly.
 - Cloning a continuation (the explicit, pay-per-use route to multi-shot).

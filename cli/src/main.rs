@@ -8,6 +8,7 @@ fn main() {
     let mut stress = false;
     let mut prelude = true;
     let mut profile = false;
+    let mut browse = false;
     let mut files = Vec::new();
     let mut script_args = Vec::new();
     let mut rest = false;
@@ -22,6 +23,7 @@ fn main() {
             "--gc-stress" => stress = true,
             "--no-prelude" => prelude = false,
             "--profile" => profile = true,
+            "--browse" => browse = true,
             _ => files.push(arg),
         }
     }
@@ -40,7 +42,7 @@ fn main() {
     }
 
     let mut failed = false;
-    if files.is_empty() {
+    if files.is_empty() && !browse {
         let stdin = std::io::stdin();
         print!("> ");
         let _ = std::io::stdout().flush();
@@ -72,6 +74,16 @@ fn main() {
             eprintln!("{file}: {message}");
             failed = true;
             break;
+        }
+    }
+
+    // --browse: with the files loaded, open the documentation browser on them
+    if browse && !failed {
+        let result = vm.eval_named("<browse>", "(browser/run)");
+        tty::shutdown(&mut vm);
+        if let Err(message) = result {
+            eprintln!("{message}");
+            failed = true;
         }
     }
 

@@ -18,6 +18,7 @@ examples are run by the test suite.
 - [Syntax](#syntax)
 - [Values](#values)
 - [Definitions and bindings](#definitions-and-bindings)
+- [Names and namespaces](#names-and-namespaces)
 - [Functions](#functions)
 - [Conditionals](#conditionals)
 - [Lists](#lists)
@@ -30,6 +31,7 @@ examples are run by the test suite.
 - [The terminal](#the-terminal)
 - [Code as data](#code-as-data)
 - [Testing](#testing)
+- [Looking around](#looking-around)
 - [When something goes wrong](#when-something-goes-wrong)
 - [Things that may surprise you](#things-that-may-surprise-you)
 
@@ -50,6 +52,7 @@ slight                             # a prompt: one line in, one value out
 | `--profile` | count machine steps by function and print the table; slow |
 | `--gc-stress` | collect before every step; very slow, for finding collector bugs |
 | `--no-prelude` | start without the standard library and the process library |
+| `--browse` | after loading the files, open the documentation browser |
 
 Files conventionally end in `.slight`. Each top-level form is read, run to
 completion, and then the next is read.
@@ -169,6 +172,92 @@ A later `let` of the same name hides the earlier one; it does not change it.
 ```
 
 `do` runs forms in order and gives the value of the last.
+
+## Names and namespaces
+
+Every global has a namespace: the part of its name before the slash.
+`str/len` is in `str`, `list/map` in `list`, `proc/send` in `proc`. This is
+a naming convention and nothing more; there is no import and no module.
+
+| Namespace | What is in it |
+|---|---|
+| `math/` | arithmetic and numeric functions |
+| `cmp/` | comparison and equality |
+| `type/` | `type/of` and the type predicates |
+| `list/` | pairs and lists |
+| `str/` | strings |
+| `dict/` | dictionaries |
+| `io/` | printing, time, files |
+| `err/` | errors |
+| `ctl/` | effects and control |
+| `code/` | reading and evaluating code |
+| `proc/` | processes |
+| `sys/` | the running system |
+| `test/` | the test library |
+| `tty/` | the terminal |
+
+Writing `(list/map math/inc (list/list 1 2 3))` would be tiresome, so the
+standard library gives the most used names a short form:
+
+```lisp
+(map inc (list 1 2 3))                    ; => (2 3 4)
+(list/map math/inc (list/list 1 2 3))     ; => (2 3 4)
+```
+
+There are short names for arithmetic and comparison, the type predicates,
+the pair and list functions, and `concat`, `print`, `pprint`, `handle`,
+`perform`, `resume`, `apply`, `try`, `raise` and `error?`. The string,
+dictionary, process and I/O functions are always written in full. This
+guide uses the short names where they exist.
+
+**Aliases.** A short name is made with `alias`, at top level:
+
+```lisp
+(defun shape/area (w h) (* w h))
+(alias area shape/area)
+(area 3 4)                                ; => 12
+```
+
+An alias is another name for the same global, not a copy. Redefine the
+original and the alias follows:
+
+```lisp
+(defun shape/area (w h) (* w h))
+(alias area shape/area)
+(defun shape/area (w h) :redefined)
+(area 3 4)                                ; => redefined
+```
+
+Defining something under a name that is an alias takes the name back. The
+original is untouched, and code that used the short name before the
+definition keeps meaning what it meant then.
+
+```lisp
+(defun take (n) (list :my-own-take n))
+(take 3)                                  ; => (my-own-take 3)
+(list/take 1 (list :a :b))                ; => (a)
+```
+
+**Private names.** `defun-` and `define-` work exactly as `defun` and
+`define`, and record the name as private: part of how a library works, not
+something to call from outside. Nothing enforces it. Tools such as the
+browser mark private names.
+
+```lisp
+(defun- shape/check (n) (if (< n 0) (raise :negative) n))
+(defun shape/square (n) (* (shape/check n) (shape/check n)))
+(shape/square 4)                          ; => 16
+(sys/private? :shape/check)               ; => #t
+```
+
+**Documentation.** The comment directly above a definition is its
+documentation. A blank line between them breaks the connection.
+
+```lisp
+;; (shape/double n) is twice n.
+(defun shape/double (n) (* 2 n))
+(sys/doc :shape/double)                   ; => "(shape/double n) is twice n."
+```
 
 ## Functions
 
@@ -465,7 +554,7 @@ share nothing and communicate by sending each other messages.
 | `(proc/join pid)` | wait for a process to finish; gives its value |
 | `(proc/kill pid)` | end a process; a process may kill itself |
 
-Process calls only work inside `run`. Top-level code is not a process.
+Process calls only work inside `proc/run`. Top-level code is not a process.
 
 ```lisp
 (proc/run (lambda ()
@@ -508,23 +597,23 @@ or use `(proc/parent)`.
 
 How processes behave:
 
-- **Scheduling is cooperative.** A process runs until it calls `send`,
-  `recv`, `yield`, `join`, or an I/O function. A process that loops without
+- **Scheduling is cooperative.** A process runs until it calls `proc/send`,
+  `proc/recv`, `proc/yield`, `proc/join`, or an I/O function. A process that loops without
   doing any of these stops everything else.
-- **Messages arrive in order** from any one sender. `recv` takes the oldest
+- **Messages arrive in order** from any one sender. `proc/recv` takes the oldest
   message; there is no way to pick one out of the middle.
 - **Sending to a process that has finished** is not an error; the message
   is dropped.
 - **An uncaught error ends the process.** Whoever joins it has the same
-  error raised, so `try` around a `join` catches a child's failure. If
+  error raised, so `try` around a `proc/join` catches a child's failure. If
   nobody is joining, the process prints its error and stack trace.
 - **A result is held until joined.** A finished process's value goes to its
   joiners. If there are none yet, its parent holds it until the parent
   joins or itself finishes. Only a parent can join a process after it has
   ended, and only once.
-- **`run` ends when nothing can run.** Processes still waiting in `recv`
+- **`proc/run` ends when nothing can run.** Processes still waiting in `proc/recv`
   are discarded if process 1 has finished. If process 1 is itself stuck,
-  `run` raises `(error deadlock pids)`.
+  `proc/run` raises `(error deadlock pids)`.
 
 ```lisp
 (proc/run (lambda ()
@@ -539,7 +628,7 @@ How processes behave:
 written without quotes. `(pprint x)` writes one value as it would be
 written in a program.
 
-Inside `run`, these wait without stopping other processes:
+Inside `proc/run`, these wait without stopping other processes:
 
 | Call | Meaning |
 |---|---|
@@ -683,15 +772,17 @@ globals.
 (twice 21)                           ; => 42
 ```
 
-Redefining a function with `eval` while a program runs changes what later
-calls do. Code made by `eval` is never reclaimed, so do not evaluate fresh
+Redefining a function with `code/eval` while a program runs changes what later
+calls do. Code made by `code/eval` is never reclaimed, so do not evaluate fresh
 text in an endless loop.
 
 `(code/gensym)` gives a symbol that is different from every other.
 
 ## Testing
 
-`lib/Test.slight` is a small test library that prints TAP.
+`lib/Test.slight` is a small test library that prints TAP. Its functions
+are `test/run`, `test/is`, `test/ok` and `test/diag`, with the short names
+used below.
 
 ```
 (run-tests (list
@@ -713,6 +804,63 @@ ok 2 - ordering
 - `(ok value name)` passes if the value is true.
 - `(diag text)` prints a comment.
 - `run-tests` gives `#true` if everything passed.
+
+## Looking around
+
+`slight --browse [file ...]` loads the files and opens a browser on
+everything that is defined.
+
+```
+┌Namespaces──────┐┌Names───────────────────────┐┌About──────────────────────────┐
+│ctl             ││  cos                       ││math/inc                       │
+│dict            ││  dec                       ││                               │
+│err             ││  exp                       ││a function                     │
+│io              ││  floor                     ││defined in Prelude, line 12    │
+│list            ││  hex                       ││also called inc                │
+│math            ││  inc                       ││                               │
+└────────────────┘└────────────────────────────┘└───────────────────────────────┘
+┌Source─────────────────────────────────────────────────────────────────────────┐
+│;; (math/inc n) is n + 1.                                                      │
+│(defun math/inc (n) (math/+ n 1))                                              │
+│                                                                               │
+└───────────────────────────────────────────────────────────────────────────────┘
+```
+
+The left pane lists namespaces and the middle one the names in the chosen
+namespace, private ones with a dash. Names without a namespace are under
+`(top)`. The bottom pane shows the definition as it is in its file, with
+the comment above it; a builtin shows its usage and a description instead.
+
+| Key | |
+|---|---|
+| left, right, tab | move between panes |
+| up, down | choose; in the source pane, scroll |
+| page-up, page-down | scroll the source |
+| q | quit |
+
+The browser is written in Slight (`cli/lib/Browser.slight`) on the
+functions below, which any program can use.
+
+| Call | Gives |
+|---|---|
+| `(sys/globals)` | every defined name, as a sorted list of symbols |
+| `(sys/value name)` | the value of a global |
+| `(sys/source name)` | `(file line text)` of its definition, or `()` |
+| `(sys/doc name)` | its documentation, or `()` |
+| `(sys/alias name)` | what it is an alias of, or `()` |
+| `(sys/private? name)` | whether it was defined as private |
+
+```lisp
+(defun twice (x) (* 2 x))
+(cadr (sys/source :twice))                ; => 1
+(caddr (sys/source :twice))               ; => "(defun twice (x) (* 2 x))"
+(sys/alias :map)                          ; => list/map
+(sys/doc :str/len)                        ; => "(str/len s)\n\nThe number of characters in a string."
+(sys/source :str/len)                     ; => ()
+```
+
+`(str/to-sym "name")` makes a symbol from a string, and `(concat :name)`
+the reverse.
 
 ## When something goes wrong
 
@@ -745,6 +893,8 @@ took. `--profile` shows which functions the machine's steps were spent in.
 
 - **Arithmetic takes two arguments.** `(+ 1 2 3)` is an error; write
   `(+ 1 (+ 2 3))` or `(sum (list 1 2 3))`.
+- **Process, string, dictionary and I/O functions have no short names.**
+  It is `proc/send` and `str/len`, never `send` or `len`.
 - **`let` at top level does not last.** It binds for the rest of its own
   form only. Use `define` for something later forms need.
 - **A closure does not see later bindings.** It captures the names that
@@ -754,7 +904,7 @@ took. `--profile` shows which functions the machine's steps were spent in.
 - **Local functions cannot call each other in a circle.** Each sees only
   what was bound before it. Make them top-level functions if they must.
 - **`(proc/self)` inside `fork` is the child.**
-- **Process and I/O calls need `run`.** `(io/sleep 100)` at top level is an
+- **Process and I/O calls need `proc/run`.** `(io/sleep 100)` at top level is an
   unhandled effect.
 - **`0` and `""` are true.** Only `#false` and `()` are false.
 - **`filter` removes** what matches; `grep` keeps it.
@@ -763,5 +913,5 @@ took. `--profile` shows which functions the machine's steps were spent in.
 - **A `:name` inside a quoted list is still `(quote name)`.** Write plain
   symbols there: `'(fg red)`, not `'(:fg :red)`.
 - **A handler that swallows every effect breaks processes inside it.** It
-  would intercept `send` and `recv` as well. Pass on what you do not
+  would intercept `proc/send` and `proc/recv` as well. Pass on what you do not
   handle, as `try` does.

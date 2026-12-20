@@ -115,7 +115,7 @@ Everything else in the language is rewritten into those:
 | `(cond (test body ...) ...)` | nested `IF`s |
 | `(case x (v body ...) ...)` | `LET` the subject, then `IF`s on `(eq? subject v)` |
 | `(and a b)`, `(or a b)` | `LET a`, then `IF` on it |
-| `(fork body ...)` | `(spawn (LAMBDA ...))` |
+| `(fork body ...)` | `(proc/spawn (LAMBDA ...))` |
 | `(defun f ...)` inside a body | `LET` of a named `LAMBDA` |
 | `(do a (let x v) b c)` | `(DO a (LET v (DO b c)))` |
 
@@ -320,11 +320,11 @@ the function owning the code being evaluated.
 
 **Builtins** receive the machine, not just their arguments. Most compute a
 value; some change the machine's state and return nothing, which is how
-`handle`, `perform`, `resume`, `apply` and `eval` are ordinary first-class
+`handle`, `perform`, `resume`, `apply` and `code/eval` are ordinary first-class
 values and not special forms.
 
-**I/O is a completion queue.** `io-submit` starts an operation and returns
-a ticket; `io-poll` returns the next finished ticket with its result.
+**I/O is a completion queue.** `io/submit` starts an operation and returns
+a ticket; `io/poll` returns the next finished ticket with its result.
 Timers sit in a heap and are fired by the poll. File and standard-input
 reads run on a small pool of worker threads, since a file cannot be polled
 for readiness. Workers hand back plain Rust data, and only the interpreter
@@ -373,7 +373,7 @@ Figures from a release build on x86-64 Linux:
   to trust. Every collection re-marks everything live, so a program with a
   great deal of long-lived data pays for it repeatedly.
 - **Permanent code.** The collector skips it entirely, but anything made by
-  `eval` is never reclaimed.
+  `code/eval` is never reclaimed.
 
 ## Reading order
 

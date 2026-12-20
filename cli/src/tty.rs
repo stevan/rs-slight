@@ -29,6 +29,8 @@ use slight::machine::Step;
 use slight::{Vm, Word};
 
 const LIBRARY: &str = include_str!("../lib/Tty.slight");
+/// The documentation browser: `(browser/run)`.
+pub const BROWSER: &str = include_str!("../lib/Browser.slight");
 
 /// Set while the real terminal is in raw mode, so a panic can restore it.
 static RAW: AtomicBool = AtomicBool::new(false);
@@ -72,6 +74,7 @@ pub fn install(vm: &mut Vm, mode: Mode) {
     vm.add_builtin("tty/flush", Some(0), flush, "(tty/flush)", "Show what has been drawn. Only the cells that changed since the last flush are written to the terminal.");
     vm.add_builtin("tty/widget", Some(5), crate::widgets::widget, "(tty/widget col row width height description)", "Draw a widget into a rectangle of the buffer, and give the rectangle left inside its border as (col row width height). A description is a kind and options, such as (list (items (\"a\" \"b\")) (selected 0) (block (title \"T\"))). Kinds: block paragraph list table gauge sparkline tabs.");
     vm.eval_named("Tty", LIBRARY).expect("the terminal library loads");
+    vm.eval_named("Browser", BROWSER).expect("the browser loads");
 }
 
 /// Put the real terminal back as it was. Safe to call at any time.

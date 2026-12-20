@@ -1,0 +1,177 @@
+//! The documentation browser, driven by scripted keys on an in-memory screen.
+
+use slight::io::Done;
+use slight::Vm;
+use slight_cli::tty::{self, Mode};
+
+const PROGRAM: &str = r#"
+;; (area w h) is the area of a rectangle.
+;; Both sides are in the same unit.
+(defun area (w h)
+    (* w h))
+
+(defun- shape/secret (x) x)
+
+;; (shape/square n) is the area of a square of side n.
+(defun shape/square (n) (area n n))
+
+(define shape/unit 1)
+"#;
+
+/// Load PROGRAM, open the browser, press the keys, and give the screen as
+/// it was before the final q.
+fn browse(cols: u16, rows: u16, keys: &[&str]) -> Vec<String> {
+    let mut vm = Vm::with_prelude();
+    vm.out = Box::new(std::io::sink());
+    tty::install(&mut vm, Mode::Test(cols, rows));
+    vm.eval_named("shapes.slight", PROGRAM).unwrap();
+    let keyboard = tty::events(&mut vm);
+    for key in keys {
+        keyboard.send(tty::key(key, false, &[]));
+    }
+    // an ignored key, so the last frame drawn is the one we want
+    keyboard.send(Done::List(vec![Done::Symbol("key".into()), Done::Symbol("f12".into())]));
+    keyboard.send(tty::key("q", true, &[]));
+    // keep the screen open after the browser returns, to read it
+    let source = tty::BROWSER.replace("(tty/with (lambda ()", "((lambda (thunk) (tty/open) (thunk)) (lambda ()");
+    vm.eval_named("Browser", &source).unwrap();
+    let value = vm.eval_named("t", "(browser/run)").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(vm.show(value), "done");
+    tty::test_screen(&mut vm)
+}
+
+fn text(screen: &[String]) -> String {
+    screen.join("\n")
+}
+
+/// Keys that move the namespace selection down to `name`, then into Names.
+fn to_namespace(screen: &[String], name: &str) -> Vec<&'static str> {
+    let row = screen.iter().position(|line| line.starts_with(&format!("│{name} "))).expect("namespace is listed");
+    let mut keys = vec!["down"; row - 1];
+    keys.push("right");
+    keys
+}
+
+#[test]
+fn opens_on_the_top_level_names() {
+    let screen = browse(100, 30, &[]);
+    assert!(screen[0].starts_with("┌Namespaces"), "{screen:#?}");
+    assert!(screen[1].starts_with("│(top)"), "{screen:#?}");
+    let all = text(&screen);
+    // those that fit in the pane; the rest scroll into view
+    for namespace in ["browser", "cmp", "code", "ctl", "dict", "err", "io", "list"] {
+        assert!(all.contains(&format!("│{namespace} ")), "no {namespace} in\n{all}");
+    }
+}
+
+#[test]
+fn shows_a_function_with_its_comment_and_source() {
+    let first = browse(100, 40, &[]);
+    let mut keys = to_namespace(&first, "shape");
+    keys.push("down"); // past "- secret" to "square"
+    let screen = browse(100, 40, &keys);
+    let all = text(&screen);
+    assert!(all.contains("- secret"), "private names are marked\n{all}");
+    assert!(all.contains("shape/square"), "{all}");
+    assert!(all.contains("a function"), "{all}");
+    assert!(all.contains("defined in shapes.slight, line 10"), "{all}");
+    assert!(all.contains(";; (shape/square n) is the area of a square of side n."), "{all}");
+    assert!(all.contains("(defun shape/square (n) (area n n))"), "{all}");
+}
+
+#[test]
+fn shows_private_names_and_values() {
+    let first = browse(100, 40, &[]);
+    let keys = to_namespace(&first, "shape");
+    let all = text(&browse(100, 40, &keys));
+    assert!(all.contains("a function, private"), "{all}");
+    assert!(all.contains("(defun- shape/secret (x) x)"), "{all}");
+
+    let mut keys = to_namespace(&first, "shape");
+    keys.extend(["down", "down"]);
+    let all = text(&browse(100, 40, &keys));
+    assert!(all.contains("a value: num"), "{all}");
+    assert!(all.contains("(define shape/unit 1)"), "{all}");
+}
+
+#[test]
+fn shows_a_builtin_by_its_usage_and_description() {
+    let first = browse(100, 40, &[]);
+    let keys = to_namespace(&first, "dict");
+    let all = text(&browse(100, 40, &keys));
+    assert!(all.contains("dict/del"), "{all}");
+    assert!(all.contains("a builtin function"), "{all}");
+    assert!(all.contains("built into the interpreter"), "{all}");
+    assert!(all.contains("(dict/del dict key)"), "{all}");
+    assert!(all.contains("A dictionary like dict but without key."), "{all}");
+}
+
+#[test]
+fn an_alias_shows_what_it_stands_for() {
+    // (top) is first; its names are sorted, so find "map" by walking down
+    let mut vm = Vm::with_prelude();
+    tty::install(&mut vm, Mode::Test(10, 10));
+    let v = vm
+        .eval_str(
+            "(defun count-before (target names n) (if (eq? (car names) target) n (count-before target (cdr names) (inc n))))
+             (count-before :map (grep (lambda (n) (<= (str/index-of (str/concat n) \"/\") 0)) (sys/globals)) 0)",
+        )
+        .unwrap();
+    let downs: usize = vm.show(v).parse().unwrap();
+    let mut keys = vec!["right"];
+    keys.extend(std::iter::repeat_n("down", downs));
+    let all = text(&browse(100, 40, &keys));
+    assert!(all.contains("an alias of list/map"), "{all}");
+    assert!(all.contains("defined in Prelude"), "{all}");
+    assert!(all.contains(";; (list/map f lst) is the list of (f x) for each item."), "{all}");
+    assert!(all.contains("(defun list/map (f lst)"), "{all}");
+}
+
+#[test]
+fn a_users_own_top_level_function_is_under_top() {
+    // names sort by character code, so symbols and capitals come first;
+    // walk down to it
+    let mut vm = Vm::with_prelude();
+    tty::install(&mut vm, Mode::Test(10, 10));
+    vm.eval_named("shapes.slight", PROGRAM).unwrap();
+    let v = vm
+        .eval_str(
+            "(defun count-before (target names n) (if (eq? (car names) target) n (count-before target (cdr names) (inc n))))
+             (count-before :area (grep (lambda (n) (<= (str/index-of (str/concat n) \"/\") 0)) (sys/globals)) 0)",
+        )
+        .unwrap();
+    let downs: usize = vm.show(v).parse().unwrap();
+    let mut keys = vec!["right"];
+    keys.extend(std::iter::repeat_n("down", downs));
+    let all = text(&browse(100, 40, &keys));
+    assert!(all.contains("  area"), "{all}");
+    assert!(all.contains(";; (area w h) is the area of a rectangle."), "{all}");
+    assert!(all.contains(";; Both sides are in the same unit."), "{all}");
+    assert!(all.contains("defined in shapes.slight, line 4"), "{all}");
+}
+
+#[test]
+fn the_source_scrolls() {
+    let first = browse(100, 16, &[]);
+    let keys = to_namespace(&first, "browser");
+    // browser/about is long; scroll it from the Names pane with page-down
+    let mut scrolled = keys.clone();
+    scrolled.push("page-down");
+    let before = text(&browse(100, 16, &keys));
+    let after = text(&browse(100, 16, &scrolled));
+    assert_ne!(before, after);
+    assert!(before.contains(";; The lines of the About pane."), "{before}");
+    assert!(!after.contains(";; The lines of the About pane."), "{after}");
+}
+
+#[test]
+fn survives_a_small_screen_and_running_off_either_end() {
+    let keys: Vec<&str> = std::iter::repeat_n("up", 5)
+        .chain(std::iter::repeat_n("down", 60))
+        .chain(["right", "right", "right", "left", "tab", "tab", "tab"])
+        .chain(std::iter::repeat_n("down", 400))
+        .chain(std::iter::repeat_n("page-up", 3))
+        .collect();
+    browse(30, 8, &keys);
+    browse(100, 30, &keys);
+}

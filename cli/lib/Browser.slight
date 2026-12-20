@@ -1,0 +1,240 @@
+;; A browser for whatever is loaded, after the Smalltalk one.
+;;
+;;   slight --browse [file ...]
+;;
+;;   ┌Namespaces┐┌Names─────┐┌About──────────────┐
+;;   │          ││          ││ what it is, where │
+;;   │          ││          ││ it is defined,    │
+;;   │          ││          ││ its other names   │
+;;   └──────────┘└──────────┘└───────────────────┘
+;;   ┌Source─────────────────────────────────────┐
+;;   │ ;; the comment above the definition       │
+;;   │ (defun ...)                               │
+;;   └───────────────────────────────────────────┘
+;;
+;;   left, right, tab    move between the panes
+;;   up, down            choose; in the source pane, scroll
+;;   page-up, page-down  scroll the source from anywhere
+;;   q                   quit
+;;
+;; A namespace is the part of a name before its first slash. Names with no
+;; slash are gathered under (top). Private names, those made with defun-
+;; or define-, are marked with a dash.
+;;
+;; Everything shown comes from the sys/ functions, so the browser describes
+;; the running system: load a file and its definitions appear.
+
+;; -----------------------------------------------------------------------------
+;; The index: a list of (namespace . names), each name a symbol.
+;; -----------------------------------------------------------------------------
+
+;; Where the namespace of a name ends: the position of its first slash, or
+;; 0 if it has no namespace. A leading slash, as in the name "/", is not one.
+(defun- browser/split (text)
+    (max 0 (str/index-of text "/")))
+
+(defun- browser/namespace (name)
+    (let text (str/concat name))
+    (str/sub text 0 (browser/split text)))
+
+;; A name as the Names pane shows it: without its namespace, and with a
+;; dash in front if it is private.
+(defun- browser/label (name)
+    (let text (str/concat name))
+    (let at   (browser/split text))
+    (str/concat
+        (if (sys/private? name) "- " "  ")
+        (if (== at 0) text (str/sub text (inc at) (str/len text)))))
+
+;; Gather sorted names into groups. `groups` is built back to front, as is
+;; each group's list of names.
+(defun- browser/group (names groups)
+    (cond
+        ((nil? names) groups)
+        ((and (cons? groups) (== (car (car groups)) (browser/namespace (car names))))
+            (browser/group (cdr names)
+                (cons (cons (car (car groups)) (cons (car names) (cdr (car groups))))
+                      (cdr groups))))
+        (#true
+            (browser/group (cdr names)
+                (cons (list (browser/namespace (car names)) (car names)) groups)))))
+
+(defun- browser/index ()
+    (let names  (sys/globals))
+    (let bare   (grep (lambda (n) (== (browser/namespace n) "")) names))
+    (let spaced (filter (lambda (n) (== (browser/namespace n) "")) names))
+    (let groups (reverse (browser/group spaced ())))
+    (cons (cons "(top)" bare)
+          (map (lambda (g) (cons (car g) (reverse (cdr g)))) groups)))
+
+;; -----------------------------------------------------------------------------
+;; What the panes say about one name
+;; -----------------------------------------------------------------------------
+
+;; The aliases of `real`, leaving out `shown`, the one being looked at.
+(defun- browser/also-known-as (real shown)
+    (grep (lambda (other) (and (eq? (sys/alias other) real) (ne? other shown)))
+          (sys/globals)))
+
+(defun- browser/kind (name)
+    (let value (sys/value name))
+    (cond
+        ((builtin? value) "a builtin function")
+        ((lambda? value)  "a function")
+        (#true            (str/concat "a value: " (type-of value)))))
+
+;; The lines of the About pane.
+(defun- browser/about (name)
+    (let target (sys/alias name))
+    (let real   (if (nil? target) name target))
+    (let source (sys/source real))
+    (let others (browser/also-known-as real name))
+    (append
+        (list
+            (str/concat name)
+            ""
+            (str/concat (browser/kind real) (if (sys/private? real) ", private" ""))
+            (if (nil? source)
+                "built into the interpreter"
+                (str/concat "defined in " (car source) ", line " (cadr source))))
+        (append
+            (if (nil? target) () (list (str/concat "an alias of " target)))
+            (if (nil? others) () (list (str/concat "also called " (str/join ", " others)))))))
+
+;; The text of the Source pane: the definition as it is in its file, with
+;; the comment above it. A builtin has no source, so its usage and
+;; description stand in. An alias shows what it is an alias of.
+(defun- browser/source (name)
+    (let target (sys/alias name))
+    (let real   (if (nil? target) name target))
+    (let source (sys/source real))
+    (let doc    (sys/doc real))
+    (cond
+        ((nil? source) (if (nil? doc) "" doc))
+        ((nil? doc)    (caddr source))
+        (#true
+            (str/concat
+                (str/join "\n" (map (lambda (line) (str/concat ";; " line)) (str/split doc "\n")))
+                "\n"
+                (caddr source)))))
+
+;; Whether the Source pane is showing prose, which should be wrapped, and
+;; not code, which should not.
+(defun- browser/prose? (name)
+    (let target (sys/alias name))
+    (nil? (sys/source (if (nil? target) name target))))
+
+;; -----------------------------------------------------------------------------
+;; State: a dictionary.
+;;
+;;   index    the index above
+;;   ns       which namespace is chosen
+;;   name     which name within it
+;;   scroll   how far the source is scrolled
+;;   focus    0 namespaces, 1 names, 2 source
+;;   size     (cols rows)
+;; -----------------------------------------------------------------------------
+
+(defun- browser/names (st)
+    (cdr (nth (dict/get st :ns 0) (dict/get st :index ()))))
+
+(defun- browser/chosen (st)
+    (nth (dict/get st :name 0) (browser/names st)))
+
+(defun- browser/clamp (n low high) (max low (min n high)))
+
+;; Move the selection in the focused pane by `by`.
+(defun- browser/move (st by)
+    (let focus (dict/get st :focus 0))
+    (cond
+        ((== focus 0)
+            (let last (dec (length (dict/get st :index ()))))
+            (dict/put (dict/put (dict/put st
+                :ns (browser/clamp (+ (dict/get st :ns 0) by) 0 last))
+                :name 0)
+                :scroll 0))
+        ((== focus 1)
+            (let last (dec (length (browser/names st))))
+            (dict/put (dict/put st
+                :name (browser/clamp (+ (dict/get st :name 0) by) 0 last))
+                :scroll 0))
+        (#true (browser/scroll st by))))
+
+(defun- browser/scroll (st by)
+    (dict/put st :scroll (max 0 (+ (dict/get st :scroll 0) by))))
+
+(defun- browser/focus (st by)
+    (dict/put st :focus (browser/clamp (+ (dict/get st :focus 0) by) 0 2)))
+
+;; -----------------------------------------------------------------------------
+;; Drawing
+;; -----------------------------------------------------------------------------
+
+;; A pane's border: bright where the keys are going.
+(defun- browser/frame (title focused)
+    (list :block
+        (list :title title)
+        (list :border-style (if focused '(bold (fg cyan)) '(dim)))
+        (list :title-style  (if focused '(bold) '()))))
+
+(defun- browser/draw (st)
+    (let cols   (car (dict/get st :size ())))
+    (let rows   (cadr (dict/get st :size ())))
+    (let focus  (dict/get st :focus 0))
+    (let top    (max 6 (trunc (/ (* (dec rows) 2) 5))))
+    (let left   (min 18 (trunc (/ cols 4))))
+    (let middle (min 30 (trunc (/ cols 3))))
+    (let name   (browser/chosen st))
+    (tty/clear)
+    (tty/widget 0 0 left top
+        (list :list
+            (list :items (map car (dict/get st :index ())))
+            (list :selected (dict/get st :ns 0))
+            (browser/frame "Namespaces" (== focus 0))))
+    (tty/widget left 0 middle top
+        (list :list
+            (list :items (map browser/label (browser/names st)))
+            (list :selected (dict/get st :name 0))
+            (browser/frame "Names" (== focus 1))))
+    (tty/widget (+ left middle) 0 (- cols (+ left middle)) top
+        (list :paragraph
+            (list :text (if (nil? name) () (browser/about name)))
+            (list :wrap #true)
+            (browser/frame "About" #false)))
+    (tty/widget 0 top cols (- (dec rows) top)
+        (list :paragraph
+            (list :text (if (nil? name) "" (browser/source name)))
+            (list :wrap (and (not (nil? name)) (browser/prose? name)))
+            (list :scroll (dict/get st :scroll 0))
+            (browser/frame "Source" (== focus 2))))
+    (tty/put 1 (dec rows) "arrows and tab move   page-up page-down scroll   q quits" '(dim))
+    (tty/flush))
+
+;; -----------------------------------------------------------------------------
+;; The loop
+;; -----------------------------------------------------------------------------
+
+(defun- browser/loop (st)
+    (browser/draw st)
+    (let event (tty/read))
+    (let page  (max 1 (- (cadr (dict/get st :size ())) 12)))
+    (cond
+        ((eq? (car event) :resize)   (browser/loop (dict/put st :size (cdr event))))
+        ((eq? event '(key "q"))      :done)
+        ((eq? event '(key up))       (browser/loop (browser/move st -1)))
+        ((eq? event '(key down))     (browser/loop (browser/move st 1)))
+        ((eq? event '(key left))     (browser/loop (browser/focus st -1)))
+        ((eq? event '(key right))    (browser/loop (browser/focus st 1)))
+        ((eq? event '(key tab))
+            (browser/loop (dict/put st :focus (% (inc (dict/get st :focus 0)) 3))))
+        ((eq? event '(key page-up))  (browser/loop (browser/scroll st (- 0 page))))
+        ((eq? event '(key page-down)) (browser/loop (browser/scroll st page)))
+        (#true                       (browser/loop st))))
+
+;; (browser/run) opens the browser on everything that is loaded, and gives
+;; the symbol done when it is closed.
+(defun browser/run ()
+    (proc/run (lambda ()
+        (tty/with (lambda ()
+            (browser/loop
+                (dict/put (dict/put (dict/put () :index (browser/index)) :size (tty/size)) :focus 0)))))))
