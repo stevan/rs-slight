@@ -22,11 +22,11 @@
     (cmp/== $failed 0))
 
 (defun- test/runner ($passed $failed tests)
-    (if (type/nil? tests)
-        (test/done $passed $failed)
-        (do
-            (let result ((list/car tests) $passed $failed))
-            (test/runner (list/car result) (list/cadr result) (list/cdr tests)))))
+    (match tests
+        (()              (test/done $passed $failed))
+        ((test ...rest)
+            (match (test $passed $failed)
+                ((passed failed)  (test/runner passed failed rest))))))
 
 ;; (test/run tests) runs a list of tests, printing TAP. Gives #true when
 ;; every one passed.
