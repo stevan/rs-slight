@@ -26,8 +26,9 @@
         ((nil? split)                (list ""))
         ((str/ends-with text "\n")   (take (dec (length split)) split))
         (#true                       split)))
-    (dict/with () :above () :line (car lines) :below (cdr lines)
-                  :row 0 :col 0 :top 0 :edits 0))
+    (match lines ((first ...rest)
+        (dict/with () :above () :line first :below rest
+                      :row 0 :col 0 :top 0 :edits 0))))
 
 ;; (edit/lines ed) is the text as a list of lines.
 (defun edit/lines (ed)
@@ -55,16 +56,17 @@
     (let below (dict/get ed :below ()))
     (let line  (dict/get ed :line ""))
     (let row   (dict/get ed :row 0))
-    (cond
-        ((and (> n 0) (not (nil? below)))
-            (edit/travel
-                (dict/with ed :above (cons line above) :line (car below) :below (cdr below) :row (inc row))
-                (dec n)))
-        ((and (< n 0) (not (nil? above)))
-            (edit/travel
-                (dict/with ed :above (cdr above) :line (car above) :below (cons line below) :row (dec row))
-                (inc n)))
-        (#true ed)))
+    ;; the lines to move through, by which way we are going
+    (match (cond ((> n 0) below) ((< n 0) above) (#true ()))
+        (() ed)
+        ((next ...rest)
+            (if (> n 0)
+                (edit/travel
+                    (dict/with ed :above (cons line above) :line next :below rest :row (inc row))
+                    (dec n))
+                (edit/travel
+                    (dict/with ed :above rest :line next :below (cons line below) :row (dec row))
+                    (inc n))))))
 
 ;; Scroll just far enough that the cursor's line is among `rows` showing.
 (defun- edit/reveal (ed rows)
@@ -91,31 +93,24 @@
 ;;   arrows, home, end                move
 ;;   page-up, page-down               move by a screenful
 (defun edit/key (ed event rows)
-    (let key   (cadr event))
     (let line  (dict/get ed :line ""))
     (let above (dict/get ed :above ()))
     (let below (dict/get ed :below ()))
     (let row   (dict/get ed :row 0))
     (let at    (min (dict/get ed :col 0) (str/len line)))
     (defun moved (n) (edit/reveal (edit/travel ed n) rows))
-    (cond
-        ((ne? (car event) :key) ed)
-        ;; a modified character is a command for the program, not text
-        ((str? key)
-            (if (nil? (cddr event))
-                (edit/changed ed :line (str/splice-at line at key) :col (inc at))
-                ed))
-        ((eq? key :up)        (moved -1))
-        ((eq? key :down)      (moved 1))
-        ((eq? key :page-up)   (moved (- 0 rows)))
-        ((eq? key :page-down) (moved rows))
-        ((eq? key :left)      (dict/put ed :col (max 0 (dec at))))
-        ((eq? key :right)     (dict/put ed :col (min (str/len line) (inc at))))
-        ((eq? key :home)      (dict/put ed :col 0))
-        ((eq? key :end)       (dict/put ed :col (str/len line)))
-        ((eq? key :tab)
+    (match event
+        ((:key :up ..._)         (moved -1))
+        ((:key :down ..._)       (moved 1))
+        ((:key :page-up ..._)    (moved (- 0 rows)))
+        ((:key :page-down ..._)  (moved rows))
+        ((:key :left ..._)       (dict/put ed :col (max 0 (dec at))))
+        ((:key :right ..._)      (dict/put ed :col (min (str/len line) (inc at))))
+        ((:key :home ..._)       (dict/put ed :col 0))
+        ((:key :end ..._)        (dict/put ed :col (str/len line)))
+        ((:key :tab ..._)
             (edit/changed ed :line (str/splice-at line at "    ") :col (+ at 4)))
-        ((eq? key :enter)
+        ((:key :enter ..._)
             (edit/reveal
                 (edit/changed ed
                     :above (cons (str/sub line 0 at) above)
@@ -123,41 +118,52 @@
                     :row   (inc row)
                     :col   0)
                 rows))
-        ((eq? key :backspace)
-            (cond
-                ((> at 0)     (edit/changed ed :line (str/splice-at line at ()) :col (dec at)))
-                ((nil? above) (dict/put ed :col 0))
-                ;; at the start of a line: join it to the one above
-                (#true
-                    (edit/reveal
-                        (edit/changed ed
-                            :above (cdr above)
-                            :line  (~ (car above) line)
-                            :row   (dec row)
-                            :col   (str/len (car above)))
-                        rows))))
-        ((eq? key :delete)
-            (cond
-                ((< at (str/len line)) (edit/changed ed :line (str/splice-at line (inc at) ()) :col at))
-                ((nil? below)          (dict/put ed :col at))
-                ;; at the end of a line: join the one below to it
-                (#true (edit/changed ed :line (~ line (car below)) :below (cdr below) :col at))))
-        (#true ed)))
+        ((:key :backspace ..._)
+            (if (> at 0)
+                (edit/changed ed :line (str/splice-at line at ()) :col (dec at))
+                (match above
+                    (() (dict/put ed :col 0))
+                    ;; at the start of a line: join it to the one above
+                    ((before ...rest)
+                        (edit/reveal
+                            (edit/changed ed
+                                :above rest
+                                :line  (~ before line)
+                                :row   (dec row)
+                                :col   (str/len before))
+                            rows)))))
+        ((:key :delete ..._)
+            (if (< at (str/len line))
+                (edit/changed ed :line (str/splice-at line (inc at) ()) :col at)
+                (match below
+                    (() (dict/put ed :col at))
+                    ;; at the end of a line: join the one below to it
+                    ((after ...rest) (edit/changed ed :line (~ line after) :below rest :col at)))))
+        ;; a character with nothing held down. A modified one is a command
+        ;; for the program, not text.
+        ((:key key)
+            (if (str? key)
+                (edit/changed ed :line (str/splice-at line at key) :col (inc at))
+                ed))
+        (_ ed)))
 
 ;; The n nearest lines above, back in reading order, followed by `rest`.
 (defun- edit/nearest (n above rest)
-    (if (or (== n 0) (nil? above)) rest
-        (edit/nearest (dec n) (cdr above) (cons (car above) rest))))
+    (match above
+        (()                 rest)
+        ((line ...further)  (if (== n 0) rest (edit/nearest (dec n) further (cons line rest))))))
 
 (defun- edit/draw-lines (lines number row rows shift cols gutter)
     (when (< row rows)
-        (if (nil? lines)
-            (when (> gutter 0) (tty/put 0 row "~" '(dim)))
-            (do
+        (match lines
+            (()
+                (when (> gutter 0) (tty/put 0 row "~" '(dim)))
+                (edit/draw-lines () (inc number) (inc row) rows shift cols gutter))
+            ((line ...rest)
                 (when (> gutter 0)
                     (tty/put 0 row (str/format-num number (- gutter 2)) '(dim)))
-                (tty/put gutter row (str/sub (car lines) shift (+ shift cols)))))
-        (edit/draw-lines (if (nil? lines) () (cdr lines)) (inc number) (inc row) rows shift cols gutter)))
+                (tty/put gutter row (str/sub line shift (+ shift cols)))
+                (edit/draw-lines rest (inc number) (inc row) rows shift cols gutter)))))
 
 ;; (edit/draw ed rect focused gutter) draws the text into a rectangle.
 ;; gutter is the width of a margin for line numbers, or 0 for none; with a
@@ -165,17 +171,17 @@
 ;; line slides left to keep the cursor in view. With focused true, the
 ;; screen's cursor is put where typing goes.
 (defun edit/draw (ed rect focused gutter)
-    (let rows  (car (cdr (cddr rect))))
-    (let cols  (max 1 (- (caddr rect) gutter)))
-    (let row   (dict/get ed :row 0))
-    (let top   (dict/get ed :top 0))
-    (let line  (dict/get ed :line ""))
-    (let at    (min (dict/get ed :col 0) (str/len line)))
-    (let shift (max 0 (inc (- at cols))))
-    (ui/within rect (lambda ()
-        (tty/clear)
-        (edit/draw-lines
-            (edit/nearest (- row top) (dict/get ed :above ()) (cons line (dict/get ed :below ())))
-            (inc top) 0 rows shift cols gutter)
-        (when focused
-            (tty/cursor (+ gutter (- at shift)) (- row top))))))
+    (match rect ((_ _ width rows)
+        (let cols  (max 1 (- width gutter)))
+        (let row   (dict/get ed :row 0))
+        (let top   (dict/get ed :top 0))
+        (let line  (dict/get ed :line ""))
+        (let at    (min (dict/get ed :col 0) (str/len line)))
+        (let shift (max 0 (inc (- at cols))))
+        (ui/within rect (lambda ()
+            (tty/clear)
+            (edit/draw-lines
+                (edit/nearest (- row top) (dict/get ed :above ()) (cons line (dict/get ed :below ())))
+                (inc top) 0 rows shift cols gutter)
+            (when focused
+                (tty/cursor (+ gutter (- at shift)) (- row top))))))))
