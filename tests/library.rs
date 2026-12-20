@@ -173,8 +173,9 @@ fn monitors_with_nobody_to_tell_are_forgotten() {
 fn joining_several_leaves_nothing_behind() {
     // 5,000 rounds of four children joined together. Their results must be
     // taken, as proc/join takes one, or the parent would hold them all.
-    // Those not waited for are the caller's to deal with: killing one
-    // leaves (error killed pid) held for its parent, so they are detached.
+    // Those not waited for are killed, which for a parent keeps nothing,
+    // and detached, since one that had already finished cannot be killed
+    // and its result would be held.
     for join in ["(proc/join-all kids)", "(proc/join-any kids)", "(proc/join-race kids)"] {
         let mut vm = Vm::with_prelude();
         let v = vm
@@ -251,4 +252,19 @@ fn strings_survive_compaction() {
         )
         .unwrap();
     assert_eq!(vm.show(v), "\"keep-1 keep-2 keep-3 keep-4 keep-5 keep-6\"");
+}
+
+#[test]
+fn children_killed_by_their_parent_leave_nothing_behind() {
+    // 20,000 children, each killed by its parent while it waits. The
+    // parent keeps no (error killed pid) for any of them.
+    let mut vm = Vm::with_prelude();
+    let v = vm
+        .eval_str(
+            "(defun churn (n) (when (> n 0) (let p (fork (proc/recv))) (proc/yield) (proc/kill p) (churn (dec n))))
+             (proc/run (lambda () (churn 20000) :done))",
+        )
+        .unwrap();
+    assert_eq!(vm.show(v), "done");
+    assert!(vm.heap.capacity() < 8192, "heap grew to {} cells", vm.heap.capacity());
 }

@@ -107,7 +107,7 @@ confirm before building much:
 
 ## Things to know before changing anything
 
-- **Run `cargo test --workspace` before and after.** 139 tests pass. The
+- **Run `cargo test --workspace` before and after.** 140 tests pass. The
   core tests take about 20 seconds because they run each program a second
   time collecting before every step.
 - **Everything is in a namespace.** New functions go in one, and get a
@@ -308,6 +308,9 @@ of them `proc/ask`, `proc/ask-within`, `proc/reply`, `proc/join-race`,
 - Monitoring a process that has already ended reports `no-process`, even
   to its parent, who could still join it for the real result. The
   join-several functions work round it by joining on that notice.
+- A parent that kills its child keeps no result for it (**decided** by the
+  owner), so joining it afterwards raises `no-process`, not `killed`.
+  Whoever was joining at the time, and any monitor, still hears `killed`.
 - The join-several functions are `proc/join-race` and so on, not
   a64-slight's `join/race`, to stay in the `proc/` namespace. And
   `proc/join-race` takes the winner's result, where a64-slight's left it
@@ -315,11 +318,6 @@ of them `proc/ask`, `proc/ask-within`, `proc/reply`, `proc/join-race`,
 
 **What would follow:**
 
-- A killed child's result, `(error killed pid)`, is held for its parent
-  like any other. Racing a process against a timer and killing the loser
-  therefore leaves something behind unless the loser is detached too
-  (`within` in `language.md` does both). Whether killing your own child
-  should drop its result is a question for the owner.
 - `io/sleep` still goes through the Slight loop each way. It could be
   made of a timer and an address, which might be cheaper; not measured.
 

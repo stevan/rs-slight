@@ -202,7 +202,7 @@ values, and the dictionaries share structure with their predecessors.
 | `proc/exit` | the process finished; pass on its result (below) |
 | `(error ...)` | the process failed; report it if nobody is joining, then as for exit |
 | `proc/join` | add to the target's joiners; or collect a held result; or raise `no-process` |
-| `proc/kill` | cancel any I/O ticket, then as for exit with `(error killed pid)` |
+| `proc/kill` | cancel any I/O ticket, then as for exit with `(error killed pid)`; if the killer is the parent, the child is detached first, so nothing is held |
 | `proc/io` | submit the request, park the process against its ticket |
 | `proc/parent` | resume with the parent's pid |
 | anything else | perform it again outside `proc/run`, and resume with the answer |

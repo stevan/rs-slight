@@ -556,7 +556,7 @@ share nothing and communicate by sending each other messages.
 | `(proc/join-race pids)` | wait for the first of several to end; gives `(pid result)` |
 | `(proc/join-any pids)` | the value of the first of several to finish without failing |
 | `(proc/join-all pids)` | the values of all of them, once all have finished |
-| `(proc/kill pid)` | end a process; a process may kill itself |
+| `(proc/kill pid)` | end a process; a process may kill itself, and a parent that kills its child keeps no result for it |
 | `(proc/detach pid)` | say that nobody will join a child; gives its pid |
 | `(proc/address)` | a new inbox that only the caller reads |
 | `(proc/read address)` | take the next message sent to an address, waiting if there is none |
@@ -808,8 +808,10 @@ What they share:
   process that fails while one of them waits for it does not print its
   error, since the error is going to the caller.
 - **The rest are left running**, and are still the caller's: join, kill
-  or detach them. A child that is never joined or detached has its result
-  held by its parent, and that includes a child that was killed.
+  or detach them. A child that is left to finish, and never joined or
+  detached, has its result held by its parent. Killing one that has
+  already finished does nothing, so it does not let that result go;
+  detaching does.
 - **Any process can be waited for**, not only a child, as long as it is
   still running when the wait begins.
 - An empty list is an error for `join-race`, which would wait for ever,
@@ -822,8 +824,9 @@ A time limit on any process is a race against a timer:
 (defun within (ms pid)
     (let timer (fork (io/sleep ms)))
     (let won   (proc/join-race (list pid timer)))
-    (proc/kill (if (== (car won) pid) timer pid))
-    (map proc/detach (list pid timer))
+    (let lost  (if (== (car won) pid) timer pid))
+    (proc/kill lost)
+    (proc/detach lost)        ; in case it had just finished, and could not be killed
     (if (== (car won) pid) (cadr won) :timed-out))
 
 (proc/run (lambda ()

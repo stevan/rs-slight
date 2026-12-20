@@ -171,7 +171,7 @@ control primitives.
 | `(proc/join-race pids)` | wait for the first of several to end; gives `(pid result)` |
 | `(proc/join-any pids)` | the value of the first of several to finish without failing |
 | `(proc/join-all pids)` | the values of all of them, once all have finished |
-| `(proc/kill pid)` | end a process, which may be the caller |
+| `(proc/kill pid)` | end a process, which may be the caller; a parent that kills its child keeps no result for it |
 | `(proc/detach pid)` | say that nobody will join a child of the caller; gives its pid |
 | `(proc/address)` | a new inbox that only the caller reads |
 | `(proc/read address)` | take the next message sent to it, waiting if there is none |

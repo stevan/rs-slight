@@ -22,7 +22,8 @@
 ;;   (proc/yield)          let the other runnable processes go first
 ;;   (proc/join pid)       wait for a process to finish; gives its result, or
 ;;                         raises its error here
-;;   (proc/kill pid)       end a process; joining it raises (error killed pid)
+;;   (proc/kill pid)       end a process; whoever is joining it has
+;;                         (error killed pid) raised
 ;;   (proc/join-race pids) wait for the first of several to end: (pid result)
 ;;   (proc/join-any pids)  the value of the first of several to finish
 ;;   (proc/join-all pids)  the values of all of them, once all have finished
@@ -199,9 +200,9 @@
 ;; (error payload) if it failed or was killed. Nothing is raised for a
 ;; process that failed. If some have ended already, it is the first of
 ;; those in the list. The others are left running, and are still the
-;; caller's to join, kill or detach: a child that is never joined or
-;; detached has its result held, a killed one included. An empty list, or
-;; one with the caller in it, is an error.
+;; caller's to join, kill or detach: a child that is never joined, killed
+;; by its parent or detached has its result held. An empty list, or one
+;; with the caller in it, is an error.
 (defun proc/join-race (pids)
     (let to       (proc/address))
     (let monitors (proc/watch (proc/joinable pids) to ()))
@@ -262,7 +263,11 @@
 (defun proc/yield () (perform '(proc/yield)))
 
 ;; (proc/kill pid) ends a process, which may be the caller. Anyone joining
-;; it has (error killed pid) raised. Gives pid.
+;; it at the time has (error killed pid) raised, and its monitors are told
+;; the same. A process killed by anyone but its parent leaves that result
+;; for its parent to join, as one that ended any other way does. A parent
+;; that kills its own child knows how it ended, so nothing is kept, and
+;; joining it afterwards raises (error no-process pid). Gives pid.
 (defun proc/kill (pid) (perform (list :proc/kill pid)))
 
 ;; (proc/io request) performs an I/O request and waits for its result
@@ -500,6 +505,11 @@
                     (proc/loop s procs next main io))
                 (do
                     (let result (list :error (list :error :killed to)))
+                    ;; a parent that kills its child knows how it ended, and
+                    ;; is not left holding that
+                    (let procs  (if (== (proc/rec-parent trec) pid)
+                                    (dict/put procs to (proc/with-detached trec))
+                                    procs))
                     (let procs  (proc/reap to result s procs))
                     (let main   (if (== to 1) result main))
                     ;; if it was waiting for I/O, nobody wants the answer now
