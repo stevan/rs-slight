@@ -5,7 +5,8 @@ all of its state in one array of fixed-size cells. This document explains
 how the pieces fit, from the bottom up.
 
 For the language itself see [language.md](language.md); for processes see
-[scheduler-design.md](scheduler-design.md).
+[scheduler-design.md](scheduler-design.md); for the browser built on all of
+it see [browser-design.md](browser-design.md).
 
 ## The picture
 
@@ -116,6 +117,8 @@ Everything else in the language is rewritten into those:
 | `(case x (v body ...) ...)` | `LET` the subject, then `IF`s on `(eq? subject v)` |
 | `(and a b)`, `(or a b)` | `LET a`, then `IF` on it |
 | `(fork body ...)` | `(proc/spawn (LAMBDA ...))` |
+| `(defun- ...)`, `(define- ...)` | as `defun` and `define`; the name is noted as private |
+| `(alias new old)` | no code: `new` is made to resolve to `old`'s slot |
 | `(defun f ...)` inside a body | `LET` of a named `LAMBDA` |
 | `(do a (let x v) b c)` | `(DO a (LET v (DO b c)))` |
 
@@ -159,6 +162,10 @@ value. The frame decides what happens next.
 | let | position, environment | cons it onto the environment and evaluate the body |
 | define | global slot | store it |
 | call | position, accumulator, callee, environment | see below |
+| marker | position | pass it on unchanged |
+
+The marker is not pushed by evaluation. It is left where a builtin failed,
+so that the continuation given to a handler records where; see Layer 7.
 
 A frame is a chain of cells: one per field, the last also holding the link
 to the frame beneath. The machine never uses the Rust stack for a Slight
@@ -297,7 +304,7 @@ by cell index, turn a cell into a place:
 
 | Table | Entry | When |
 |---|---|---|
-| sources | first cell, name | once per text evaluated |
+| sources | first cell, name, file | once per text evaluated |
 | lines | first cell, line | each time the line changes |
 | functions | first cell, end cell, name | once per lambda |
 
@@ -308,13 +315,43 @@ first function range containing a cell is the innermost.
 One gap needed closing. A call's frame is popped before the callee runs, so
 when a builtin fails there is no frame recording where it was called. The
 machine keeps that position in a register for the duration of a builtin
-call.
+call, and if the builtin raises, pushes a one-cell marker frame holding it
+before the error is performed. The handler's continuation then contains
+the place, and `(ctl/trace k)` reports it like any other frame. Resumed
+with a replacement value, the marker passes it through and is gone.
 
 A tail call leaves no frame and so no line in a trace. That is the price of
 constant-space loops.
 
 The profiler (`--profile`) uses the same tables: it charges each step to
 the function owning the code being evaluated.
+
+### Names and source text
+
+Tools need more than positions, so the machine also keeps:
+
+| | | |
+|---|---|---|
+| `files` | name, text | every text loaded; the text is kept if it defines a global |
+| `defs` | name → file, start, end | the byte span of each global's definition |
+| `aliases` | name → name | which globals are other names for one slot |
+| `private` | names | those defined with `defun-` or `define-` |
+
+An alias costs nothing at run time: the resolver gives both names the same
+slot in the global table, so there is one value and redefining it is seen
+through either name.
+
+The documentation of a definition is the comment block directly above it,
+found by reading back from its span when asked for. A builtin has no
+source; the `builtins!` table gives each a usage line and a description.
+
+Because the text and spans are kept, a definition can be changed where it
+stands. `sys/edit-source` splices new text over a definition and its
+comment, moves the spans of the definitions after it, and moves the line
+numbers recorded for their code, which is why each stretch of code knows
+its file. `code/reload` evaluates a definition again from its span. Every
+caller reaches a global through its slot, so the new definition is used
+from the next call; nothing else has to be reloaded.
 
 ## Layer 8: the outside world
 
@@ -333,7 +370,9 @@ events such as key presses arrive on named streams in the same queue.
 
 **Hosts extend the machine** with `Vm::add_builtin` and `vm.io.stream`. The
 terminal and widgets are built that way in `cli/`; the core has no
-knowledge of them.
+knowledge of them. The host may also replace `Vm::out`, where `io/print`
+writes; the terminal does, so that printing while the screen is open is
+kept for a transcript instead of scribbling on the display.
 
 **The scheduler's hot path** is in `src/sched.rs`, and is the one piece of
 mutable state apart from the global table. See
@@ -345,7 +384,7 @@ Figures from a release build on x86-64 Linux:
 
 | | |
 |---|---|
-| Resident memory, idle, libraries loaded | about 3 MB |
+| Resident memory, idle, all libraries loaded | about 3.2 MB |
 | A pair | 9 bytes |
 | A string | its bytes, plus 13 |
 | A parked continuation | about 10 cells for a simple process |
@@ -373,7 +412,8 @@ Figures from a release build on x86-64 Linux:
   to trust. Every collection re-marks everything live, so a program with a
   great deal of long-lived data pays for it repeatedly.
 - **Permanent code.** The collector skips it entirely, but anything made by
-  `code/eval` is never reclaimed.
+  `code/eval`, `code/load` or `code/reload` is never reclaimed. Each edit
+  accepted in the browser leaves the old definition's code behind.
 
 ## Reading order
 

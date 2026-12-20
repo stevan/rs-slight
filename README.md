@@ -6,12 +6,14 @@ designed to stay small. It is the continuation-based core of
 
 The repository is two packages. The library at the root is the whole
 language and has no dependencies. `cli/` is the `slight` command: the
-library plus a terminal and widgets, built on Ratatui and crossterm.
+library plus a terminal and widgets, built on Ratatui and crossterm, and a
+browser for looking at, trying out and editing whatever is loaded.
 
 The machine has no built-in processes, scheduler or exceptions. It has three
 control primitives, and those other things are written in the language on top
-of them: `try` is five lines of the Prelude, and the process scheduler is
-`lib/Process.slight`, with its busiest paths in Rust.
+of them: `try` is a few lines of the Prelude, and the process scheduler is
+`lib/Process.slight`, with its busiest paths in Rust. The browser and the
+text editor are written in the language too.
 
 Documentation:
 
@@ -20,6 +22,10 @@ Documentation:
   interpreter works
 - [docs/scheduler-design.md](docs/scheduler-design.md): how processes are
   built
+- [docs/browser-design.md](docs/browser-design.md): how the browser is
+  built
+- [docs/next-session.md](docs/next-session.md): where the work stands and
+  what comes next
 
 ```
 cargo run --release -- examples/ping-pong.slight
@@ -28,16 +34,18 @@ cargo run --release -- examples/io.slight
 cargo run --release -- examples/keys.slight
 cargo run --release -- examples/widgets.slight
 cargo run --release -- examples/editor.slight -- some-file.txt
+cargo run --release -- --browse examples/ring.slight
 cargo run --release -- --stats examples/fib.slight
 cargo run --release -- lib/Test.slight tests/slight/strings.slight
 cargo run --release                 # a line-at-a-time REPL
 cargo test
 ```
 
-Flags: `--stats` prints heap figures on exit, `--gc-stress` collects before
-every step, `--no-prelude` starts without the standard library, and
-`--profile` counts machine steps by function (slowly) and prints the table. Anything
-after `--` is given to the program as the list `@ARGV`.
+Flags: `--browse` opens the browser on the files after loading them,
+`--stats` prints heap and collector figures on exit, `--profile` counts
+machine steps by function (slowly) and prints the table, `--gc-stress`
+collects before every step, and `--no-prelude` starts without the standard
+library. Anything after `--` is given to the program as the list `@ARGV`.
 
 ## The language
 
@@ -447,9 +455,10 @@ environment; when the last argument arrives, that list is the callee's
 environment.
 
 **Machine.** Two states, `Eval(expr, env)` and `Return(value)`, and five
-frame kinds (if, sequence, let, define, call). Frames are chains of cells on
-the heap, so recursion depth is limited by memory, not by the Rust stack.
-Every call pops its frame before the body runs, so tail calls take no space.
+frame kinds (if, sequence, let, define, call), plus a marker left where a
+builtin fails. Frames are chains of cells on the heap, so recursion depth is
+limited by memory, not by the Rust stack. Every call pops its frame before
+the body runs, so tail calls take no space.
 
 **Debug information.** Traces cost nothing while a program runs. A frame
 already holds the code cell of the expression it is waiting on, because that
@@ -457,6 +466,11 @@ is how evaluation continues. Code is allocated with ever-increasing cell
 indices, so three small tables sorted by index turn a cell into a function,
 a file and a line: one entry per source text, one each time the line
 changes, one per lambda. For the Prelude that is about 1 KB.
+
+**Source.** The text of everything loaded that defines a global is kept,
+with the span of each definition, so a definition can be shown, edited in
+place and evaluated again. The comment above a definition is its
+documentation, and every builtin carries a usage line and a description.
 
 **Segments.** The frame chain `k` is the current segment. The meta-stack `m`
 holds the suspended segments beneath it, each with its handler. `handle`
@@ -484,10 +498,10 @@ Release build on x86-64 Linux, one run each:
 
 | | |
 |---|---|
-| Binary, with the terminal and widgets | 882 KB |
-| Resident memory at an idle REPL, Prelude loaded | 3.0 MB |
-| Prelude and process library | about 2,400 cells (21 KB) of permanent code |
-| `fib 25` (5.6M steps) | 0.06 s in a 15 KB heap, Prelude included |
+| Binary, with the terminal, widgets and browser | 1.0 MB |
+| Resident memory at an idle REPL, all libraries loaded | 3.2 MB |
+| The libraries, browser and editor included | about 6,800 cells (61 KB) of permanent code, 11 KB of debug tables |
+| `fib 25` (5.6M steps) | 0.06 s; the heap does not grow beyond the libraries |
 | 100,000 parked continuations | 10 cells (90 bytes) each |
 | 1,000,000-iteration tail loop | heap stays at or under 2048 cells (asserted in the tests) |
 | 1,000 processes asleep at once | 3.3 MB resident, one thread |
@@ -512,7 +526,9 @@ written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 - Macros.
 - Reclaiming code. What `code/eval` compiles is permanent, like all code, so a
   program that evaluates fresh text forever grows.
-- Styled runs of text within a line, layout helpers, charts, scrollbars.
+- A tests column in the browser, and adding, renaming or deleting a
+  definition from it. See [docs/next-session.md](docs/next-session.md).
+- Styled runs of text within a line, charts, scrollbars.
 - Mouse events. Sockets. Reading a file in pieces.
 - I/O outside `proc/run`: top-level code is not a process, so it cannot `io/sleep`.
 - Selective receive, links and monitors, `proc/recv` with a timeout.
