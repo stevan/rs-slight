@@ -102,6 +102,7 @@ the slash, and the Prelude gives the most used ones a short name too:
 | `proc/` | processes: `run spawn self parent send recv yield join kill detach address read after cancel ask reply monitor demonitor join-race join-any join-all` |
 | `sys/` | the running system: `globals value source source-text edit-source doc alias private? users argv` |
 | `test/` | `run is ok diag` (in `lib/Test.slight`) |
+| `match/` | what a `match` becomes; internal |
 | `tty/` | the terminal and widgets (in the `slight` command) |
 | `ui/` | a line input and a log, for building screens |
 | `edit/` | a text editor as a component |

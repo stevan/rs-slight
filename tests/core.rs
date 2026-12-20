@@ -116,3 +116,37 @@ fn the_machine_is_usable_after_an_error() {
     let v = vm.eval_str("(+ 1 2)").unwrap();
     assert_eq!(vm.show(v), "3");
 }
+
+#[test]
+fn match_patterns_that_make_no_sense_are_refused() {
+    let refused = |src: &str, why: &str| {
+        let error = run(src).expect_err("should not resolve");
+        assert!(error.contains(why), "{src}: {error}");
+    };
+    refused("(match 1 ((a a) 1))", "binds a twice");
+    refused("(match 1 ((a ...a) 1))", "binds a twice");
+    refused("(match 1 ((...r a) 1))", "must come last");
+    refused("(match 1 (...r 1))", "must come last");
+    refused("(match 1 ((a ...) 1))", "must be named");
+    refused("(match 1 5)", "clause is not a list");
+    refused("(match)", "match expects");
+}
+
+#[test]
+fn a_match_clause_body_is_in_tail_position() {
+    // As for tail_calls_run_in_constant_space: a loop whose recursive call
+    // is the body of a match clause leaves the heap no larger after
+    // 200,000 turns than after a thousand.
+    let run = |n: u32| {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(defun loop (state) (match state ((0 acc) acc) ((i acc) (loop (list (- i 1) (+ acc 1))))))
+                 (loop (list {n} 0))"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), n.to_string());
+        vm.heap.dynamic_capacity()
+    };
+    assert_eq!(run(200_000), run(1000));
+}

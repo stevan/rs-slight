@@ -145,7 +145,16 @@ builtins! {
     SysUsers "sys/users" 1, "(sys/users name)", "The globals whose definitions mention this one, under any of its names, as a sorted list of symbols. Found by reading their source, so a local variable of the same name counts too.";
 
     // err/
-    NoMatch "err/no-match" 1, "(err/no-match value)", "Raise (error no-match value). What a match does with a value that none of its patterns fits.";
+
+    // match/: what a (match ...) becomes. See the resolver.
+    MatchExactly "match/exactly?" 2, "(match/exactly? value n)", "Whether the value is a list of exactly n items. Never an error. What a list pattern in a match asks first.";
+    MatchAtLeast "match/at-least?" 2, "(match/at-least? value n)", "Whether the value begins with at least n items. Never an error. What a list pattern ending in ...rest asks first.";
+    MatchTagged "match/tagged?" 3, "(match/tagged? value n first)", "Whether the value is a list of exactly n items, the first of them eq? to first. What a pattern such as (:add amount) asks.";
+    MatchTaggedAtLeast "match/tagged-at-least?" 3, "(match/tagged-at-least? value n first)", "Whether the value begins with at least n items, the first of them eq? to first. What a pattern such as (:all ...rest) asks.";
+    MatchItem "match/item" 2, "(match/item list i)", "The item at position i, counting from 0, of a list known to be long enough.";
+    MatchTail "match/tail" 2, "(match/tail list n)", "What is left of a list known to be long enough after n items.";
+    MatchFail "match/fail" 1, "(match/fail value)", "Raise (error no-match value). What a match does with a value that none of its patterns fits.";
+
     Raise "err/raise" 1, "(err/raise value)", "Raise (error raised value).";
 
     // ctl/
@@ -783,7 +792,31 @@ impl Vm {
                     }
                 }
             }
-            B::NoMatch => return self.raise("no-match", x),
+            B::MatchExactly => Word::bool(self.begins_with(x, y)? == Some(Word::NIL)),
+            B::MatchAtLeast => Word::bool(self.begins_with(x, y)?.is_some()),
+            B::MatchTagged => {
+                let fits = self.begins_with(x, y)? == Some(Word::NIL) && self.equal(self.heap.get(x, 0), z);
+                Word::bool(fits)
+            }
+            B::MatchTaggedAtLeast => {
+                let fits = self.begins_with(x, y)?.is_some() && self.equal(self.heap.get(x, 0), z);
+                Word::bool(fits)
+            }
+            B::MatchItem => {
+                let mut p = x;
+                for _ in 0..self.want_index(y)? {
+                    p = self.want_pair(p, 1)?;
+                }
+                self.want_pair(p, 0)?
+            }
+            B::MatchTail => {
+                let mut p = x;
+                for _ in 0..self.want_index(y)? {
+                    p = self.want_pair(p, 1)?;
+                }
+                p
+            }
+            B::MatchFail => return self.raise("no-match", x),
             B::Raise => {
                 let kind = Word::sym(self.intern("raised"));
                 let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, x]);
@@ -1035,6 +1068,18 @@ impl Vm {
             self.dict_keys(zero, bits, depth + 1, out);
             self.dict_keys(one, bits | 1 << depth, depth + 1, out);
         }
+    }
+
+    /// What is left of a value after n items, if it begins with that many.
+    fn begins_with(&mut self, value: Word, n: Word) -> Step<Option<Word>> {
+        let mut p = value;
+        for _ in 0..self.want_index(n)? {
+            if !self.heap.is(p, PAIR) {
+                return Ok(None);
+            }
+            p = self.heap.get(p, 1);
+        }
+        Ok(Some(p))
     }
 
     // -- comparison -----------------------------------------------------------

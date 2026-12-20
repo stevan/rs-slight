@@ -401,6 +401,11 @@ A pattern is one of:
 - If no clause fits, the error `(error no-match value)` is raised. End
   with a `_` clause to make that impossible.
 - There are no guards. Match the shape, and test the rest in the body.
+- A clause's body is in tail position, so a function that loops through
+  `match` runs in constant space.
+- It costs about what the same thing written by hand does: a match on
+  `(:add amount)` is 25 machine steps where `case` on the `car` with
+  `cadr` for the amount is 22, and the match has checked the length too.
 
 A process's loop reads well as a match on its next message:
 
