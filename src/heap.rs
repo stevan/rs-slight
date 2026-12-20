@@ -52,6 +52,9 @@ pub struct Heap {
     perm_next: usize,
     perm_end: usize,
     perm_cells: usize,
+    /// Where each block of permanent cells starts, in order. The sweep
+    /// steps over them.
+    perm_blocks: Vec<usize>,
     /// While set, allocations are permanent (used by the resolver for code).
     pub perm: bool,
     pub collections: u64,
@@ -78,6 +81,7 @@ impl Heap {
             perm_next: 0,
             perm_end: 0,
             perm_cells: 0,
+            perm_blocks: Vec::new(),
             perm: false,
             collections: 0,
             collect_time: std::time::Duration::ZERO,
@@ -170,6 +174,7 @@ impl Heap {
                 self.cells.resize(end, [Word::NIL, Word::NIL]);
                 self.meta.resize(end, PERM | FREE);
                 self.perm_cells += PERM_BLOCK;
+                self.perm_blocks.push(start);
                 self.perm_next = start;
                 self.perm_end = end;
             }
@@ -229,11 +234,21 @@ impl Heap {
 
         self.free_head = NONE;
         self.free_count = 0;
-        for i in (0..self.cells.len()).rev() {
-            let m = self.meta[i];
-            if m & PERM != 0 {
+        // Highest cell first, so that the free list hands out low cells
+        // first. Code is never freed, so its blocks are stepped over whole:
+        // a sweep costs by the cells that can be collected, not by how much
+        // has been loaded.
+        let mut i = self.cells.len();
+        let mut blocks = self.perm_blocks.len();
+        while i > 0 {
+            if blocks > 0 && self.perm_blocks[blocks - 1] + PERM_BLOCK == i {
+                blocks -= 1;
+                i = self.perm_blocks[blocks];
                 continue;
             }
+            i -= 1;
+            let m = self.meta[i];
+            debug_assert!(m & PERM == 0, "a permanent cell outside its blocks");
             if m & MARK != 0 {
                 self.meta[i] = m & !MARK;
             } else {
