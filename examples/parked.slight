@@ -6,7 +6,7 @@
 ;; Start n processes and keep each one's (payload k) event in a list.
 (defun park (n acc)
   (if (= n 0) acc
-      (park (- n 1) (cons ((spawn (lambda () (perform 'wait)))) acc))))
+      (park (- n 1) (cons ((proc/spawn (lambda () (perform 'wait)))) acc))))
 
 (define parked (park 100000 '()))
 (print 'parked)

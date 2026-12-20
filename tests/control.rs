@@ -107,14 +107,14 @@ fn generators() {
 // arguments of the loop. Each queue entry is a thunk that runs a process
 // until its next effect and returns that effect as (payload k), or (done).
 const SCHEDULER: &str = "
-(defun append (a b) (if (null? a) b (cons (car a) (append (cdr a) b))))
-(defun reverse (xs acc) (if (null? xs) acc (reverse (cdr xs) (cons (car xs) acc))))
+(defun append (a b) (if (nil? a) b (cons (car a) (append (cdr a) b))))
+(defun reverse (xs acc) (if (nil? xs) acc (reverse (cdr xs) (cons (car xs) acc))))
 
 (defun spawn (thunk) (lambda () (handle (lambda () (do (thunk) '(done))) list)))
 (defun wake (k) (lambda () (resume k '())))
 
 (defun sched (queue log)
-  (if (null? queue) (reverse log '())
+  (if (nil? queue) (reverse log '())
       (dispatch ((car queue)) (cdr queue) log)))
 
 (defun dispatch (event queue log)

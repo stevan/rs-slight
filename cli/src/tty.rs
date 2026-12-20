@@ -63,14 +63,14 @@ pub fn install(vm: &mut Vm, mode: Mode) {
         stop: Arc::new(AtomicBool::new(false)),
     }));
     vm.io.stream("tty");
-    vm.add_builtin("tty/open", Some(0), open);
-    vm.add_builtin("tty/close", Some(0), close);
-    vm.add_builtin("tty/size", Some(0), size);
-    vm.add_builtin("tty/put", None, put);
-    vm.add_builtin("tty/clear", None, clear);
-    vm.add_builtin("tty/cursor", None, set_cursor);
-    vm.add_builtin("tty/flush", Some(0), flush);
-    vm.add_builtin("tty/widget", Some(5), crate::widgets::widget);
+    vm.add_builtin("tty/open", Some(0), open, "(tty/open)", "Take over the screen. Gives its size as (cols rows). Prefer tty/with, which gives the screen back however its body ends.");
+    vm.add_builtin("tty/close", Some(0), close, "(tty/close)", "Give the screen back.");
+    vm.add_builtin("tty/size", Some(0), size, "(tty/size)", "The size of the screen, as (cols rows).");
+    vm.add_builtin("tty/put", None, put, "(tty/put col row text [style])", "Write text into the buffer at a position, counting from 0. Anything off screen is clipped. Nothing shows until tty/flush. A style is a list such as (bold (fg red)).");
+    vm.add_builtin("tty/clear", None, clear, "(tty/clear)  (tty/clear col row width height [style])", "Blank the whole buffer, or a rectangle of it.");
+    vm.add_builtin("tty/cursor", None, set_cursor, "(tty/cursor col row)  (tty/cursor ())", "Show the cursor at a position, or hide it.");
+    vm.add_builtin("tty/flush", Some(0), flush, "(tty/flush)", "Show what has been drawn. Only the cells that changed since the last flush are written to the terminal.");
+    vm.add_builtin("tty/widget", Some(5), crate::widgets::widget, "(tty/widget col row width height description)", "Draw a widget into a rectangle of the buffer, and give the rectangle left inside its border as (col row width height). A description is a kind and options, such as (list (items (\"a\" \"b\")) (selected 0) (block (title \"T\"))). Kinds: block paragraph list table gauge sparkline tabs.");
     vm.eval_named("Tty", LIBRARY).expect("the terminal library loads");
 }
 

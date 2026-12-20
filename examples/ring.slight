@@ -4,15 +4,15 @@
 ;;   slight examples/ring.slight -- <actors> <pings>
 
 (defun actor (reply-to next)
-    (let msg (recv))
+    (let msg (proc/recv))
     (cond
         ((eq? (car msg) :exit)
-            (when (not (nil? next)) (send next msg)))
+            (when (not (nil? next)) (proc/send next msg)))
         ((nil? next)
-            (send reply-to (list :completed (cadr msg)))
+            (proc/send reply-to (list :completed (cadr msg)))
             (actor reply-to next))
         (#true
-            (send next (list :ping (inc (cadr msg))))
+            (proc/send next (list :ping (inc (cadr msg))))
             (actor reply-to next))))
 
 (defun setup (n reply-to next)
@@ -21,18 +21,18 @@
 
 (defun send-pings (first count hops)
     (if (== count 0) hops
-        (do (send first (list :ping 0))
-            (send-pings first (dec count) (cadr (recv))))))
+        (do (proc/send first (list :ping 0))
+            (send-pings first (dec count) (cadr (proc/recv))))))
 
 (define actors (if (nil? @ARGV) 1000 (car  @ARGV)))
 (define pings  (if (nil? @ARGV) 100  (cadr @ARGV)))
 
 (print actors " actors, " pings " pings")
 (print "each ping made "
-    (run (lambda ()
-        (let me    (self))    ; inside (fork ...) self would be the child
+    (proc/run (lambda ()
+        (let me    (proc/self))    ; inside (fork ...) self would be the child
         (let first (setup actors me (fork (actor me ()))))
         (let hops  (send-pings first pings 0))
-        (send first (list :exit))
+        (proc/send first (list :exit))
         hops))
     " hops")

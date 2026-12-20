@@ -47,6 +47,17 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Where reading has got to, in bytes.
+    pub fn offset(&self) -> usize {
+        self.pos
+    }
+
+    /// Skip to where the next form begins, and say where that is.
+    pub fn next_start(&mut self) -> usize {
+        self.skip_space();
+        self.pos
+    }
+
     /// The next form, or `None` at end of input.
     pub fn next(&mut self, vm: &mut Vm) -> Result<Option<Word>, String> {
         self.skip_space();

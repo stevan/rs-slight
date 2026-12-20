@@ -125,7 +125,7 @@ fn key_events_arrive_through_the_scheduler() {
     keyboard.send(tty::key("a", true, &[]));
     keyboard.send(tty::key("c", true, &["ctrl"]));
     keyboard.send(tty::key("up", false, &["shift"]));
-    let out = run(&mut vm, "(run (lambda () (tty/open) (list (tty/read) (tty/read) (tty/read))))");
+    let out = run(&mut vm, "(proc/run (lambda () (tty/open) (list (tty/read) (tty/read) (tty/read))))");
     assert_eq!(out, r#"((key "a") (key "c" ctrl) (key up shift))"#);
 }
 
@@ -144,13 +144,13 @@ fn other_processes_run_while_one_waits_for_a_key() {
         r#"(defun ticker (n)
              (tty/put 0 0 (concat "ticks " n))
              (tty/flush)
-             (sleep 5)
+             (io/sleep 5)
              (ticker (inc n)))
-           (run (lambda ()
+           (proc/run (lambda ()
              (tty/open)
              (let t (fork (ticker 0)))
              (let event (tty/read))
-             (kill t)
+             (proc/kill t)
              event))"#,
     );
     assert_eq!(out, r#"(key "q")"#);
@@ -165,15 +165,15 @@ fn a_key_is_not_lost_when_its_reader_is_killed() {
     let keyboard = tty::events(&mut vm);
     let out = run(
         &mut vm,
-        "(run (lambda ()
+        "(proc/run (lambda ()
            (let reader (fork (tty/read)))
-           (yield)
-           (kill reader)
+           (proc/yield)
+           (proc/kill reader)
            :reader-gone))",
     );
     assert_eq!(out, "reader-gone");
     keyboard.send(tty::key("x", true, &[]));
-    assert_eq!(run(&mut vm, "(run (lambda () (tty/read)))"), r#"(key "x")"#);
+    assert_eq!(run(&mut vm, "(proc/run (lambda () (tty/read)))"), r#"(key "x")"#);
 }
 
 #[test]

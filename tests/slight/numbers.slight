@@ -11,8 +11,8 @@
     (is (* 100000 100000) 10000000000 "large products")
     (ok (num? 1.5) "floats are numbers")
     (ok (num? 1) "integers are numbers")
-    (is (ast->str 0.1) "0.1" "float printing")
-    (is (ast->str -2.25) "-2.25" "negative float literal")
+    (is (str/repr 0.1) "0.1" "float printing")
+    (is (str/repr -2.25) "-2.25" "negative float literal")
 
     (diag "math")
     (is (max 1 2) 2 "max")
@@ -27,9 +27,9 @@
     (is (trunc -1.7) -1 "trunc")
     (is (floor PI) 3 "PI")
     (ok (< (rand 10) 10) "rand is below its bound")
-    (is (hex "ff") 255 "hex")
-    (is (format-num 7 3) "  7" "format-num pads with spaces")
-    (is (format-num 7 3 "0") "007" "format-num with a fill")
+    (is (math/hex "ff") 255 "hex")
+    (is (str/format-num 7 3) "  7" "str/format-num pads with spaces")
+    (is (str/format-num 7 3 "0") "007" "str/format-num with a fill")
 
     (diag "ordering")
     (ok (== 1 1) "==")

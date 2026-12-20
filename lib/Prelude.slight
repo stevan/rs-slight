@@ -1,118 +1,198 @@
 ;; The standard library, loaded before user code unless --no-prelude is given.
-
-(defun inc (n) (+ n 1))
-(defun dec (n) (- n 1))
-
-;; (dotimes start end f) calls (f i) for start <= i < end.
-(defun dotimes (start end f)
-    (when (< start end)
-        (f start)
-        (dotimes (+ start 1) end f)))
+;;
+;; Everything lives in a namespace: the part of its name before the slash.
+;; The last section of this file gives the most used names a short form as
+;; well, so that (map f xs) means (list/map f xs).
 
 ;; -----------------------------------------------------------------------------
-;; Errors
+;; math/
 ;; -----------------------------------------------------------------------------
 
-;; An error payload is (error kind irritant).
-(defun error? (x) (and (cons? x) (eq? (car x) :error)))
+;; (math/inc n) is n + 1.
+(defun math/inc (n) (math/+ n 1))
 
-;; (try thunk on-error) gives thunk's value, or (on-error payload) if it
+;; (math/dec n) is n - 1.
+(defun math/dec (n) (math/- n 1))
+
+;; -----------------------------------------------------------------------------
+;; err/
+;; -----------------------------------------------------------------------------
+
+;; (err/error? x) is whether x is an error payload: (error kind detail).
+(defun err/error? (x)
+    (and (type/cons? x) (cmp/eq? (list/car x) :error)))
+
+;; (err/try thunk on-error) gives thunk's value, or (on-error payload) if it
 ;; raises. Effects that are not errors are passed on to the handler outside,
-;; so a try around (recv) or (join pid) does not get in the scheduler's way.
-(defun try (thunk on-error)
-    (handle thunk
+;; so a try around (proc/recv) or (proc/join pid) does not get in the
+;; scheduler's way.
+(defun err/try (thunk on-error)
+    (ctl/handle thunk
         (lambda (eff k)
-            (if (error? eff)
+            (if (err/error? eff)
                 (on-error eff)
-                (resume k (perform eff))))))
+                (ctl/resume k (ctl/perform eff))))))
 
 ;; -----------------------------------------------------------------------------
-;; Folds
+;; ctl/
 ;; -----------------------------------------------------------------------------
 
-;; (fold/l acc f lst) calls (f acc x) left to right; constant space.
-(defun fold/l (acc f lst)
-    (if (nil? lst) acc
-        (fold/l (f acc (car lst)) f (cdr lst))))
-
-;; (fold/r acc f lst) calls (f x acc) right to left.
-(defun fold/r (acc f lst)
-    (if (nil? lst) acc
-        (f (car lst) (fold/r acc f (cdr lst)))))
+;; (ctl/dotimes start end f) calls (f i) for each i from start up to but not
+;; including end.
+(defun ctl/dotimes (start end f)
+    (when (cmp/< start end)
+        (f start)
+        (ctl/dotimes (math/+ start 1) end f)))
 
 ;; -----------------------------------------------------------------------------
-;; Lists
+;; list/
 ;; -----------------------------------------------------------------------------
 
-(defun length (lst)
-    (fold/l 0 (lambda (acc x) (inc acc)) lst))
+;; (list/foldl acc f lst) calls (f acc x) for each item from the left, each
+;; result becoming the next acc. Runs in constant space.
+(defun list/foldl (acc f lst)
+    (if (type/nil? lst) acc
+        (list/foldl (f acc (list/car lst)) f (list/cdr lst))))
 
-(defun reverse (lst)
-    (fold/l () (lambda (acc x) (cons x acc)) lst))
+;; (list/foldr acc f lst) calls (f x acc) for each item from the right.
+(defun list/foldr (acc f lst)
+    (if (type/nil? lst) acc
+        (f (list/car lst) (list/foldr acc f (list/cdr lst)))))
 
-(defun append (lhs rhs)
-    (if (nil? rhs) lhs
-        (fold/r rhs cons lhs)))
+;; (list/length lst) is the number of items.
+(defun list/length (lst)
+    (list/foldl 0 (lambda (acc x) (math/inc acc)) lst))
 
-(defun concat-list (sep lst)
-    (when (not (nil? lst))
-        (fold/l (car lst) (lambda (acc x) (concat acc sep x)) (cdr lst))))
+;; (list/reverse lst) is the items in the opposite order.
+(defun list/reverse (lst)
+    (list/foldl () (lambda (acc x) (list/cons x acc)) lst))
 
-(defun sum     (lst) (fold/l 0 + lst))
-(defun product (lst) (fold/l 1 * lst))
+;; (list/append a b) is the items of a followed by the items of b.
+(defun list/append (lhs rhs)
+    (if (type/nil? rhs) lhs
+        (list/foldr rhs list/cons lhs)))
 
-(defun map (f lst)
-    (fold/r () (lambda (x acc) (cons (f x) acc)) lst))
+;; (list/join separator lst) is the items as one string, with the separator
+;; between them. () for an empty list.
+(defun list/join (sep lst)
+    (when (cmp/not (type/nil? lst))
+        (list/foldl (list/car lst) (lambda (acc x) (str/concat acc sep x)) (list/cdr lst))))
 
-;; keep the items for which (f x) is #true
-(defun grep (f lst)
-    (fold/r () (lambda (x acc) (if (true? (f x)) (cons x acc) acc)) lst))
+;; (list/sum lst) adds up a list of numbers.
+(defun list/sum (lst) (list/foldl 0 math/+ lst))
 
-;; drop the items for which (f x) is #true
-(defun filter (f lst)
-    (fold/r () (lambda (x acc) (if (false? (f x)) (cons x acc) acc)) lst))
+;; (list/product lst) multiplies a list of numbers together.
+(defun list/product (lst) (list/foldl 1 math/* lst))
 
-(defun skip (n lst)
-    (if (== n 0) lst
-        (skip (dec n) (cdr lst))))
+;; (list/map f lst) is the list of (f x) for each item.
+(defun list/map (f lst)
+    (list/foldr () (lambda (x acc) (list/cons (f x) acc)) lst))
 
-(defun take (n lst)
-    (if (== n 0) ()
-        (cons (car lst) (take (dec n) (cdr lst)))))
+;; (list/grep f lst) keeps the items for which (f x) is #true.
+(defun list/grep (f lst)
+    (list/foldr () (lambda (x acc) (if (type/true? (f x)) (list/cons x acc) acc)) lst))
 
-(defun nth (i lst)
+;; (list/filter f lst) drops the items for which (f x) is #true.
+(defun list/filter (f lst)
+    (list/foldr () (lambda (x acc) (if (type/false? (f x)) (list/cons x acc) acc)) lst))
+
+;; (list/skip n lst) is the list without its first n items.
+(defun list/skip (n lst)
+    (if (cmp/== n 0) lst
+        (list/skip (math/dec n) (list/cdr lst))))
+
+;; (list/take n lst) is the first n items.
+(defun list/take (n lst)
+    (if (cmp/== n 0) ()
+        (list/cons (list/car lst) (list/take (math/dec n) (list/cdr lst)))))
+
+;; (list/nth i lst) is the item at position i, counting from 0; () if the
+;; list is too short.
+(defun list/nth (i lst)
     (cond
-        ((nil? lst) ())
-        ((== i 0)   (car lst))
-        (#true      (nth (dec i) (cdr lst)))))
+        ((type/nil? lst) ())
+        ((cmp/== i 0)    (list/car lst))
+        (#true           (list/nth (math/dec i) (list/cdr lst)))))
 
-(defun find (f lst)
+;; (list/find f lst) is the first item for which (f x) is true, or ().
+(defun list/find (f lst)
     (cond
-        ((nil? lst)    ())
-        ((f (car lst)) (car lst))
-        (#true         (find f (cdr lst)))))
+        ((type/nil? lst)    ())
+        ((f (list/car lst)) (list/car lst))
+        (#true              (list/find f (list/cdr lst)))))
 
-(defun member? (x lst)
+;; (list/member? x lst) is whether x is one of the items.
+(defun list/member? (x lst)
     (cond
-        ((nil? lst)         #false)
-        ((eq? x (car lst))  #true)
-        (#true              (member? x (cdr lst)))))
+        ((type/nil? lst)              #false)
+        ((cmp/eq? x (list/car lst))   #true)
+        (#true                        (list/member? x (list/cdr lst)))))
 
-;; (range start end step) includes both ends when the step lands on end.
-(defun range (start end step)
-    (if (>= start end)
-        (list end)
-        (cons start (range (+ start step) end step))))
+;; (list/range start end step) counts from start to end. Both ends are
+;; included when the step lands on end.
+(defun list/range (start end step)
+    (if (cmp/>= start end)
+        (list/list end)
+        (list/cons start (list/range (math/+ start step) end step))))
+
+;; (list/assoc key value table) adds a pair to an association list.
+(defun list/assoc (k v table)
+    (list/cons (list/list k v) table))
+
+;; (list/lookup key table) is the value stored under key in an association
+;; list, or the symbol not-found.
+(defun list/lookup (k table)
+    (cond
+        ((type/nil? table)                        :not-found)
+        ((cmp/eq? k (list/car (list/car table)))  (list/cadr (list/car table)))
+        (#true                                    (list/lookup k (list/cdr table)))))
 
 ;; -----------------------------------------------------------------------------
-;; Association lists
+;; Short names
+;;
+;; An alias is another name for the same global, not a copy: redefine
+;; list/map and map follows. A program that defines its own map simply
+;; takes the short name back.
 ;; -----------------------------------------------------------------------------
 
-(defun assoc (k v table)
-    (cons (list k v) table))
+(alias + math/+)   (alias - math/-)   (alias * math/*)   (alias / math//)   (alias % math/%)
+(alias max math/max)       (alias min math/min)       (alias pow math/pow)
+(alias abs math/abs)       (alias sqrt math/sqrt)     (alias exp math/exp)
+(alias sin math/sin)       (alias cos math/cos)       (alias tan math/tan)
+(alias floor math/floor)   (alias ceil math/ceil)     (alias round math/round)
+(alias trunc math/trunc)   (alias rand math/rand)     (alias PI math/PI)
+(alias inc math/inc)       (alias dec math/dec)
 
-(defun lookup (k table)
-    (cond
-        ((nil? table)              :not-found)
-        ((eq? k (car (car table))) (cadr (car table)))
-        (#true                     (lookup k (cdr table)))))
+(alias == cmp/==)   (alias = cmp/=)     (alias != cmp/!=)
+(alias < cmp/<)     (alias <= cmp/<=)   (alias > cmp/>)     (alias >= cmp/>=)
+(alias eq? cmp/eq?) (alias ne? cmp/ne?) (alias not cmp/not)
+
+(alias nil? type/nil?)         (alias atom? type/atom?)       (alias list? type/list?)
+(alias cons? type/cons?)       (alias sym? type/sym?)         (alias str? type/str?)
+(alias num? type/num?)         (alias bool? type/bool?)       (alias literal? type/literal?)
+(alias lambda? type/lambda?)   (alias builtin? type/builtin?) (alias callable? type/callable?)
+(alias continuation? type/continuation?)
+(alias true? type/true?)       (alias false? type/false?)     (alias type-of type/of)
+
+(alias cons list/cons)   (alias car list/car)     (alias cdr list/cdr)
+(alias cadr list/cadr)   (alias cddr list/cddr)   (alias caddr list/caddr)
+(alias head list/car)    (alias tail list/cdr)    (alias list list/list)
+
+(alias foldl list/foldl)       (alias foldr list/foldr)
+(alias length list/length)     (alias reverse list/reverse)   (alias append list/append)
+(alias sum list/sum)           (alias product list/product)
+(alias map list/map)           (alias grep list/grep)         (alias filter list/filter)
+(alias skip list/skip)         (alias take list/take)         (alias nth list/nth)
+(alias find list/find)         (alias member? list/member?)   (alias range list/range)
+(alias assoc list/assoc)       (alias lookup list/lookup)
+
+(alias concat str/concat)   (alias ~ str/~)
+
+(alias print io/print)   (alias pprint io/pprint)
+
+(alias handle ctl/handle)   (alias perform ctl/perform)   (alias resume ctl/resume)
+(alias apply ctl/apply)     (alias dotimes ctl/dotimes)
+
+(alias raise err/raise)   (alias try err/try)   (alias error? err/error?)
+
+(alias @ARGV sys/argv)

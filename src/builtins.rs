@@ -14,55 +14,149 @@ use crate::word::*;
 const ANY: usize = usize::MAX;
 
 macro_rules! builtins {
-    ($( $variant:ident $name:literal $arity:expr; )*) => {
+    ($( $variant:ident $name:literal $arity:expr, $usage:literal, $doc:literal; )*) => {
         #[derive(Clone, Copy, PartialEq, Eq)]
         pub enum B { $( $variant ),* }
-        /// (name, arity, which). The position is the builtin's id.
-        pub const BUILTINS: &[(&str, usize, B)] = &[ $( ($name, $arity, B::$variant) ),* ];
+        /// (name, arity, which, usage, description). The position is the
+        /// builtin's id. The last two are what the documentation browser
+        /// shows, since a builtin has no Slight source.
+        pub const BUILTINS: &[(&str, usize, B, &str, &str)] =
+            &[ $( ($name, $arity, B::$variant, $usage, $doc) ),* ];
     };
 }
 
 builtins! {
-    // numbers
-    Add "+" 2; Sub "-" 2; Mul "*" 2; Div "/" 2; Rem "%" 2;
-    Max "max" 2; Min "min" 2; Pow "pow" 2;
-    Abs "abs" 1; Cos "cos" 1; Sin "sin" 1; Tan "tan" 1; Exp "exp" 1; Sqrt "sqrt" 1;
-    Ceil "ceil" 1; Floor "floor" 1; Round "round" 1; Trunc "trunc" 1;
-    Rand "rand" 1; Hex "hex" 1; FormatNum "format-num" ANY;
-    // strings
-    Tilde "~" 2; Uc "uc" 1; Lc "lc" 1; Concat "concat" ANY; StrJoin "str-join" 2;
-    Substring "substring" 3; StrSpliceAt "str-splice-at" 3; StrSplitAt "str-split-at" 2;
-    IndexOf "index-of" 2; LastIndexOf "last-index-of" 2;
-    StartsWith "starts-with" 2; EndsWith "ends-with" 2;
-    PadEnd "pad-end" 3; PadStart "pad-start" 3; StrRepeat "str-repeat" 2;
-    StrSplit "str-split" 2; StrLen "str-len" 1;
-    // ordering and equality
-    NumEq "==" 2; NumEqAlias "=" 2; NumNe "!=" 2; Le "<=" 2; Lt "<" 2; Ge ">=" 2; Gt ">" 2;
-    Eq "eq?" 2; Ne "ne?" 2;
-    // predicates
-    IsNil "nil?" 1; IsNull "null?" 1; IsAtom "atom?" 1; IsList "list?" 1;
-    IsCons "cons?" 1; IsPair "pair?" 1; IsSym "sym?" 1; IsStr "str?" 1; IsNum "num?" 1;
-    IsBool "bool?" 1; IsLiteral "literal?" 1; IsLambda "lambda?" 1; IsBuiltin "builtin?" 1;
-    IsCallable "callable?" 1; IsContinuation "continuation?" 1; IsTrue "true?" 1; IsFalse "false?" 1; TypeOf "type-of" 1;
-    Not "not" 1;
-    // pairs and lists
-    Cons "cons" 2; Car "car" 1; Cdr "cdr" 1; Head "head" 1; Tail "tail" 1;
-    Cadr "cadr" 1; Cddr "cddr" 1; Caddr "caddr" 1; List "list" ANY;
-    // dictionaries: immutable maps from integers, symbols or booleans
-    DictGet "dict-get" 3; DictPut "dict-put" 3; DictDel "dict-del" 2;
-    DictHas "dict-has?" 2; DictKeys "dict-keys" 1;
-    // input and output: a completion queue (see io.rs)
-    IoSubmit "io-submit" 1; IoPoll "io-poll" 1; IoCancel "io-cancel" 1; IoPending "io-pending" 0;
-    Now "now" 0; Localtime "localtime" 0;
-    // utilities
-    Print "print" ANY; Pprint "pprint" 1; AstToStr "ast->str" 1; Gensym "gensym" 0;
-    Apply "apply" 2; Raise "raise" 1; Parse "parse" 1; Eval "eval" 1;
-    // the scheduler's hot path (see sched.rs); used by lib/Process.slight
-    SchedNew "sched/new" 0; SchedFree "sched/free" 1; SchedRun "sched/run" 1;
-    SchedSpawn "sched/spawn" 3; SchedWake "sched/wake" 4; SchedResume "sched/resume" 4;
-    SchedKill "sched/kill" 2;
-    // control
-    Handle "handle" 2; Perform "perform" 1; Resume "resume" 2; Trace "trace" 1;
+    // math/
+    Add "math/+" 2, "(math/+ a b)", "The sum of two numbers.";
+    Sub "math/-" 2, "(math/- a b)", "a minus b.";
+    Mul "math/*" 2, "(math/* a b)", "The product of two numbers.";
+    Div "math//" 2, "(math// a b)", "a divided by b. The result is whole when it divides exactly, and a fraction otherwise.";
+    Rem "math/%" 2, "(math/% a b)", "The remainder of a divided by b, with the sign of a.";
+    Max "math/max" 2, "(math/max a b)", "The larger of two numbers.";
+    Min "math/min" 2, "(math/min a b)", "The smaller of two numbers.";
+    Pow "math/pow" 2, "(math/pow a b)", "a raised to the power b.";
+    Abs "math/abs" 1, "(math/abs n)", "n without its sign.";
+    Cos "math/cos" 1, "(math/cos n)", "The cosine of n radians.";
+    Sin "math/sin" 1, "(math/sin n)", "The sine of n radians.";
+    Tan "math/tan" 1, "(math/tan n)", "The tangent of n radians.";
+    Exp "math/exp" 1, "(math/exp n)", "e raised to the power n.";
+    Sqrt "math/sqrt" 1, "(math/sqrt n)", "The square root of n.";
+    Ceil "math/ceil" 1, "(math/ceil n)", "The smallest whole number not below n.";
+    Floor "math/floor" 1, "(math/floor n)", "The largest whole number not above n.";
+    Round "math/round" 1, "(math/round n)", "The nearest whole number; a half rounds up.";
+    Trunc "math/trunc" 1, "(math/trunc n)", "n with its fraction removed.";
+    Rand "math/rand" 1, "(math/rand n)", "A random whole number from 0 up to but not including n.";
+    Hex "math/hex" 1, "(math/hex string)", "The number written in hexadecimal in a string.";
+
+    // str/
+    Tilde "str/~" 2, "(str/~ a b)", "Two strings joined. Both must be strings; see str/concat for anything else.";
+    Concat "str/concat" ANY, "(str/concat value ...)", "Every argument as text, joined. Strings are taken as they are; other values as they would be written.";
+    StrJoin "str/join" 2, "(str/join separator list)", "The items of a list as text, with the separator between them.";
+    StrLen "str/len" 1, "(str/len s)", "The number of characters in a string.";
+    Substring "str/sub" 3, "(str/sub s start end)", "The characters from start up to but not including end. Positions count from 0 and are clamped to the string.";
+    StrSplit "str/split" 2, "(str/split s separator)", "The pieces of a string between occurrences of the separator, as a list. An empty separator gives the characters.";
+    StrSplitAt "str/split-at" 2, "(str/split-at s i)", "A list of two strings: the first i characters, and the rest.";
+    StrSpliceAt "str/splice-at" 3, "(str/splice-at s i text)", "s with text inserted at position i. With () in place of text, s with the character before position i removed.";
+    StrRepeat "str/repeat" 2, "(str/repeat s n)", "s repeated n times.";
+    IndexOf "str/index-of" 2, "(str/index-of s part)", "The position of the first occurrence of part in s, or -1.";
+    LastIndexOf "str/last-index-of" 2, "(str/last-index-of s part)", "The position of the last occurrence of part in s, or -1.";
+    StartsWith "str/starts-with" 2, "(str/starts-with s part)", "Whether s begins with part.";
+    EndsWith "str/ends-with" 2, "(str/ends-with s part)", "Whether s ends with part.";
+    PadStart "str/pad-start" 3, "(str/pad-start s width fill)", "s made at least width characters long by repeating fill in front of it.";
+    PadEnd "str/pad-end" 3, "(str/pad-end s width fill)", "s made at least width characters long by repeating fill after it.";
+    Uc "str/uc" 1, "(str/uc s)", "s in upper case.";
+    Lc "str/lc" 1, "(str/lc s)", "s in lower case.";
+    FormatNum "str/format-num" ANY, "(str/format-num n width [fill])", "A number as text, padded in front to width characters with fill, or with spaces.";
+    AstToStr "str/repr" 1, "(str/repr value)", "A value as it would be written in a program, as a string. Strings keep their quotes.";
+    ToSym "str/to-sym" 1, "(str/to-sym s)", "The symbol whose name is the string s.";
+
+    // cmp/
+    NumEq "cmp/==" 2, "(cmp/== a b)", "Whether two numbers, two strings or two booleans are equal. Mixing kinds is an error; see cmp/eq? for any two values.";
+    NumEqAlias "cmp/=" 2, "(cmp/= a b)", "The same as cmp/==.";
+    NumNe "cmp/!=" 2, "(cmp/!= a b)", "Whether two numbers, two strings or two booleans differ.";
+    Le "cmp/<=" 2, "(cmp/<= a b)", "Whether a comes before b or equals it. Numbers by size, strings by character, #false before #true.";
+    Lt "cmp/<" 2, "(cmp/< a b)", "Whether a comes before b.";
+    Ge "cmp/>=" 2, "(cmp/>= a b)", "Whether a comes after b or equals it.";
+    Gt "cmp/>" 2, "(cmp/> a b)", "Whether a comes after b.";
+    Eq "cmp/eq?" 2, "(cmp/eq? a b)", "Whether two values are the same: lists by their contents, strings and numbers by value, everything else by identity.";
+    Ne "cmp/ne?" 2, "(cmp/ne? a b)", "Whether two values differ; the opposite of cmp/eq?.";
+    Not "cmp/not" 1, "(cmp/not value)", "#true if the value is #false or (), and #false otherwise.";
+
+    // type/
+    TypeOf "type/of" 1, "(type/of value)", "The kind of a value, as a symbol: num str sym bool nil cons lambda builtin continuation dict scheduler.";
+    IsNil "type/nil?" 1, "(type/nil? value)", "Whether the value is (), the empty list.";
+    IsAtom "type/atom?" 1, "(type/atom? value)", "Whether the value is neither a pair nor ().";
+    IsList "type/list?" 1, "(type/list? value)", "Whether the value is a pair or ().";
+    IsCons "type/cons?" 1, "(type/cons? value)", "Whether the value is a pair.";
+    IsSym "type/sym?" 1, "(type/sym? value)", "Whether the value is a symbol.";
+    IsStr "type/str?" 1, "(type/str? value)", "Whether the value is a string.";
+    IsNum "type/num?" 1, "(type/num? value)", "Whether the value is a number.";
+    IsBool "type/bool?" 1, "(type/bool? value)", "Whether the value is #true or #false.";
+    IsLiteral "type/literal?" 1, "(type/literal? value)", "Whether the value is a number, a string or a boolean.";
+    IsLambda "type/lambda?" 1, "(type/lambda? value)", "Whether the value is a function written in Slight.";
+    IsBuiltin "type/builtin?" 1, "(type/builtin? value)", "Whether the value is a function supplied by the host.";
+    IsCallable "type/callable?" 1, "(type/callable? value)", "Whether the value can be called: a lambda or a builtin.";
+    IsContinuation "type/continuation?" 1, "(type/continuation? value)", "Whether the value is a continuation.";
+    IsTrue "type/true?" 1, "(type/true? value)", "Whether the value is exactly #true.";
+    IsFalse "type/false?" 1, "(type/false? value)", "Whether the value is exactly #false.";
+
+    // list/
+    Cons "list/cons" 2, "(list/cons first rest)", "A pair. With a list as rest, the list with first added at the front.";
+    Car "list/car" 1, "(list/car pair)", "The first of a pair: the first item of a list.";
+    Cdr "list/cdr" 1, "(list/cdr pair)", "The rest of a pair: a list without its first item.";
+    Cadr "list/cadr" 1, "(list/cadr list)", "The second item of a list.";
+    Cddr "list/cddr" 1, "(list/cddr list)", "A list without its first two items.";
+    Caddr "list/caddr" 1, "(list/caddr list)", "The third item of a list.";
+    List "list/list" ANY, "(list/list item ...)", "A list of the arguments.";
+
+    // dict/
+    DictGet "dict/get" 3, "(dict/get dict key default)", "The value stored under key, or default if there is none. Keys are integers, symbols or booleans; () is the empty dictionary.";
+    DictPut "dict/put" 3, "(dict/put dict key value)", "A dictionary like dict but with value stored under key. dict itself is unchanged.";
+    DictDel "dict/del" 2, "(dict/del dict key)", "A dictionary like dict but without key.";
+    DictHas "dict/has?" 2, "(dict/has? dict key)", "Whether anything is stored under key.";
+    DictKeys "dict/keys" 1, "(dict/keys dict)", "The keys of a dictionary, as a list.";
+
+    // io/
+    Print "io/print" ANY, "(io/print value ...)", "Write the arguments as text, then a newline. Strings are written without quotes.";
+    Pprint "io/pprint" 1, "(io/pprint value)", "Write a value as it would appear in a program, then a newline.";
+    Now "io/now" 0, "(io/now)", "Milliseconds since the start of 1970.";
+    Localtime "io/localtime" 0, "(io/localtime)", "The date and time, in UTC, as a string.";
+    IoSubmit "io/submit" 1, "(io/submit request)", "Start an operation and give its ticket at once. Requests: (sleep ms) (slurp path) (spew path data) (read-line) (next stream). A request that makes no sense gives (error payload) instead of a ticket. Used by the scheduler; programs call io/sleep and the like.";
+    IoPoll "io/poll" 1, "(io/poll ms)", "The next finished operation, as (ticket result), waiting at most ms milliseconds; () if there is none. With () for ms, waits as long as anything is outstanding.";
+    IoCancel "io/cancel" 1, "(io/cancel ticket)", "Lose interest in an operation. Gives the ticket.";
+    IoPending "io/pending" 0, "(io/pending)", "How many operations are outstanding.";
+
+    // code/
+    Parse "code/parse" 1, "(code/parse string)", "The first form in a string, as data; () if there is none.";
+    Eval "code/eval" 1, "(code/eval data)", "Evaluate data as a top-level form, so it may define globals. Code made this way is never reclaimed.";
+    Gensym "code/gensym" 0, "(code/gensym)", "A symbol different from every other.";
+
+    // sys/: the running system, for tools such as the documentation browser
+    SysGlobals "sys/globals" 0, "(sys/globals)", "The name of every global that has a value, aliases included, as a sorted list of symbols.";
+    SysValue "sys/value" 1, "(sys/value name)", "The value of the global called name.";
+    SysSource "sys/source" 1, "(sys/source name)", "Where a global was defined and the text of its definition, as (file line text); () for a builtin or anything with no source.";
+    SysDoc "sys/doc" 1, "(sys/doc name)", "The documentation of a global: the comment above its definition, or for a builtin its usage and description. () if there is none.";
+    SysAlias "sys/alias" 1, "(sys/alias name)", "The name this one is an alias of, or ().";
+    SysPrivate "sys/private?" 1, "(sys/private? name)", "Whether the name was defined with defun- or define-.";
+
+    // err/
+    Raise "err/raise" 1, "(err/raise value)", "Raise (error raised value).";
+
+    // ctl/
+    Handle "ctl/handle" 2, "(ctl/handle thunk handler)", "Call thunk. If it performs, call (handler payload k) and give that as the result; k is the rest of what thunk had to do. If it never performs, give its value.";
+    Perform "ctl/perform" 1, "(ctl/perform payload)", "Stop here and call the nearest handler with the payload and a continuation. Gives whatever the continuation is later resumed with.";
+    Resume "ctl/resume" 2, "(ctl/resume k value)", "Carry on from where k was captured, giving value as the result of its perform. A continuation can be resumed once.";
+    Trace "ctl/trace" 1, "(ctl/trace k)", "The calls waiting in a continuation that has not been resumed, innermost first, as a list of strings.";
+    Apply "ctl/apply" 2, "(ctl/apply f arguments)", "Call f with the items of a list as its arguments.";
+
+    // sched/: the host half of the process scheduler. See lib/Process.slight.
+    SchedNew "sched/new" 0, "(sched/new)", "A new scheduler. Internal to the process library.";
+    SchedFree "sched/free" 1, "(sched/free s)", "Discard a scheduler. Internal to the process library.";
+    SchedRun "sched/run" 1, "(sched/run s)", "Run processes until one performs an effect the host does not handle. Gives (pid effect k), or poll when I/O should be checked, or () when nothing can run. Internal to the process library.";
+    SchedSpawn "sched/spawn" 3, "(sched/spawn s pid thunk)", "Register a process and queue it. Internal to the process library.";
+    SchedWake "sched/wake" 4, "(sched/wake s pid k value)", "Queue a parked process at the back. Internal to the process library.";
+    SchedResume "sched/resume" 4, "(sched/resume s pid k value)", "Queue a parked process at the front, so that it runs next. Internal to the process library.";
+    SchedKill "sched/kill" 2, "(sched/kill s pid)", "Forget a process. Internal to the process library.";
 }
 
 impl Vm {
@@ -71,7 +165,7 @@ impl Vm {
     pub(crate) fn call_builtin(&mut self, id: u32, rev: Word) -> Step<()> {
         if id as usize >= BUILTINS.len() {
             // a host builtin: arguments in order, as a slice
-            let (_, arity, f) = self.host_fns[id as usize - BUILTINS.len()];
+            let (_, arity, f, _, _) = self.host_fns[id as usize - BUILTINS.len()];
             let mut args = Vec::new();
             let mut p = rev;
             while p != Word::NIL {
@@ -88,7 +182,7 @@ impl Vm {
             self.ret(value);
             return Ok(());
         }
-        let (_, arity, which) = BUILTINS[id as usize];
+        let (_, arity, which, _, _) = BUILTINS[id as usize];
         if which == B::List {
             // Reverse in place: each cell is freed and at once reused.
             let (mut out, mut p) = (Word::NIL, rev);
@@ -294,10 +388,10 @@ impl Vm {
             B::Eq => Word::bool(self.equal(x, y)),
             B::Ne => Word::bool(!self.equal(x, y)),
 
-            B::IsNil | B::IsNull => Word::bool(x == Word::NIL),
+            B::IsNil => Word::bool(x == Word::NIL),
             B::IsAtom => Word::bool(x != Word::NIL && !self.heap.is(x, PAIR)),
             B::IsList => Word::bool(x == Word::NIL || self.heap.is(x, PAIR)),
-            B::IsCons | B::IsPair => Word::bool(self.heap.is(x, PAIR)),
+            B::IsCons => Word::bool(self.heap.is(x, PAIR)),
             B::IsSym => Word::bool(x.as_imm(SUB_SYM).is_some()),
             B::IsStr => Word::bool(self.heap.is(x, STR)),
             B::IsNum => Word::bool(self.is_num(x)),
@@ -341,8 +435,8 @@ impl Vm {
             B::Not => Word::bool(!x.truthy()),
 
             B::Cons => self.cons(x, y),
-            B::Car | B::Head => self.want_pair(x, 0)?,
-            B::Cdr | B::Tail => self.want_pair(x, 1)?,
+            B::Car => self.want_pair(x, 0)?,
+            B::Cdr => self.want_pair(x, 1)?,
             B::Cadr => {
                 let rest = self.want_pair(x, 1)?;
                 self.want_pair(rest, 0)?
@@ -465,6 +559,51 @@ impl Vm {
             B::AstToStr => {
                 let text = self.show(x);
                 self.heap.alloc_str(&text)
+            }
+            B::SysGlobals => {
+                let mut names: Vec<u32> = self
+                    .global_ids
+                    .iter()
+                    .filter(|&(_, &slot)| self.globals[slot as usize] != Word::UNBOUND)
+                    .map(|(&name, _)| name)
+                    .collect();
+                names.sort_by(|a, b| self.symbols[*a as usize].cmp(&self.symbols[*b as usize]));
+                let names: Vec<Word> = names.into_iter().map(Word::sym).collect();
+                self.list(PAIR, &names)
+            }
+            B::SysValue | B::SysSource | B::SysDoc | B::SysAlias | B::SysPrivate => {
+                let Some(name) = x.as_imm(SUB_SYM) else {
+                    return self.raise("not-a-symbol", x);
+                };
+                match which {
+                    B::SysValue => match self.global_ids.get(&name).map(|&slot| self.globals[slot as usize]) {
+                        Some(value) if value != Word::UNBOUND => value,
+                        _ => return self.raise("unbound", x),
+                    },
+                    B::SysAlias => self.aliases.get(&name).map_or(Word::NIL, |&target| Word::sym(target)),
+                    B::SysPrivate => Word::bool(self.private.contains(&name)),
+                    B::SysSource => match self.definition(name) {
+                        None => Word::NIL,
+                        Some((file, line, text, _)) => {
+                            let items = [self.heap.alloc_str(&file), Word::int(line as i32).unwrap(), self.heap.alloc_str(&text)];
+                            self.list(PAIR, &items)
+                        }
+                    },
+                    _ => {
+                        let doc = match self.definition(name) {
+                            Some((_, _, _, doc)) => doc,
+                            None => self.builtin_doc(name),
+                        };
+                        match doc {
+                            Some(doc) if !doc.is_empty() => self.heap.alloc_str(&doc),
+                            _ => Word::NIL,
+                        }
+                    }
+                }
+            }
+            B::ToSym => {
+                let name = self.want_str(x)?;
+                Word::sym(self.intern(&name))
             }
             B::Gensym => {
                 self.gensyms += 1;

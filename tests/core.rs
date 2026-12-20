@@ -55,12 +55,12 @@ fn recursion() {
 #[test]
 fn lists() {
     assert_eq!(
-        ok("(defun map (f xs) (if (null? xs) '() (cons (f (car xs)) (map f (cdr xs)))))
+        ok("(defun map (f xs) (if (nil? xs) '() (cons (f (car xs)) (map f (cdr xs)))))
             (map (lambda (x) (* x x)) (list 1 2 3 4))"),
         "(1 4 9 16)"
     );
     assert_eq!(ok("(cons 1 2)"), "(1 . 2)");
-    assert_eq!(ok("(pair? '(1))"), "#t");
+    assert_eq!(ok("(cons? '(1))"), "#t");
     assert_eq!(ok("(list)"), "()");
     assert_eq!(ok("(eq? 'a 'a)"), "#t");
 }
@@ -80,12 +80,14 @@ fn deep_non_tail_recursion_lives_on_the_heap() {
 
 #[test]
 fn tail_calls_run_in_constant_space() {
-    let mut vm = Vm::new();
+    let mut vm = Vm::with_prelude();
     let v = vm
         .eval_str("(defun loop (i acc) (if (= i 0) acc (loop (- i 1) (+ acc 1)))) (loop 1000000 0)")
         .unwrap();
     assert_eq!(vm.show(v), "1000000");
-    assert!(vm.heap.capacity() <= 2048, "heap grew to {} cells", vm.heap.capacity());
+    // not counting the library's code, which is permanent
+    let cells = vm.heap.dynamic_capacity();
+    assert!(cells <= 2048, "heap grew to {cells} cells");
     assert!(vm.heap.collections > 0);
 }
 
@@ -102,7 +104,7 @@ fn uncaught_errors_end_the_run() {
 
 #[test]
 fn the_machine_is_usable_after_an_error() {
-    let mut vm = Vm::new();
+    let mut vm = Vm::with_prelude();
     assert!(vm.eval_str("(car 5)").is_err());
     let v = vm.eval_str("(+ 1 2)").unwrap();
     assert_eq!(vm.show(v), "3");

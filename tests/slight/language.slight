@@ -80,6 +80,6 @@
     (ok (and (callable? car) (callable? inc) (lambda? inc) (builtin? car)) "callable predicates")
     (ok (and (true? #true) (false? #false) (not (true? 1))) "true? and false? are strict")
     (ok (eq? (list 1 (list "a" 2.5)) (list 1 (list "a" 2.5))) "eq? is structural")
-    (ok (sym? (gensym)) "gensym")
-    (ok (ne? (gensym) (gensym)) "gensyms differ")
+    (ok (sym? (code/gensym)) "code/gensym")
+    (ok (ne? (code/gensym) (code/gensym)) "gensyms differ")
 ))

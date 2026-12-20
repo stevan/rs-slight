@@ -23,7 +23,16 @@
 //!   (cond (test body ...) ...)    -> nested IFs
 //!   (case topic (value body ...)) -> LET topic, then IFs on (eq? topic value)
 //!   (and a b ...), (or a b ...)   -> LET a, then IF on it
-//!   (fork body ...)               -> (spawn (lambda () body ...))
+//!   (fork body ...)               -> (proc/spawn (lambda () body ...))
+//!
+//! Three top-level forms manage names and produce no code of their own:
+//!
+//!   (alias new old)     make `new` another name for the global `old`. Both
+//!                       resolve to one slot, so redefining `old` is seen
+//!                       through `new`. A later definition of `new` gives it
+//!                       a slot of its own again.
+//!   (defun- ...)        as defun and define, and the name is recorded as
+//!   (define- ...)       private: an implementation detail of its library.
 //!
 //! Code is allocated permanent: the collector neither frees nor scans it.
 //!
@@ -186,11 +195,32 @@ impl Vm {
                 if s == sp.let_ {
                     return self.resolve_seq(&[d], scope, false);
                 }
-                if s == sp.defun && !top {
+                if (s == sp.defun || s == sp.defun_private) && !top {
                     // a local function: bound like a let, for the rest of the sequence
                     return self.resolve_seq(&[d], scope, false);
                 }
-                if s == sp.define || s == sp.defun {
+                if s == sp.alias {
+                    let names: Vec<Option<u32>> = items[1..].iter().map(|n| n.as_imm(SUB_SYM)).collect();
+                    let (true, [Some(new), Some(old)]) = (top, names.as_slice()) else {
+                        return bad(self, "alias expects (alias new old), at top level");
+                    };
+                    let Some(&slot) = self.global_ids.get(old) else {
+                        return bad(self, "alias of a name that is not defined");
+                    };
+                    if self.global_ids.get(new).is_some_and(|&existing| existing != slot) {
+                        return bad(self, "alias would replace an existing name");
+                    }
+                    // an alias of an alias is an alias of what that names
+                    let target = self.aliases.get(old).copied().unwrap_or(*old);
+                    self.global_ids.insert(*new, slot);
+                    self.aliases.insert(*new, target);
+                    self.note_definition(*new);
+                    return Ok(self.code(&[Word::op(OP_QUOTE), Word::sym(*new)]));
+                }
+                let private = s == sp.define_private || s == sp.defun_private;
+                let is_define = s == sp.define || s == sp.define_private;
+                let is_defun = s == sp.defun || s == sp.defun_private;
+                if is_define || is_defun {
                     if !top {
                         return bad(self, "define is only allowed at top level");
                     }
@@ -198,18 +228,29 @@ impl Vm {
                     let (Some(name), true) = (name, items.len() >= 3) else {
                         return bad(self, "malformed definition");
                     };
-                    let value = if s == sp.define {
+                    let value = if is_define {
                         if items.len() != 3 {
                             return bad(self, "define expects (define name value)");
                         }
-                        self.resolve(items[2], scope, false)?
+                        // the value may still mean what the name used to
+                        let value = self.resolve(items[2], scope, false)?;
+                        self.unalias(name);
+                        value
                     } else {
                         if items.len() < 4 {
                             return bad(self, "defun expects (defun name (params) body ...)");
                         }
-                        // Recursion goes through the global table, so no self slot.
+                        // Recursion goes through the global table, so no self
+                        // slot; and the body must see the new function.
+                        self.unalias(name);
                         self.resolve_lambda(None, name, items[2], &items[3..], scope)?
                     };
+                    if private {
+                        self.private.insert(name);
+                    } else {
+                        self.private.remove(&name);
+                    }
+                    self.note_definition(name);
                     let g = Word::global(self.global_id(name));
                     return Ok(self.code(&[Word::op(OP_DEFINE), g, value]));
                 }
@@ -220,6 +261,27 @@ impl Vm {
             call.push(self.resolve(it, scope, false)?);
         }
         Ok(self.code(&call))
+    }
+
+    /// A name that is being defined stops being an alias, and gets a slot
+    /// of its own. Code resolved earlier keeps meaning what it meant.
+    fn unalias(&mut self, name: u32) {
+        if self.aliases.remove(&name).is_some() {
+            self.global_ids.remove(&name);
+        }
+    }
+
+    /// Remember where a global's definition is in its source text.
+    fn note_definition(&mut self, name: u32) {
+        match self.cur_form {
+            Some(span) => {
+                self.defs.insert(name, span);
+                self.def_recorded = true;
+            }
+            None => {
+                self.defs.remove(&name); // made by code/eval: no text to show
+            }
+        }
     }
 
     /// `cond` clauses, or `case` clauses when `eq` is given. In a case the
@@ -378,7 +440,8 @@ impl Vm {
             _ => return Ok(None),
         };
         let is_let = head == self.special.let_;
-        if !is_let && !(head == self.special.defun && !top) {
+        let is_defun = head == self.special.defun || head == self.special.defun_private;
+        if !is_let && !(is_defun && !top) {
             return Ok(None);
         }
         let items = self.items(form)?;

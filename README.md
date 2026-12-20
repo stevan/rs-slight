@@ -56,7 +56,7 @@ after `--` is given to the program as the list `@ARGV`.
 | `(cond (test body ...) ...)` | first true test wins |
 | `(case topic (value body ...) ... (#true default ...))` | compares with `eq?` |
 | `(and a b ...)`, `(or a b ...)` | short-circuit; give the deciding value |
-| `(fork body ...)` | `(spawn (lambda () body ...))` |
+| `(fork body ...)` | `(proc/spawn (lambda () body ...))` |
 
 The last five are rewritten by the resolver into `if` and `let`; the machine
 never sees them.
@@ -77,28 +77,28 @@ integer overflow becomes a float instead of an error.
 **Builtins**
 
 - Numbers: `+ - * / % max min pow abs sqrt exp sin cos tan floor ceil round
-  trunc rand hex format-num PI`
-- Strings: `~ concat str-join str-len substring str-split str-split-at
-  str-splice-at str-repeat index-of last-index-of starts-with ends-with
-  pad-start pad-end uc lc`
+  trunc rand hex str/format-num PI`
+- Strings: `~ concat str/join str/len str/sub str/split str/split-at
+  str/splice-at str/repeat str/index-of str/last-index-of str/starts-with str/ends-with
+  str/pad-start str/pad-end uc lc`
 - Ordering: `== != < <= > >=` on two numbers, two strings or two booleans
   (`=` is the same as `==`)
 - Equality: `eq? ne?`, structural
 - Predicates: `nil? atom? list? cons? sym? str? num? bool? literal? lambda?
   builtin? callable? true? false? not type-of`
 - Lists: `cons car cdr cadr cddr caddr head tail list`
-- Dictionaries: `dict-get dict-put dict-del dict-has? dict-keys`. Immutable
+- Dictionaries: `dict/get dict/put dict/del dict/has? dict/keys`. Immutable
   maps keyed by integers, symbols or booleans; `()` is the empty one, and
-  `dict-put` gives a new dictionary that shares all but one path with the old
+  `dict/put` gives a new dictionary that shares all but one path with the old
 - Utilities: `print` (any number of arguments, strings shown raw), `pprint`,
-  `ast->str`, `gensym`, `apply`, `raise`
-- Code as data: `(parse string)` gives the first form in a string;
-  `(eval datum)` evaluates data as a top-level form, so it can define and
+  `str/repr`, `code/gensym`, `apply`, `raise`
+- Code as data: `(code/parse string)` gives the first form in a string;
+  `(code/eval datum)` evaluates data as a top-level form, so it can define and
   redefine globals while a program runs
 - Control: `handle perform resume`
 
 **Prelude** (`lib/Prelude.slight`, written in the language): `try error? inc
-dec dotimes fold/l fold/r length reverse append concat-list sum product map grep filter
+dec dotimes foldl foldr length reverse append list/join sum product map grep filter
 skip take nth find member? range assoc lookup`.
 
 **Tests** (`lib/Test.slight`): `run-tests`, `ok`, `is`, `diag`, producing TAP.
@@ -107,7 +107,7 @@ Differences from ts-slight worth knowing:
 
 - `if` accepts any value as its test; ts-slight required a boolean.
 - A closure does not see `let` bindings made after it was created.
-- `fold/l` and `fold/r` are ordinary functions, so they can be passed around.
+- `foldl` and `foldr` are ordinary functions, so they can be passed around.
 - `type-of` gives a symbol (`:num`, `:str`, `:cons`, ...), not a string.
 - `apply` is a builtin and needs no `eval`.
 
@@ -126,7 +126,7 @@ Differences from ts-slight worth knowing:
 - Errors raised by the machine (`unbound`, `not-a-pair`, `arity`, ...) are
   delivered as `(perform '(error kind irritant))`, so a handler catches them
   and may even resume with a replacement value.
-- `(trace k)` gives the stack of a continuation that has not been resumed,
+- `(ctl/trace k)` gives the stack of a continuation that has not been resumed,
   as a list of strings, innermost first.
 
 ## Processes
@@ -136,33 +136,33 @@ control primitives.
 
 | Call | Meaning |
 |---|---|
-| `(run thunk)` | run `thunk` as process 1, with everything it spawns; gives its value |
-| `(spawn thunk)`, `(fork body ...)` | start a process; gives its pid |
-| `(self)`, `(parent)` | this process's pid, and its parent's |
-| `(send pid msg)` | put a message in a mailbox; never blocks |
-| `(recv)` | take the next message, waiting if there is none |
-| `(yield)` | let the other runnable processes go first |
-| `(join pid)` | wait for a process; gives its value or raises its error |
-| `(kill pid)` | end a process, which may be the caller |
-| `(sleep ms)` | wait, while other processes run |
-| `(slurp path)`, `(spew path data)` | read or write a whole file |
-| `(read-line)` | a line of standard input, or `()` at the end |
+| `(proc/run thunk)` | run `thunk` as process 1, with everything it spawns; gives its value |
+| `(proc/spawn thunk)`, `(fork body ...)` | start a process; gives its pid |
+| `(proc/self)`, `(proc/parent)` | this process's pid, and its parent's |
+| `(proc/send pid msg)` | put a message in a mailbox; never blocks |
+| `(proc/recv)` | take the next message, waiting if there is none |
+| `(proc/yield)` | let the other runnable processes go first |
+| `(proc/join pid)` | wait for a process; gives its value or raises its error |
+| `(proc/kill pid)` | end a process, which may be the caller |
+| `(io/sleep ms)` | wait, while other processes run |
+| `(io/slurp path)`, `(io/spew path data)` | read or write a whole file |
+| `(io/read-line)` | a line of standard input, or `()` at the end |
 
 ```
 (defun counter (n)
-    (let msg (recv))
+    (let msg (proc/recv))
     (case (car msg)
         (:add  (counter (+ n (cadr msg))))
-        (:get  (send (cadr msg) n) (counter n))
+        (:get  (proc/send (cadr msg) n) (counter n))
         (:stop n)))
 
-(run (lambda ()
+(proc/run (lambda ()
     (let c (fork (counter 0)))
-    (send c (list :add 5))
-    (send c (list :get (self)))
-    (print (recv))                  ; 5
-    (send c (list :stop))
-    (join c)))                      ; 5
+    (proc/send c (list :add 5))
+    (proc/send c (list :get (proc/self)))
+    (print (proc/recv))                  ; 5
+    (proc/send c (list :stop))
+    (proc/join c)))                      ; 5
 ```
 
 How it behaves:
@@ -184,7 +184,7 @@ How it behaves:
   itself stuck, `run` raises `(error deadlock pids)`.
 - **Other effects pass through.** An effect the scheduler does not know is
   performed again outside `run`, and the answer is handed back.
-- **I/O stops only the caller.** `sleep`, `slurp`, `spew` and `read-line`
+- **I/O stops only the caller.** `sleep`, `slurp`, `spew` and `io/read-line`
   park the calling process until the host has an answer. A failure is
   raised in that process as `(error io "message")`. Killing a process that
   is waiting cancels its request. These calls only work inside `run`.
@@ -219,13 +219,13 @@ queue through four builtins:
 
 | Call | Meaning |
 |---|---|
-| `(io-submit request)` | start an operation; gives a ticket at once |
-| `(io-poll ms)` | the next finished `(ticket result)`, waiting at most `ms`; `()` if none. `(io-poll ())` waits as long as anything is pending |
-| `(io-cancel ticket)` | lose interest in a ticket |
-| `(io-pending)` | how many tickets are outstanding |
+| `(io/submit request)` | start an operation; gives a ticket at once |
+| `(io/poll ms)` | the next finished `(ticket result)`, waiting at most `ms`; `()` if none. `(io/poll ())` waits as long as anything is pending |
+| `(io/cancel ticket)` | lose interest in a ticket |
+| `(io/pending)` | how many tickets are outstanding |
 
-Requests are `(sleep ms)`, `(slurp path)`, `(spew path data)` and
-`(read-line)`. A result is `(ok value)` or `(error payload)`.
+Requests are `(io/sleep ms)`, `(io/slurp path)`, `(io/spew path data)` and
+`(io/read-line)`. A result is `(ok value)` or `(error payload)`.
 
 The scheduler keeps a dictionary from ticket to parked process. While any
 ticket is outstanding it polls without waiting between turns; when no
@@ -238,7 +238,7 @@ cannot be polled for readiness, so they run on up to four worker threads,
 started on first use. Workers hand back plain Rust data, and only the
 interpreter thread turns it into heap values, so the heap is never locked.
 
-`(now)` gives milliseconds since 1970 and `(localtime)` a UTC date string;
+`(io/now)` gives milliseconds since 1970 and `(io/localtime)` a UTC date string;
 both answer immediately.
 
 ## The terminal
@@ -268,20 +268,20 @@ Events are data: `(key "a")`, `(key "c" ctrl)`, `(key enter)`,
 named key is a symbol.
 
 ```
-(defun keyboard (ui) (send ui (tty/read)) (keyboard ui))
+(defun keyboard (ui) (proc/send ui (tty/read)) (keyboard ui))
 
 (defun ui (count)
     (tty/clear)
     (tty/put 2 1 (concat "keys pressed: " count) '(bold))
     (tty/flush)
-    (let event (recv))
+    (let event (proc/recv))
     (if (eq? event '(key "q")) count (ui (inc count))))
 
-(run (lambda ()
+(proc/run (lambda ()
     (tty/with (lambda ()
-        (let k (fork (keyboard (parent))))
+        (let k (fork (keyboard (proc/parent))))
         (let n (ui 0))
-        (kill k)
+        (proc/kill k)
         n))))
 ```
 
@@ -373,7 +373,7 @@ An error nobody handles ends the run with a trace:
 $ slight examples/trace.slight
 ada: 95
 examples/trace.slight: unhandled: (error not-a-number "eighty")
-    in fold/l (Prelude:36)
+    in foldl (Prelude:36)
     in average (examples/trace.slight:4)
     in report (examples/trace.slight:7)
     in report-all (examples/trace.slight:13)
@@ -384,11 +384,11 @@ entries are collapsed (`in count (t:4) x50000`), and a long trace is cut
 after 24 lines.
 
 A tail call is not waiting for anything, so it has no entry: in the trace
-above `sum` is missing because it tail-calls `fold/l`. That is the price of
+above `sum` is missing because it tail-calls `foldl`. That is the price of
 tail calls running in constant space.
 
 A handler receives the continuation, not a trace, so a supervisor that wants
-to log where a process died calls `(trace k)` before dropping it.
+to log where a process died calls `(ctl/trace k)` before dropping it.
 
 Because the handler's return value becomes the value of the `handle` (or
 `resume`) call, the handler `list` turns an effect into plain data:

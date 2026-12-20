@@ -77,7 +77,7 @@ fn a_process_that_dies_unobserved_reports_itself() {
             "t",
             "(defun worker (x)
                (+ 1 (car x)))
-             (run (lambda () (fork (worker 5)) (yield) :main-carries-on))",
+             (proc/run (lambda () (fork (worker 5)) (proc/yield) :main-carries-on))",
         )
         .unwrap();
     assert_eq!(vm.show(v), "main-carries-on");
@@ -92,9 +92,9 @@ fn processes_survive_the_collector() {
     vm.gc_stress = true;
     let v = vm
         .eval_str(
-            "(defun node (next) (let n (recv)) (send next (+ n 1)) (node next))
+            "(defun node (next) (let n (proc/recv)) (proc/send next (+ n 1)) (node next))
              (defun ring (n next) (if (== n 0) next (ring (dec n) (fork (node next)))))
-             (run (lambda () (send (ring 5 (self)) 0) (recv)))",
+             (proc/run (lambda () (proc/send (ring 5 (proc/self)) 0) (proc/recv)))",
         )
         .unwrap();
     assert_eq!(vm.show(v), "5");
@@ -107,8 +107,8 @@ fn finished_processes_leave_nothing_behind() {
     let mut vm = Vm::with_prelude();
     let v = vm
         .eval_str(
-            "(defun churn (n acc) (if (== n 0) acc (churn (dec n) (+ acc (join (fork 1))))))
-             (run (lambda () (churn 20000 0)))",
+            "(defun churn (n acc) (if (== n 0) acc (churn (dec n) (+ acc (proc/join (fork 1))))))
+             (proc/run (lambda () (churn 20000 0)))",
         )
         .unwrap();
     assert_eq!(vm.show(v), "20000");
@@ -127,9 +127,9 @@ fn text_is_reclaimed() {
     let mut vm = Vm::with_prelude();
     let v = vm
         .eval_str(
-            "(defun churn (n) (when (> n 0) (str-repeat \"0123456789\" 1000) (churn (dec n))))
+            "(defun churn (n) (when (> n 0) (str/repeat \"0123456789\" 1000) (churn (dec n))))
              (churn 10000)
-             (str-len (str-repeat \"ab\" 5))",
+             (str/len (str/repeat \"ab\" 5))",
         )
         .unwrap();
     assert_eq!(vm.show(v), "10");
@@ -150,7 +150,7 @@ fn strings_survive_compaction() {
                (if (== n 0) acc
                    (do (concat \"garbage-\" n)
                        (build (dec n) (cons (concat \"keep-\" n) acc)))))
-             (str-join \" \" (build 6 ()))",
+             (str/join \" \" (build 6 ()))",
         )
         .unwrap();
     assert_eq!(vm.show(v), "\"keep-1 keep-2 keep-3 keep-4 keep-5 keep-6\"");

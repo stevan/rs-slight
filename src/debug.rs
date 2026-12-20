@@ -162,6 +162,43 @@ impl Vm {
         *self.profile.as_mut().unwrap().entry(name).or_insert(0) += 1;
     }
 
+    /// Where a global was defined: (file, line, text, comment above it).
+    pub(crate) fn definition(&self, name: u32) -> Option<(String, usize, String, Option<String>)> {
+        let &(file, start, end) = self.defs.get(&name)?;
+        let (file, text) = self.files.get(file as usize)?;
+        let (start, end) = (start as usize, end as usize);
+        let before = &text[..start];
+        let line = before.matches('\n').count() + 1;
+        // The documentation is the unbroken run of comment lines directly
+        // above. A blank line ends it.
+        let mut doc: Vec<&str> = Vec::new();
+        for above in before.lines().rev().skip(usize::from(!before.ends_with('\n'))) {
+            let trimmed = above.trim_start();
+            if !trimmed.starts_with(';') {
+                break;
+            }
+            let body = trimmed.trim_start_matches(';');
+            doc.push(body.strip_prefix(' ').unwrap_or(body));
+        }
+        doc.reverse();
+        let doc = (!doc.is_empty()).then(|| doc.join("\n"));
+        Some((file.clone(), line, text[start..end].to_string(), doc))
+    }
+
+    /// The usage and description of a builtin, if the name is one.
+    pub(crate) fn builtin_doc(&self, name: u32) -> Option<String> {
+        let slot = *self.global_ids.get(&name)?;
+        let id = self.globals[slot as usize].as_imm(crate::word::SUB_BUILTIN)? as usize;
+        let (usage, doc) = match crate::builtins::BUILTINS.get(id) {
+            Some(b) => (b.3, b.4),
+            None => {
+                let host = self.host_fns.get(id - crate::builtins::BUILTINS.len())?;
+                (host.3.as_str(), host.4.as_str())
+            }
+        };
+        Some(format!("{usage}\n\n{doc}"))
+    }
+
     /// Bytes held by the debug tables.
     pub fn debug_bytes(&self) -> usize {
         self.lines.len() * 8

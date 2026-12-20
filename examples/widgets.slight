@@ -18,8 +18,8 @@
     (list "Uranus" 2871  28 "Tipped on its side, so its seasons last twenty years each.")
     (list "Neptune" 4495 16 "Found by arithmetic before anyone saw it through a telescope.")))
 
-(defun keyboard (ui) (send ui (tty/read)) (keyboard ui))
-(defun clock    (ui) (sleep 100) (send ui (list :tick)) (clock ui))
+(defun keyboard (ui) (proc/send ui (tty/read)) (keyboard ui))
+(defun clock    (ui) (io/sleep 100) (proc/send ui (list :tick)) (clock ui))
 
 (defun draw (selected tab ticks size)
     (let cols   (car size))
@@ -66,7 +66,7 @@
 
 (defun ui (selected tab ticks size)
     (draw selected tab ticks size)
-    (let event (recv))
+    (let event (proc/recv))
     (let last  (dec (length planets)))
     (cond
         ((eq? event '(tick))        (ui selected tab (inc ticks) size))
@@ -77,11 +77,11 @@
         ((eq? (car event) :resize)  (ui selected tab ticks (cdr event)))
         (#true                      (ui selected tab ticks size))))
 
-(run (lambda ()
+(proc/run (lambda ()
     (tty/with (lambda ()
-        (let me (self))
+        (let me (proc/self))
         (let k (fork (keyboard me)))
         (let c (fork (clock me)))
         (ui 2 0 0 (tty/size))
-        (kill k)
-        (kill c)))))
+        (proc/kill k)
+        (proc/kill c)))))

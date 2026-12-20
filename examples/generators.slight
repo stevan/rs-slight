@@ -1,4 +1,4 @@
-;; A generator is a thunk that performs (yield x). Running it under the
+;; A generator is a thunk that performs (proc/yield x). Running it under the
 ;; handler `list` turns each perform into a plain value: (payload k).
 
 (defun start (thunk) (handle (lambda () (do (thunk) '(done))) list))

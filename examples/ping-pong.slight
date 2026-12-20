@@ -1,20 +1,20 @@
 ;; Two processes exchanging messages.
 
 (defun ponger ()
-    (let msg (recv))
+    (let msg (proc/recv))
     (if (eq? (car msg) :stop)
         :pong-done
-        (do (send (cadr msg) (list :pong (self)))
+        (do (proc/send (cadr msg) (list :pong (proc/self)))
             (ponger))))
 
 (defun pinger (target n)
     (if (== n 0)
-        (do (send target (list :stop (self))) :ping-done)
-        (do (send target (list :ping (self)))
-            (let reply (recv))
+        (do (proc/send target (list :stop (proc/self))) :ping-done)
+        (do (proc/send target (list :ping (proc/self)))
+            (let reply (proc/recv))
             (pprint (list :round n :reply reply))
             (pinger target (- n 1)))))
 
-(pprint (run (lambda ()
+(pprint (proc/run (lambda ()
     (let pong (fork (ponger)))
-    (list (join (fork (pinger pong 3))) (join pong)))))
+    (list (proc/join (fork (pinger pong 3))) (proc/join pong)))))

@@ -50,7 +50,7 @@
 ;;   (key "a")   (key "c" ctrl)   (key enter)   (key up shift)
 ;;   (resize cols rows)
 (defun tty/read ()
-    (io '(next tty)))
+    (proc/io '(next tty)))
 
 ;; Run thunk with the screen open, and give the screen back however it ends.
 (defun tty/with (thunk)

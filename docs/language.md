@@ -144,7 +144,7 @@ does not matter.
 
 ```lisp
 (define greeting "hello")
-(defun shout (s) (concat (uc s) "!"))
+(defun shout (s) (concat (str/uc s) "!"))
 (shout greeting)        ; => "HELLO!"
 ```
 
@@ -278,8 +278,8 @@ The standard library, written in Slight (`lib/Prelude.slight`):
 (map inc (list 1 2 3))                           ; => (2 3 4)
 (grep (lambda (x) (> x 1)) (list 1 2 3))         ; => (2 3)
 (filter (lambda (x) (> x 1)) (list 1 2 3))       ; => (1)
-(fold/l 0 + (list 1 2 3))                        ; => 6
-(fold/r () cons (list 1 2 3))                    ; => (1 2 3)
+(foldl 0 + (list 1 2 3))                        ; => 6
+(foldr () cons (list 1 2 3))                    ; => (1 2 3)
 (length (list :a :b))                            ; => 2
 (reverse (list 1 2 3))                           ; => (3 2 1)
 (append (list 1 2) (list 3))                     ; => (1 2 3)
@@ -292,8 +292,8 @@ The standard library, written in Slight (`lib/Prelude.slight`):
 (sum (list 1 2 3))                               ; => 6
 ```
 
-Note that `grep` keeps what matches and `filter` drops it. `fold/l` calls
-`(f acc x)` from the left and runs in constant space; `fold/r` calls
+Note that `grep` keeps what matches and `filter` drops it. `foldl` calls
+`(f acc x)` from the left and runs in constant space; `foldr` calls
 `(f x acc)` from the right.
 
 `(dotimes start end f)` calls `(f i)` for each `i` from `start` up to but
@@ -314,23 +314,23 @@ Strings are indexed by character, starting at 0.
 ```lisp
 (concat "n = " 42 ", " :sym)         ; => "n = 42, sym"
 (~ "foo" "bar")                      ; => "foobar"
-(str-len "héllo")                    ; => 5
-(substring "hello" 1 3)              ; => "el"
-(str-split "a,b,c" ",")              ; => ("a" "b" "c")
-(str-join ", " (list "a" "b"))       ; => "a, b"
-(index-of "hello" "l")               ; => 2
-(starts-with "hello" "he")           ; => #t
-(pad-start "7" 3 "0")                ; => "007"
-(uc "abc")                           ; => "ABC"
-(format-num 7 3 "0")                 ; => "007"
-(ast->str (list 1 "two"))            ; => "(1 \"two\")"
+(str/len "héllo")                    ; => 5
+(str/sub "hello" 1 3)              ; => "el"
+(str/split "a,b,c" ",")              ; => ("a" "b" "c")
+(str/join ", " (list "a" "b"))       ; => "a, b"
+(str/index-of "hello" "l")               ; => 2
+(str/starts-with "hello" "he")           ; => #t
+(str/pad-start "7" 3 "0")                ; => "007"
+(str/uc "abc")                           ; => "ABC"
+(str/format-num 7 3 "0")                 ; => "007"
+(str/repr (list 1 "two"))            ; => "(1 \"two\")"
 ```
 
 - `concat` takes any number of values of any type and joins them as text.
   `~` joins exactly two strings.
-- `ast->str` gives the text a value would be written as, quotes included.
-- Also: `lc str-repeat last-index-of ends-with pad-end hex`.
-- `(str-split-at s i)` gives the two halves. `(str-splice-at s i text)`
+- `str/repr` gives the text a value would be written as, quotes included.
+- Also: `lc str/repeat str/last-index-of str/ends-with str/pad-end hex`.
+- `(str/split-at s i)` gives the two halves. `(str/splice-at s i text)`
   inserts text at `i`; with `()` in place of the text it deletes the
   character before `i`.
 
@@ -341,15 +341,15 @@ The empty dictionary is `()`, and every update gives a new dictionary that
 shares almost all of its structure with the old one.
 
 ```lisp
-(define d (dict-put (dict-put () :a 1) :b 2))
-(dict-get d :a :none)                ; => 1
-(dict-get d :z :none)                ; => none
-(dict-has? d :b)                     ; => #t
-(dict-keys (dict-del d :a))          ; => (b)
-(dict-get d :a :none)                ; => 1
+(define d (dict/put (dict/put () :a 1) :b 2))
+(dict/get d :a :none)                ; => 1
+(dict/get d :z :none)                ; => none
+(dict/has? d :b)                     ; => #t
+(dict/keys (dict/del d :a))          ; => (b)
+(dict/get d :a :none)                ; => 1
 ```
 
-The last line shows that `dict-del` did not change `d`.
+The last line shows that `dict/del` did not change `d`.
 
 Use a dictionary when a table is large or keyed by number; an association
 list is simpler for a handful of entries.
@@ -434,7 +434,7 @@ plain data `(payload k)`.
     (perform (list :yield n))
     (numbers-from (inc n)))
 
-;; Run a generator until its next yield: gives ((yield n) k).
+;; Run a generator until its next yield: gives ((proc/yield n) k).
 (defun start (thunk) (handle thunk list))
 (defun next  (event) (resume (cadr event) ()))
 (defun value (event) (cadr (car event)))
@@ -455,22 +455,22 @@ share nothing and communicate by sending each other messages.
 
 | Call | Meaning |
 |---|---|
-| `(run thunk)` | run `thunk` as process 1 with everything it starts; gives its value |
-| `(spawn thunk)` | start a process; gives its pid |
+| `(proc/run thunk)` | run `thunk` as process 1 with everything it starts; gives its value |
+| `(proc/spawn thunk)` | start a process; gives its pid |
 | `(fork body ...)` | the same, for a body written in place |
-| `(self)`, `(parent)` | this process's pid, and its parent's |
-| `(send pid msg)` | put a message in a mailbox; never waits; gives `msg` |
-| `(recv)` | take the next message, waiting if there is none |
-| `(yield)` | let the other runnable processes go first |
-| `(join pid)` | wait for a process to finish; gives its value |
-| `(kill pid)` | end a process; a process may kill itself |
+| `(proc/self)`, `(proc/parent)` | this process's pid, and its parent's |
+| `(proc/send pid msg)` | put a message in a mailbox; never waits; gives `msg` |
+| `(proc/recv)` | take the next message, waiting if there is none |
+| `(proc/yield)` | let the other runnable processes go first |
+| `(proc/join pid)` | wait for a process to finish; gives its value |
+| `(proc/kill pid)` | end a process; a process may kill itself |
 
 Process calls only work inside `run`. Top-level code is not a process.
 
 ```lisp
-(run (lambda ()
+(proc/run (lambda ()
     (let child (fork (+ 1 2)))
-    (join child)))                   ; => 3
+    (proc/join child)))                   ; => 3
 ```
 
 **State lives in the loop.** Since nothing can be changed in place, a
@@ -479,31 +479,31 @@ itself. Sending it a message is how you ask it to change.
 
 ```lisp
 (defun counter (n)
-    (let msg (recv))
+    (let msg (proc/recv))
     (case (car msg)
         (:add  (counter (+ n (cadr msg))))
-        (:get  (send (cadr msg) n) (counter n))
+        (:get  (proc/send (cadr msg) n) (counter n))
         (:stop n)))
 
-(run (lambda ()
+(proc/run (lambda ()
     (let c (fork (counter 0)))
-    (send c (list :add 5))
-    (send c (list :add 10))
-    (send c (list :get (self)))
-    (let seen (recv))
-    (send c (list :stop))
-    (list seen (join c))))           ; => (15 15)
+    (proc/send c (list :add 5))
+    (proc/send c (list :add 10))
+    (proc/send c (list :get (proc/self)))
+    (let seen (proc/recv))
+    (proc/send c (list :stop))
+    (list seen (proc/join c))))           ; => (15 15)
 ```
 
-**Take care with `(self)` inside `fork`.** The body of a `fork` runs in the
-new process, so `(self)` there is the child. Bind the parent's pid first,
-or use `(parent)`.
+**Take care with `(proc/self)` inside `fork`.** The body of a `fork` runs in the
+new process, so `(proc/self)` there is the child. Bind the parent's pid first,
+or use `(proc/parent)`.
 
 ```lisp
-(run (lambda ()
-    (let me (self))
-    (let child (fork (send me (list :from (self)))))
-    (recv)))                         ; => (from 2)
+(proc/run (lambda ()
+    (let me (proc/self))
+    (let child (fork (proc/send me (list :from (proc/self)))))
+    (proc/recv)))                         ; => (from 2)
 ```
 
 How processes behave:
@@ -527,9 +527,9 @@ How processes behave:
   `run` raises `(error deadlock pids)`.
 
 ```lisp
-(run (lambda ()
+(proc/run (lambda ()
     (let child (fork (car 5)))
-    (try (lambda () (join child)) (lambda (e) (list :child-failed (cadr e))))))
+    (try (lambda () (proc/join child)) (lambda (e) (list :child-failed (cadr e))))))
 ; => (child-failed not-a-pair)
 ```
 
@@ -543,23 +543,23 @@ Inside `run`, these wait without stopping other processes:
 
 | Call | Meaning |
 |---|---|
-| `(sleep ms)` | wait |
-| `(slurp path)` | the contents of a file, as a string |
-| `(spew path data)` | write a string, or a list one item per line |
-| `(read-line)` | a line from standard input, or `()` at the end |
+| `(io/sleep ms)` | wait |
+| `(io/slurp path)` | the contents of a file, as a string |
+| `(io/spew path data)` | write a string, or a list one item per line |
+| `(io/read-line)` | a line from standard input, or `()` at the end |
 
 A failure is raised in the calling process as `(error io "message")`.
 
 ```
-(run (lambda ()
-    (let ticker (fork (dotimes 0 3 (lambda (i) (sleep 100) (print "tick " i)))))
-    (spew "/tmp/example.txt" (list "one" "two"))
-    (print (slurp "/tmp/example.txt"))
-    (print (try (lambda () (slurp "/no/such/file")) caddr))
-    (join ticker)))
+(proc/run (lambda ()
+    (let ticker (fork (dotimes 0 3 (lambda (i) (io/sleep 100) (print "tick " i)))))
+    (io/spew "/tmp/example.txt" (list "one" "two"))
+    (print (io/slurp "/tmp/example.txt"))
+    (print (try (lambda () (io/slurp "/no/such/file")) caddr))
+    (proc/join ticker)))
 ```
 
-`(now)` gives milliseconds since 1970 and `(localtime)` a UTC date string;
+`(io/now)` gives milliseconds since 1970 and `(io/localtime)` a UTC date string;
 neither waits.
 
 ## The terminal
@@ -605,20 +605,20 @@ A typical program has one process waiting on the keyboard and sending what
 it reads to the process that owns the picture:
 
 ```
-(defun keyboard (ui) (send ui (tty/read)) (keyboard ui))
+(defun keyboard (ui) (proc/send ui (tty/read)) (keyboard ui))
 
 (defun ui (count)
     (tty/clear)
     (tty/put 2 1 (concat "keys pressed: " count) '(bold))
     (tty/flush)
-    (let event (recv))
+    (let event (proc/recv))
     (if (eq? event '(key "q")) count (ui (inc count))))
 
-(run (lambda ()
+(proc/run (lambda ()
     (tty/with (lambda ()
-        (let k (fork (keyboard (parent))))
+        (let k (fork (keyboard (proc/parent))))
         (let n (ui 0))
-        (kill k)
+        (proc/kill k)
         n))))
 ```
 
@@ -671,15 +671,15 @@ programs.
 
 ## Code as data
 
-`(parse string)` reads the first form in a string and gives it as data.
-`(eval data)` runs data as if it were a top-level form, so it can define
+`(code/parse string)` reads the first form in a string and gives it as data.
+`(code/eval data)` runs data as if it were a top-level form, so it can define
 globals.
 
 ```lisp
-(parse "(+ 1 2)")                    ; => (+ 1 2)
-(eval (parse "(+ 1 2)"))             ; => 3
-(eval (list :* 6 7))                 ; => 42
-(eval (parse "(defun twice (x) (* 2 x))"))
+(code/parse "(+ 1 2)")                    ; => (+ 1 2)
+(code/eval (code/parse "(+ 1 2)"))             ; => 3
+(code/eval (list :* 6 7))                 ; => 42
+(code/eval (code/parse "(defun twice (x) (* 2 x))"))
 (twice 21)                           ; => 42
 ```
 
@@ -687,7 +687,7 @@ Redefining a function with `eval` while a program runs changes what later
 calls do. Code made by `eval` is never reclaimed, so do not evaluate fresh
 text in an endless loop.
 
-`(gensym)` gives a symbol that is different from every other.
+`(code/gensym)` gives a symbol that is different from every other.
 
 ## Testing
 
@@ -722,7 +722,7 @@ An error nothing catches ends the run with a trace:
 $ slight examples/trace.slight
 ada: 95
 examples/trace.slight: unhandled: (error not-a-number "eighty")
-    in fold/l (Prelude:36)
+    in foldl (Prelude:36)
     in average (examples/trace.slight:4)
     in report (examples/trace.slight:7)
     in report-all (examples/trace.slight:13)
@@ -735,7 +735,7 @@ A call in tail position is not waiting for anything, so it does not
 appear. If a function seems to be missing from a trace, that is usually
 why.
 
-Inside a handler, `(trace k)` gives the same information for a
+Inside a handler, `(ctl/trace k)` gives the same information for a
 continuation, as a list of strings.
 
 `--stats` shows how much memory a run used and how long the collector
@@ -753,8 +753,8 @@ took. `--profile` shows which functions the machine's steps were spent in.
   `defun` for a local function.
 - **Local functions cannot call each other in a circle.** Each sees only
   what was bound before it. Make them top-level functions if they must.
-- **`(self)` inside `fork` is the child.**
-- **Process and I/O calls need `run`.** `(sleep 100)` at top level is an
+- **`(proc/self)` inside `fork` is the child.**
+- **Process and I/O calls need `run`.** `(io/sleep 100)` at top level is an
   unhandled effect.
 - **`0` and `""` are true.** Only `#false` and `()` are false.
 - **`filter` removes** what matches; `grep` keeps it.

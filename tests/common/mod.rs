@@ -1,7 +1,7 @@
 use slight::Vm;
 
 fn run_with(src: &str, stress: bool) -> Result<String, String> {
-    let mut vm = Vm::new();
+    let mut vm = Vm::with_prelude();
     vm.gc_stress = stress;
     vm.out = Box::new(std::io::sink());
     // keep the message, drop the stack trace

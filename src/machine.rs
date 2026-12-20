@@ -60,6 +60,9 @@ pub struct Special {
     pub or: u32,
     pub fork: u32,
     pub spawn: u32,
+    pub alias: u32,
+    pub define_private: u32,
+    pub defun_private: u32,
     pub proc_send: u32,
     pub proc_recv: u32,
     pub proc_yield: u32,
@@ -75,7 +78,16 @@ pub struct Vm {
     symbol_ids: HashMap<String, u32>,
     pub(crate) globals: Vec<Word>,
     pub(crate) global_syms: Vec<u32>,
-    global_ids: HashMap<u32, u32>,
+    pub(crate) global_ids: HashMap<u32, u32>,
+    /// alias name -> the name it stands for
+    pub(crate) aliases: HashMap<u32, u32>,
+    pub(crate) private: std::collections::HashSet<u32>,
+    /// The texts that definitions came from, and where in them each global
+    /// was defined: name -> (file, start, end), in bytes.
+    pub(crate) files: Vec<(String, String)>,
+    pub(crate) defs: HashMap<u32, (u32, u32, u32)>,
+    pub(crate) cur_form: Option<(u32, u32, u32)>,
+    pub(crate) def_recorded: bool,
     pub(crate) special: Special,
 
     returning: bool,
@@ -105,7 +117,7 @@ pub struct Vm {
     pub(crate) fault_site: Word,
 
     pub io: crate::io::Io,
-    pub(crate) host_fns: Vec<(String, Option<usize>, HostFn)>,
+    pub(crate) host_fns: Vec<(String, Option<usize>, HostFn, String, String)>,
     pub(crate) scheds: Vec<Option<crate::sched::Sched>>,
     /// State belonging to the host's builtins.
     pub host: Option<Box<dyn std::any::Any>>,
@@ -120,6 +132,12 @@ impl Vm {
             globals: Vec::new(),
             global_syms: Vec::new(),
             global_ids: HashMap::new(),
+            aliases: HashMap::new(),
+            private: Default::default(),
+            files: Vec::new(),
+            defs: HashMap::new(),
+            cur_form: None,
+            def_recorded: false,
             special: Special {
                 quote: 0,
                 if_: 0,
@@ -135,6 +153,9 @@ impl Vm {
                 or: 0,
                 fork: 0,
                 spawn: 0,
+                alias: 0,
+                define_private: 0,
+                defun_private: 0,
                 proc_send: 0,
                 proc_recv: 0,
                 proc_yield: 0,
@@ -182,20 +203,29 @@ impl Vm {
             and: vm.intern("and"),
             or: vm.intern("or"),
             fork: vm.intern("fork"),
-            spawn: vm.intern("spawn"),
+            spawn: vm.intern("proc/spawn"),
+            alias: vm.intern("alias"),
+            define_private: vm.intern("define-"),
+            defun_private: vm.intern("defun-"),
             proc_send: vm.intern("proc/send"),
             proc_recv: vm.intern("proc/recv"),
             proc_yield: vm.intern("proc/yield"),
             proc_self: vm.intern("proc/self"),
             poll: vm.intern("poll"),
-            eq: vm.intern("eq?"),
+            eq: vm.intern("cmp/eq?"),
             error: vm.intern("error"),
         };
-        for (i, (name, _, _)) in BUILTINS.iter().enumerate() {
+        for (i, (name, ..)) in BUILTINS.iter().enumerate() {
             vm.define_global(name, Word::builtin(i as u32));
+            // plumbing for the process library, not for programs
+            if name.starts_with("sched/") || matches!(*name, "io/submit" | "io/poll" | "io/cancel" | "io/pending") {
+                let s = vm.intern(name);
+                vm.private.insert(s);
+            }
         }
         let pi = vm.heap.alloc_float(std::f64::consts::PI);
-        vm.define_global("PI", pi);
+        vm.define_global("math/PI", pi);
+        vm.define_global("sys/argv", Word::NIL);
         vm
     }
 
@@ -210,9 +240,10 @@ impl Vm {
     // -- for hosts ------------------------------------------------------------
 
     /// Add a builtin. `arity` of `None` accepts any number of arguments.
-    pub fn add_builtin(&mut self, name: &str, arity: Option<usize>, f: HostFn) {
+    /// `usage` and `doc` are what the documentation browser shows for it.
+    pub fn add_builtin(&mut self, name: &str, arity: Option<usize>, f: HostFn, usage: &str, doc: &str) {
         let id = (BUILTINS.len() + self.host_fns.len()) as u32;
-        self.host_fns.push((name.to_string(), arity, f));
+        self.host_fns.push((name.to_string(), arity, f, usage.to_string(), doc.to_string()));
         self.define_global(name, Word::builtin(id));
     }
 
@@ -267,7 +298,7 @@ impl Vm {
             })
             .collect();
         let list = self.list(PAIR, &items);
-        self.define_global("@ARGV", list);
+        self.define_global("sys/argv", list);
     }
 
     pub fn define_global(&mut self, name: &str, value: Word) {
@@ -415,10 +446,19 @@ impl Vm {
         self.begin_source(name);
         let mut reader = Reader::new(src);
         let mut last = Word::NIL;
+        // The text is kept only if something in it defines a global.
+        let file = self.files.len() as u32;
+        self.def_recorded = false;
         loop {
+            let start = reader.next_start();
             let datum = reader.next(self);
+            self.cur_form = Some((file, start as u32, reader.offset() as u32));
             let code = datum.and_then(|d| d.map(|d| self.resolve_top(d)).transpose());
+            self.cur_form = None;
             self.datum_lines.clear();
+            if self.def_recorded && self.files.len() as u32 == file {
+                self.files.push((name.to_string(), src.to_string()));
+            }
             match code? {
                 Some(code) => last = self.run(code)?,
                 None => return Ok(last),

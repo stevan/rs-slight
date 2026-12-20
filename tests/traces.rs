@@ -6,7 +6,7 @@
 use slight::Vm;
 
 fn failure(name: &str, src: &str, stress: bool) -> Vec<String> {
-    let mut vm = Vm::new();
+    let mut vm = Vm::with_prelude();
     vm.gc_stress = stress;
     vm.out = Box::new(std::io::sink());
     let error = vm.eval_named(name, src).expect_err("program should fail");
@@ -128,18 +128,18 @@ fn traces_cross_handler_boundaries() {
     let lines = trace(
         "(defun body ()
            (+ 1 (perform :ask)))
-         (defun run ()
+         (defun go ()
            (handle body
              (lambda (eff k)
                (+ 1 (perform eff)))))
-         (list (run))",
+         (list (go))",
     );
     assert_eq!(lines, ["unhandled: ask", "in lambda (t:6)", "in top level (t:7)"]);
 }
 
 #[test]
 fn a_continuation_can_be_asked_for_its_trace() {
-    let mut vm = Vm::new();
+    let mut vm = Vm::with_prelude();
     let v = vm
         .eval_named(
             "t",
@@ -148,7 +148,7 @@ fn a_continuation_can_be_asked_for_its_trace() {
              (defun helper (x)
                (* 2 (car x)))
              (handle (lambda () (list (worker 5)))
-                     (lambda (eff k) (list eff (trace k))))",
+                     (lambda (eff k) (list eff (ctl/trace k))))",
         )
         .unwrap();
     assert_eq!(
