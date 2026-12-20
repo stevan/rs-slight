@@ -137,6 +137,8 @@ timer and key press.
 | Next pid; process 1's result | | yes |
 | Which pids are alive | a set | the keys of the process table |
 | Addresses: their mailboxes, owners and readers | yes | |
+| Monitors: who is to be told of whose end | yes | |
+| When a process has ended, and its result | | yes |
 | Timers: what each will send, and to whom | | yes |
 
 Slight reaches the Rust half through these builtins:
@@ -148,7 +150,7 @@ Slight reaches the Rust half through these builtins:
 | `(sched/spawn s pid thunk)` | register a process and queue it |
 | `(sched/resume s pid k value)` | queue a continuation at the front, so it goes next |
 | `(sched/wake s pid k value)` | queue it at the back |
-| `(sched/kill s pid)` | forget a process |
+| `(sched/kill s pid result)` | forget a process, and tell its monitors `(exit pid result)` |
 | `(sched/send s to msg)` | deliver a message as `proc/send` does, from no process |
 | `(sched/owner s to)` | the live process that reads a pid or an address, or `()` |
 | `(sched/free s)` | discard the scheduler |
@@ -161,7 +163,9 @@ Sched
   procs     pid → { mailbox, receiver }
   current   the pid running now
   serial    which scheduler this is, of all the machine has made
-  addrs     slot → { owner, mailbox, receiver }
+  addrs     slot → { owner, mailbox, receiver, made }
+  monitors  monitor → (the pid watched, where to tell)
+  watched   pid → the monitors watching it
 ```
 
 `receiver` is the continuation of a process parked in `proc/recv`, or `()`. A
@@ -263,15 +267,65 @@ one collection.
 
 **`proc/send` to an address** takes one more branch than to a pid, and only
 when the target is not a number. `proc/address` and `proc/read` are handled
-in Rust, like the other hot effects, so a `proc/ask` costs 234 machine
-steps where a send and a `proc/recv` to the same process cost 131; the
-difference is building the message with the address on its end and
-unwrapping the reply.
+in Rust, like the other hot effects, so a `proc/ask` without its monitor
+cost 234 machine steps where a send and a `proc/recv` to the same process
+cost 131; the difference is building the message with the address on its
+end and unwrapping the reply.
 
 **A scheduler's serial** is needed because scheduler slots are used again.
 An address made under one `proc/run` and used under another names a
 scheduler that is gone: sending to it does nothing, and reading it is an
 error.
+
+## Monitors
+
+`(proc/monitor pid to)` asks that `(exit pid result)` be sent to `to` when
+`pid` ends. `proc/ask` is the reason they exist: it monitors the process it
+asks, to the address it will read the reply at, so a process that dies
+with a request in hand wakes its asker instead of leaving it waiting.
+
+**They are in the Rust half, and that was not the first plan.** The plan
+was a field in the process record, walked by `proc/reap`. Two things
+changed it.
+
+- An effect handled in the Slight loop costs about 156 machine steps, and
+  one handled in Rust about 3. An ask needs a monitor set and stopped, so
+  it would have gone from 234 steps to about 550.
+- A monitor in the loop holds its address, which is a value, so the
+  address could never be collected while the monitor lasted. Every ask
+  would then have to stop its monitor, and an asker killed in the middle
+  of one would leave a monitor on the process it asked for as long as
+  that process lived. Curing that needs a second table from each process
+  to the monitors it is owed, kept in step with the first.
+
+In Rust a monitor names an address by its slot and the number the address
+was `made` with, not by the cell. So it does not keep the address alive,
+the collector closes the address as before, and a monitor left pointing at
+a closed or reused slot is recognised and dropped. Nothing has to be
+stopped by hand for memory to come back, though `proc/ask` does stop its
+monitor, to keep the table short between collections.
+
+**What stayed in Slight** is everything that decides. `proc/reap` still
+determines that a process has ended and with what result, and says so
+with `(sched/kill s pid result)`. The Rust half only delivers the notices:
+it removes the process's list from `watched`, and for each monitor still
+in `monitors` builds the notice and puts it where a `proc/send` would.
+
+**Forgetting.** Before each collection, monitors with nobody left to tell
+(a process that has ended, an address that is closed or whose owner has
+ended) are dropped, and the lists in `watched` lose the numbers of
+monitors that are gone. That costs one check per monitor per collection.
+Twenty thousand monitors set on one long-lived process and never stopped
+leave fewer than a few thousand behind at any moment (asserted in the
+tests).
+
+**A monitor does not silence the report** a failing process prints when
+nobody is joining it. A joiner has the error raised in it, so the error
+is going somewhere; a monitor is handed it as data and may ignore it.
+A supervisor that restarts its children will therefore see each failure
+printed. Whether that is wanted is the owner's to say.
+
+`proc/ask` now costs 294 machine steps.
 
 ## Timers
 
@@ -289,7 +343,7 @@ would keep `io` from being empty, and the program would wait for it before
 ending.
 
 Timers are not cheap. `proc/ask-within` sets one and takes it back, and
-costs about 1,190 machine steps against 234 for `proc/ask`: two trips
+costs about 1,250 machine steps against 294 for `proc/ask`: two trips
 through the Slight loop at about 156 steps each, the bookkeeping above,
 and the polling the loop does while any ticket is outstanding. If that
 comes to matter, the timer table could move into the host.
@@ -377,9 +431,8 @@ What was given up:
   an effect.
 - **No selective receive.** `proc/recv` takes the oldest message; a reply
   is read at an address instead.
-- **No links or monitors.** `proc/join` is the only way to learn that a process
-  has ended, so `proc/ask` of a process that has died waits for ever.
-  Monitors are the next stage: see `next-session.md`.
+- **No links.** A process can be told of another's end with a monitor,
+  but nothing ends one process because another did.
 - **An inner scheduler waiting for I/O blocks the outer one.** Its loop
   waits in `io/poll`, which stops the whole machine.
 - **A `try` between a process and the scheduler adds a hop** to every

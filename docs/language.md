@@ -559,6 +559,8 @@ share nothing and communicate by sending each other messages.
 | `(proc/read address)` | take the next message sent to an address, waiting if there is none |
 | `(proc/after ms to msg)` | send `msg` to a pid or an address after `ms` milliseconds; gives a timer |
 | `(proc/cancel timer)` | take a timer back; `#true` if it had not fired |
+| `(proc/monitor pid [to])` | have `(exit pid result)` sent when a process ends; gives a monitor |
+| `(proc/demonitor monitor)` | stop a monitor; `#true` if it had not told yet |
 | `(proc/ask pid msg)` | send `msg` with an address to answer at, and wait for the answer |
 | `(proc/ask-within ms pid msg)` | the same, giving up after `ms` milliseconds |
 | `(proc/reply to value)` | answer an ask |
@@ -696,9 +698,10 @@ answers with `proc/reply`.
 ; => (5 something-else)
 ```
 
-`proc/ask` waits for ever if the process never answers, and that includes
-a process that has died. `(proc/ask-within ms pid msg)` raises
-`(error timeout pid)` instead once `ms` milliseconds have passed.
+If the process ends before it answers, or had ended already, `proc/ask`
+raises `(error ended pid)`. If it lives and never answers, `proc/ask`
+waits for ever; `(proc/ask-within ms pid msg)` raises `(error timeout pid)`
+instead once `ms` milliseconds have passed.
 
 ```lisp
 (defun deaf () (proc/recv) (deaf))
@@ -708,6 +711,54 @@ a process that has died. `(proc/ask-within ms pid msg)` raises
     (try (lambda () (proc/ask-within 5 d (list :hello))) (lambda (e) e))))
 ; => (error timeout 2)
 ```
+
+### Monitors
+
+`(proc/monitor pid)` asks to be told when a process ends. The caller does
+not wait. When the process ends, `(exit pid result)` arrives in the
+caller's mailbox, where `result` is `(ok value)` if it finished and
+`(error payload)` if it failed or was killed.
+
+```lisp
+(proc/run (lambda ()
+    (let worker (proc/detach (fork (proc/recv) :finished)))
+    (proc/monitor worker)
+    (proc/send worker :go)
+    (proc/recv)))
+; => (exit 2 (ok finished))
+```
+
+`(proc/monitor pid to)` sends the notice to another pid, or to an address,
+which is how `proc/ask` hears that the process it asked has gone:
+
+```lisp
+(proc/run (lambda ()
+    (let worker (fork (proc/recv) (car 5)))
+    (let a (proc/address))
+    (proc/monitor worker a)
+    (proc/send worker :go)
+    (let told (proc/read a))
+    (list told (try (lambda () (proc/join worker)) cadr))))
+; => ((exit 2 (error (error not-a-pair 5))) not-a-pair)
+```
+
+How a monitor differs from `proc/join`:
+
+- It does not wait, and it raises nothing: a failure arrives as data.
+- It takes nothing. The result stays where it was for whoever joins, as
+  the example shows, and a child that is only ever monitored should be
+  detached.
+- Any process can monitor any other, as often as it likes. Each monitor
+  tells once.
+- A process that fails still prints its error and stack trace if nobody
+  is joining it, monitored or not. A monitor is told; it has not caught
+  anything.
+
+`proc/monitor` gives a monitor, a number, and `(proc/demonitor monitor)`
+stops it, giving `#false` if it had told already. Monitoring a process
+that has ended sends `(exit pid (error (error no-process pid)))` at once,
+whatever its result was, and gives `0`. A monitor whose own process has
+ended, or whose address is gone, is forgotten.
 
 ### Timers
 

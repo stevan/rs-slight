@@ -161,7 +161,7 @@ builtins! {
     SchedSpawn "sched/spawn" 3, "(sched/spawn s pid thunk)", "Register a process and queue it. Internal to the process library.";
     SchedWake "sched/wake" 4, "(sched/wake s pid k value)", "Queue a parked process at the back. Internal to the process library.";
     SchedResume "sched/resume" 4, "(sched/resume s pid k value)", "Queue a parked process at the front, so that it runs next. Internal to the process library.";
-    SchedKill "sched/kill" 2, "(sched/kill s pid)", "Forget a process. Internal to the process library.";
+    SchedKill "sched/kill" 3, "(sched/kill s pid result)", "Forget a process, and send (exit pid result) to whatever monitors it. Internal to the process library.";
     SchedSend "sched/send" 3, "(sched/send s to message)", "Put a message in the inbox of a pid or an address, as proc/send does, from no process. Internal to the process library.";
     SchedOwner "sched/owner" 2, "(sched/owner s to)", "The pid of the live process that reads what is sent to a pid or an address, or () if there is none. Internal to the process library.";
 }
@@ -791,7 +791,7 @@ impl Vm {
             B::SchedSpawn => self.sched_spawn(x, y, z)?,
             B::SchedWake => self.sched_enqueue(x, y, z, w, false)?,
             B::SchedResume => self.sched_enqueue(x, y, z, w, true)?,
-            B::SchedKill => self.sched_kill(x, y)?,
+            B::SchedKill => self.sched_kill(x, y, z)?,
             B::SchedSend => self.sched_send(x, y, z)?,
             B::SchedOwner => self.sched_owner(x, y)?,
 

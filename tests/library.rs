@@ -142,6 +142,34 @@ fn addresses_nobody_holds_are_closed() {
 }
 
 #[test]
+fn monitors_with_nobody_to_tell_are_forgotten() {
+    // 20,000 monitors on one long-lived process, each telling an address
+    // that is dropped at once and never stopped by hand. A monitor does not
+    // keep its address alive, and goes when the address does.
+    fn monitors(vm: &mut Vm, _: &[slight::Word]) -> slight::machine::Step<slight::Word> {
+        Ok(vm.number(vm.monitors() as f64))
+    }
+    let mut vm = Vm::with_prelude();
+    vm.add_builtin("test/monitors", Some(0), monitors, "(test/monitors)", "How many monitors there are.");
+    let v = vm
+        .eval_str(
+            "(defun churn (s n) (when (> n 0) (proc/monitor s (proc/address)) (churn s (dec n))))
+             (proc/run (lambda ()
+                 (let s (proc/detach (fork (proc/recv))))
+                 (churn s 20000)
+                 (list (< (test/monitors) 4096) (str/repr (proc/address)))))",
+        )
+        .unwrap();
+    let shown = vm.show(v);
+    let slot: u32 = shown
+        .strip_prefix("(#t \"#<address ")
+        .and_then(|rest| rest.strip_suffix(">\")"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected result {shown}"));
+    assert!(slot < 4096, "address slots are not reused: {slot}");
+}
+
+#[test]
 fn children_nobody_joins_leave_nothing_behind() {
     // 20,000 children, none joined. A fork whose pid is thrown away is
     // detached, and so is one given to proc/detach; neither result may be

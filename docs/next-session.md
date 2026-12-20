@@ -107,7 +107,7 @@ confirm before building much:
 
 ## Things to know before changing anything
 
-- **Run `cargo test --workspace` before and after.** 137 tests pass. The
+- **Run `cargo test --workspace` before and after.** 138 tests pass. The
   core tests take about 20 seconds because they run each program a second
   time collecting before every step.
 - **Everything is in a namespace.** New functions go in one, and get a
@@ -286,45 +286,40 @@ files, the terminal and the scheduler.
 These came from a look at a64-slight, the compiler that followed
 ts-slight, which had arrived at them by a long road (its D243, D277).
 
-**Built (stage 1):** addresses (`proc/address`, `proc/read`), timers
-(`proc/after`, `proc/cancel`), and `proc/ask`, `proc/ask-within` and
-`proc/reply` on top. `docs/scheduler-design.md` has how, and what it
-costs.
+**Built:** addresses (`proc/address`, `proc/read`), timers (`proc/after`,
+`proc/cancel`), monitors (`proc/monitor`, `proc/demonitor`), and
+`proc/ask`, `proc/ask-within` and `proc/reply` on top.
+`docs/scheduler-design.md` has how, and what each costs.
 
-**Decided by building, and open to being undone:** an address is a type of
-its own and is closed by the collector, where a64-slight's needed
-`disconnect`; `proc/recv` has no time limit; anyone holding a timer's
-number may cancel it.
+**Decided by building, and open to being undone:**
 
-**Not built (stage 2): monitors.** `proc/ask` waits for ever on a process
-that has died. The design:
+- An address is a type of its own and is closed by the collector, where
+  a64-slight's needed `disconnect`.
+- `proc/recv` has no time limit.
+- Anyone holding a timer's or a monitor's number may stop it.
+- Monitors are in the Rust half of the scheduler. The first design had
+  them in the Slight loop; `scheduler-design.md` says why that changed.
+- `proc/ask` is the safe one: it monitors the process it asks and raises
+  `(error ended pid)`. a64-slight made the same choice.
+- A failing process still prints its error when it is monitored but not
+  joined. A supervisor would find that noisy.
+- Monitoring a process that has already ended reports `no-process`, even
+  to its parent, who could still join it for the real result.
 
-- `(proc/monitor pid to)` sends `(exit pid result)` to the pid or address
-  `to` when `pid` ends, and gives a monitor; `(proc/demonitor m)` stops it.
-- They live in the Slight loop: one more field in a process's record, a
-  dictionary from monitor to where it tells, walked by `proc/reap`.
-- `proc/ask` then monitors the process it asks to its reply address, and
-  raises if the exit notice comes first.
-- `demonitor` is needed, not a nicety: a monitor holds its address, so
-  without it every ask of a long-lived process would leave an address
-  behind, and the collector could never close it.
-- The cost is known in advance. An effect handled in the Slight loop is
-  about 156 machine steps, against 3 for one handled in Rust, so a safe
-  ask would be about 550 steps where the present one is 234. If that
-  hurts, the host could tell an address when a pid it watches ends, at
-  the price of moving a piece of what dying means into Rust.
-- `join/race`, `join/any` and `join/all`, as a64-slight has them, would
-  then be a few lines each.
+**What would follow:**
 
-The owner has not said whether the safe ask should be the default.
-a64-slight made it so.
+- `join/race`, `join/any` and `join/all`, as a64-slight has them. Each is
+  a few lines on monitors and an address.
+- Timers are dear: `proc/ask-within` is about 1,250 machine steps against
+  294 for `proc/ask`. Moving the timer table into the host, as monitors
+  were, would bring it near the cost of an ask.
 
 ### A sensible order
 
 1. The tests column.
 2. Preemption, as a choice, with multi-segment continuations.
 3. Typed arrays: bytes first.
-4. Monitors (Addresses, below), and process-owned handles.
+4. Process-owned handles.
 5. Networking.
 
 ## Other things left open

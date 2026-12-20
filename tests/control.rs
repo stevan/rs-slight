@@ -204,6 +204,18 @@ fn addresses_survive_collecting_before_every_step() {
                 (proc/read inner)))"),
         "through"
     );
+    // a monitor telling an address, and an ask of a process that ends
+    assert_eq!(
+        ok("(proc/run (lambda ()
+                (let child (proc/detach (fork (proc/recv) :finished)))
+                (let a (proc/address))
+                (proc/monitor child a)
+                (proc/monitor child (proc/address))
+                (proc/send child :go)
+                (list (proc/read a)
+                      (try (lambda () (proc/ask child (list :hello))) (lambda (e) e)))))"),
+        "((exit 2 (ok finished)) (error ended 2))"
+    );
     // a reader nobody can ever send to is left behind, and harms nothing
     assert_eq!(
         ok("(proc/run (lambda ()

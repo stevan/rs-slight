@@ -8,11 +8,18 @@
 //!
 //!   (proc/send to msg)   (proc/recv)   (proc/yield)   (proc/self)
 //!   (proc/address)       (proc/read address)
+//!   (proc/monitor pid [to])   (proc/demonitor monitor)
 //!
 //! An address is a second inbox, which only the process that made it reads.
 //! The value a program holds is an ADDR cell naming a slot in this
 //! scheduler's table; the mailbox is in the table. Nothing closes an
 //! address: when the collector frees the cell, the machine frees the slot.
+//!
+//! A monitor asks to be told when a process ends. The Slight loop still
+//! decides when that is and with what result, and says so with
+//! (sched/kill s pid result); what happens here is only the telling. A
+//! monitor names an address by its slot, not by the cell, so it does not
+//! keep the address alive.
 //!
 //! A scheduler value is callable, and is installed as the handler of every
 //! process it runs. When a process performs one of the effects above, the
@@ -62,9 +69,22 @@ struct Addr {
     receiver: Word,
     #[allow(clippy::box_collection)]
     mailbox: Option<Box<VecDeque<Word>>>,
+    /// Which address this is, of all this scheduler has made. A slot is
+    /// used again; a monitor remembers this to know it is the same one.
+    made: u32,
 }
 
 const NOBODY: u32 = u32::MAX;
+
+/// Where a monitor tells: a process, or an address by slot and `made`.
+#[derive(Clone, Copy)]
+enum Told {
+    Pid(u32),
+    Addr { slot: u32, made: u32 },
+}
+
+/// Monitor numbers stay small integers, and 0 is never one.
+const MONITOR_MASK: u32 = (1 << 30) - 1;
 
 impl Addr {
     fn end(&mut self) {
@@ -90,6 +110,12 @@ pub struct Sched {
     pub(crate) serial: u32,
     addrs: Vec<Option<Addr>>,
     free_addrs: Vec<u32>,
+    addrs_made: u32,
+    /// monitor → (the process watched, where to tell)
+    monitors: HashMap<u32, (u32, Told)>,
+    /// process → the monitors watching it, some of which may be gone
+    watched: HashMap<u32, Vec<u32>>,
+    last_monitor: u32,
 }
 
 impl Sched {
@@ -111,13 +137,29 @@ impl Sched {
         queued.chain(parked).chain(addressed)
     }
 
-    /// Before a collection: an address whose owner has ended holds nothing.
+    /// Before a collection: an address whose owner has ended holds nothing,
+    /// and a monitor that has nobody left to tell is forgotten.
     pub(crate) fn prune(&mut self) {
         for addr in self.addrs.iter_mut().flatten() {
             if addr.owner != NOBODY && !self.procs.contains_key(&addr.owner) {
                 addr.end();
             }
         }
+        if self.monitors.is_empty() && self.watched.is_empty() {
+            return;
+        }
+        let (procs, addrs) = (&self.procs, &self.addrs);
+        self.monitors.retain(|_, (_, told)| match *told {
+            Told::Pid(pid) => procs.contains_key(&pid),
+            Told::Addr { slot, made } => {
+                matches!(addrs.get(slot as usize), Some(Some(a)) if a.made == made && a.owner != NOBODY)
+            }
+        });
+        let monitors = &self.monitors;
+        self.watched.retain(|_, ids| {
+            ids.retain(|id| monitors.contains_key(id));
+            !ids.is_empty()
+        });
     }
 
     /// After a collection: nothing refers to the address in this slot.
@@ -135,7 +177,12 @@ impl Sched {
         if !heap.is(a, ADDR) || heap.get(a, 1).0 != self.serial {
             return None;
         }
-        let addr = self.addrs.get_mut(heap.get(a, 0).0 as usize)?.as_mut()?;
+        self.live(heap.get(a, 0).0)
+    }
+
+    /// The address in a slot, if its owner is still alive.
+    fn live(&mut self, slot: u32) -> Option<&mut Addr> {
+        let addr = self.addrs.get_mut(slot as usize)?.as_mut()?;
         if addr.owner == NOBODY {
             return None;
         }
@@ -161,7 +208,15 @@ impl Sched {
                     self.queue.push_back((to.as_int() as u32, entry));
                 }
             }
-        } else if let Some(addr) = self.addr(heap, to) {
+        } else if heap.is(to, ADDR) && heap.get(to, 1).0 == self.serial {
+            self.deliver_at(heap.get(to, 0).0, message);
+        }
+    }
+
+    /// The same, to the address in a slot.
+    #[cold]
+    fn deliver_at(&mut self, slot: u32, message: Word) {
+        if let Some(addr) = self.live(slot) {
             let waiting = std::mem::replace(&mut addr.receiver, Word::NIL);
             if waiting == Word::NIL {
                 addr.mailbox.get_or_insert_with(Default::default).push_back(message);
@@ -171,6 +226,69 @@ impl Sched {
                 self.queue.push_back((owner, entry));
             }
         }
+    }
+
+    /// Give a notice to whoever a monitor tells, if they are still there.
+    fn tell(&mut self, told: Told, notice: Word) {
+        match told {
+            Told::Pid(pid) => {
+                if let Some(target) = self.procs.get_mut(&pid) {
+                    let waiting = std::mem::replace(&mut target.receiver, Word::NIL);
+                    if waiting == Word::NIL {
+                        target.mailbox.get_or_insert_with(Default::default).push_back(notice);
+                    } else {
+                        self.queue.push_back((pid, Entry::Resume { k: waiting, value: notice, owned: true }));
+                    }
+                }
+            }
+            Told::Addr { slot, made } => {
+                if self.live(slot).is_some_and(|addr| addr.made == made) {
+                    self.deliver_at(slot, notice);
+                }
+            }
+        }
+    }
+
+    /// Where a monitor may tell: a live process, or a live address.
+    fn told(&mut self, heap: &Heap, to: Word) -> Option<Told> {
+        if to.is_int() {
+            let pid = to.as_int() as u32;
+            self.procs.contains_key(&pid).then_some(Told::Pid(pid))
+        } else {
+            let slot = heap.get(to, 0).0;
+            self.addr(heap, to).map(|addr| Told::Addr { slot, made: addr.made })
+        }
+    }
+
+    /// Remember that `told` wants to hear of the end of `pid`. Gives the
+    /// monitor's number.
+    fn watch(&mut self, pid: u32, told: Told) -> u32 {
+        loop {
+            self.last_monitor = (self.last_monitor + 1) & MONITOR_MASK;
+            if self.last_monitor != 0 && !self.monitors.contains_key(&self.last_monitor) {
+                break;
+            }
+        }
+        self.monitors.insert(self.last_monitor, (pid, told));
+        self.watched.entry(pid).or_default().push(self.last_monitor);
+        self.last_monitor
+    }
+
+    /// Forget a monitor. Its number stays in the list of the process it
+    /// watched, unless it is the newest there, until that list is pruned.
+    fn unwatch(&mut self, monitor: u32) -> bool {
+        let Some((pid, _)) = self.monitors.remove(&monitor) else {
+            return false;
+        };
+        if let Some(ids) = self.watched.get_mut(&pid) {
+            if ids.last() == Some(&monitor) {
+                ids.pop();
+                if ids.is_empty() {
+                    self.watched.remove(&pid);
+                }
+            }
+        }
+        true
     }
 }
 
@@ -188,6 +306,11 @@ impl Vm {
         } else {
             self.raise("not-a-pid", w)
         }
+    }
+
+    /// How many monitors are waiting to tell, over every scheduler.
+    pub fn monitors(&self) -> usize {
+        self.scheds.iter().flatten().map(|s| s.monitors.len()).sum()
     }
 
     /// (sched/new)
@@ -237,12 +360,27 @@ impl Vm {
         Ok(Word::NIL)
     }
 
-    /// (sched/kill s pid): forget a process. Anything of its still in the
-    /// queue is skipped when its turn comes.
-    pub(crate) fn sched_kill(&mut self, s: Word, pid: Word) -> Step<Word> {
-        let pid = self.pid(pid)?;
-        let was_alive = self.sched(s)?.procs.remove(&pid).is_some();
+    /// (sched/kill s pid result): forget a process, and tell its monitors
+    /// (exit pid result). Anything of its still in the queue is skipped
+    /// when its turn comes.
+    pub(crate) fn sched_kill(&mut self, s: Word, pid: Word, result: Word) -> Step<Word> {
+        let number = self.pid(pid)?;
+        let sched = self.sched(s)?;
+        let was_alive = sched.procs.remove(&number).is_some();
+        if let Some(ids) = sched.watched.remove(&number) {
+            let told: Vec<Told> = ids.iter().filter_map(|id| sched.monitors.remove(id)).map(|(_, told)| told).collect();
+            let index = s.as_imm(SUB_SCHED).unwrap() as usize;
+            for told in told {
+                let notice = self.exit_notice(pid, result);
+                self.scheds[index].as_mut().unwrap().tell(told, notice);
+            }
+        }
         Ok(Word::bool(was_alive))
+    }
+
+    /// (exit pid result)
+    fn exit_notice(&mut self, pid: Word, result: Word) -> Word {
+        self.list(PAIR, &[Word::sym(self.special.exit), pid, result])
     }
 
     /// (sched/send s to message): what (proc/send to message) does, from
@@ -353,7 +491,8 @@ impl Vm {
         } else if head == Some(sp.proc_address) {
             let sched = self.sched(s)?;
             let serial = sched.serial;
-            let addr = Some(Addr { owner: pid, receiver: Word::NIL, mailbox: None });
+            sched.addrs_made = sched.addrs_made.wrapping_add(1);
+            let addr = Some(Addr { owner: pid, receiver: Word::NIL, mailbox: None, made: sched.addrs_made });
             let slot = match sched.free_addrs.pop() {
                 Some(slot) => {
                     sched.addrs[slot as usize] = addr;
@@ -393,6 +532,48 @@ impl Vm {
                     return Ok(());
                 }
             }
+        } else if head == Some(sp.proc_monitor) {
+            // (proc/monitor pid) or (proc/monitor pid to)
+            let rest = self.heap.get(payload, 1);
+            let watched = self.heap.get(rest, 0);
+            let to = if self.heap.get(rest, 1) == Word::NIL { Word::int(pid as i32).unwrap() } else { self.nth(rest, 1) };
+            let bad = if !watched.is_int() || watched.as_int() < 0 {
+                Some(watched)
+            } else if !to.is_int() && !self.heap.is(to, ADDR) {
+                Some(to)
+            } else {
+                None
+            };
+            if let Some(bad) = bad {
+                let error = self.fail("not-a-pid", bad);
+                let crate::machine::Fault::Raise(error) = error else { unreachable!() };
+                let event = self.list(PAIR, &[Word::int(pid as i32).unwrap(), error, k]);
+                self.ret(event);
+                return Ok(());
+            }
+            let index = s.as_imm(SUB_SCHED).unwrap() as usize;
+            let sched = self.scheds[index].as_mut().unwrap();
+            let told = sched.told(&self.heap, to);
+            let alive = sched.procs.contains_key(&(watched.as_int() as u32));
+            let monitor = match told {
+                Some(told) if alive => sched.watch(watched.as_int() as u32, told),
+                Some(told) => {
+                    // it has ended already, and its result is not ours to know
+                    let reason = self.fail("no-process", watched);
+                    let crate::machine::Fault::Raise(reason) = reason else { unreachable!() };
+                    let result = self.list(PAIR, &[Word::sym(sp.error), reason]);
+                    let notice = self.exit_notice(watched, result);
+                    self.scheds[index].as_mut().unwrap().tell(told, notice);
+                    0
+                }
+                None => 0,
+            };
+            self.sched(s)?.queue.push_front(back(k, Word::int(monitor as i32).unwrap()));
+        } else if head == Some(sp.proc_demonitor) {
+            let monitor = self.nth(payload, 1);
+            let sched = self.sched(s)?;
+            let was = monitor.is_int() && monitor.as_int() > 0 && sched.unwatch(monitor.as_int() as u32);
+            sched.queue.push_front(back(k, Word::bool(was)));
         } else if head == Some(sp.proc_send) {
             // (proc/send to message)
             let rest = self.heap.get(payload, 1);

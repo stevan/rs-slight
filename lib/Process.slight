@@ -9,6 +9,9 @@
 ;;   (proc/read address)   take the next message sent to it, waiting if need be
 ;;   (proc/after ms to msg)   send msg to a pid or an address later; gives a timer
 ;;   (proc/cancel timer)   take a timer back; #true if it had not fired
+;;   (proc/monitor pid to) have (exit pid result) sent to a pid or an address
+;;                         when a process ends; gives a monitor
+;;   (proc/demonitor m)    stop a monitor; #true if it had not told yet
 ;;   (proc/ask pid msg)    send msg with an address to answer at, and wait there
 ;;   (proc/ask-within ms pid msg)   the same, giving up after ms milliseconds
 ;;   (proc/reply to value) answer an ask
@@ -33,7 +36,8 @@
 ;; and the scheduler is the handler.
 ;;
 ;; The scheduler is in two parts. The run queue, the mailboxes and the four
-;; effects performed constantly (send, recv, yield, self, address, read) are in the host
+;; effects performed constantly (send, recv, yield, self, address, read,
+;; monitor, demonitor) are in the host
 ;; (src/sched.rs), because they run for every message. Everything else is
 ;; here: what spawning, exiting, joining, killing, failing and waiting for
 ;; I/O mean. (sched/run s) runs processes until one performs an effect the
@@ -106,25 +110,48 @@
 ;; end of the message.
 (defun proc/reply (to value) (proc/send to (list :reply value)))
 
+;; (proc/monitor pid) asks that the caller be sent (exit pid result) when a
+;; process ends, result being (ok value) or (error payload) as the process
+;; finished or failed; (proc/monitor pid to) has it sent to a pid or an
+;; address instead. Gives a monitor, a number, for proc/demonitor. A process
+;; can be monitored any number of times, and each monitor tells once. If the
+;; process has ended already the notice is sent at once, its result
+;; (error (error no-process pid)), and the monitor given is 0. A monitor
+;; with nobody left to tell is forgotten.
+(defun proc/monitor (pid ...to) (perform (cons :proc/monitor (cons pid to))))
+
+;; (proc/demonitor monitor) stops a monitor. Gives #true if it did; #false
+;; if the monitor had told already, when its notice has been sent and may
+;; still be waiting to be read, or was never a monitor.
+(defun proc/demonitor (monitor) (perform (list :proc/demonitor monitor)))
+
 ;; (proc/ask pid msg) sends a process the list msg with an address added at
 ;; its end, waits for (proc/reply address value), and gives the value. If
-;; the process never answers, it waits for ever.
+;; the process ends before it answers, or had ended already, raises
+;; (error ended pid). If it lives and never answers, waits for ever.
 (defun proc/ask (pid msg)
     (let to (proc/address))
+    (let m  (proc/monitor pid to))
     (proc/send pid (append msg (list to)))
-    (cadr (proc/read to)))
+    (let got (proc/read to))
+    (proc/demonitor m)
+    (if (eq? (car got) :reply)
+        (cadr got)
+        (perform (list :error :ended pid))))
 
 ;; (proc/ask-within ms pid msg) is proc/ask that raises (error timeout pid)
 ;; if no answer has come after ms milliseconds.
 (defun proc/ask-within (ms pid msg)
     (let to    (proc/address))
+    (let m     (proc/monitor pid to))
     (let timer (proc/after ms to :timeout))
     (proc/send pid (append msg (list to)))
     (let got   (proc/read to))
-    (if (eq? got :timeout)
-        (perform (list :error :timeout pid))
-        (do (proc/cancel timer)
-            (cadr got))))
+    (proc/demonitor m)
+    (cond
+        ((eq? got :timeout)       (perform (list :error :timeout pid)))
+        ((eq? (car got) :reply)   (proc/cancel timer) (cadr got))
+        (#true                    (proc/cancel timer) (perform (list :error :ended pid)))))
 
 ;; (proc/yield) lets every other runnable process take a turn first.
 (defun proc/yield () (perform '(proc/yield)))
@@ -233,7 +260,7 @@
     (let procs   (dict/del procs pid))
     (let joiners (proc/rec-joiners rec))
     (let prec    (dict/get procs (proc/rec-parent rec) ()))
-    (sched/kill s pid)
+    (sched/kill s pid result)
     (cond
         ((not (nil? joiners))
             (proc/wake joiners result s procs)
