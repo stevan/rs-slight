@@ -16,6 +16,7 @@
 //! A widget is described afresh each frame. The program keeps the state
 //! (which row is selected, how far a paragraph is scrolled) and passes it in.
 
+use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::{Alignment, Constraint, Rect};
 use ratatui_core::style::{Modifier, Style};
 use ratatui_core::text::Text;
@@ -201,6 +202,22 @@ fn block(vm: &mut Vm, options: &mut Options) -> Step<Block<'static>> {
     Ok(block)
 }
 
+/// A size for a table column or a layout: a number of cells, fill,
+/// (fill weight), (percent n), (min n) or (max n).
+pub(crate) fn constraint(vm: &mut Vm, item: Word) -> Step<Constraint> {
+    let pair = vm.as_list(item).unwrap_or_default();
+    let amount = pair.get(1).and_then(|n| vm.as_num(*n)).map(|n| n.max(0.0) as u16);
+    Ok(match (vm.as_num(item), vm.as_sym(item), pair.first().and_then(|t| vm.as_sym(*t)), amount) {
+        (Some(n), _, _, _) => Constraint::Length(n.max(0.0) as u16),
+        (_, Some("fill"), _, _) => Constraint::Fill(1),
+        (_, _, Some("fill"), Some(n)) => Constraint::Fill(n),
+        (_, _, Some("percent"), Some(n)) => Constraint::Percentage(n),
+        (_, _, Some("min"), Some(n)) => Constraint::Min(n),
+        (_, _, Some("max"), Some(n)) => Constraint::Max(n),
+        _ => return Err(vm.fail("bad-size", item)),
+    })
+}
+
 /// What to draw, fully read out of the heap and ready to render.
 enum Drawing {
     Block(Block<'static>),
@@ -315,16 +332,7 @@ fn describe(vm: &mut Vm, description: Word) -> Step<(Drawing, Option<Block<'stat
                 Some(w) => {
                     let mut widths = Vec::new();
                     for item in vm.as_list(w).unwrap_or_default() {
-                        let pair = vm.as_list(item).unwrap_or_default();
-                        let amount = pair.get(1).and_then(|n| vm.as_num(*n)).map(|n| n.max(0.0) as u16);
-                        widths.push(match (vm.as_num(item), vm.as_sym(item), pair.first().and_then(|t| vm.as_sym(*t)), amount) {
-                            (Some(n), _, _, _) => Constraint::Length(n.max(0.0) as u16),
-                            (_, Some("fill"), _, _) => Constraint::Fill(1),
-                            (_, _, Some("percent"), Some(n)) => Constraint::Percentage(n),
-                            (_, _, Some("min"), Some(n)) => Constraint::Min(n),
-                            (_, _, Some("max"), Some(n)) => Constraint::Max(n),
-                            _ => return Err(vm.fail("bad-width", item)),
-                        });
+                        widths.push(constraint(vm, item)?);
                     }
                     widths
                 }
@@ -391,40 +399,47 @@ fn describe(vm: &mut Vm, description: Word) -> Step<(Drawing, Option<Block<'stat
 }
 
 /// (tty/widget col row width height description)
+///
+/// The widget is drawn at its full size into a buffer of its own, and the
+/// part that falls inside the view is copied to the screen buffer. So a
+/// widget that hangs over an edge is cut off there, not squeezed.
 pub fn widget(vm: &mut Vm, args: &[Word]) -> Step<Word> {
     let (col, row) = (coordinate(vm, args[0])?, coordinate(vm, args[1])?);
     let (width, height) = (coordinate(vm, args[2])?, coordinate(vm, args[3])?);
     let (drawing, frame) = describe(vm, args[4])?;
-    let inner = with(vm, |_, tty| {
-        // Draw only the part of the rectangle that is on the screen.
-        let screen = tty.buffer.area;
-        let left = col.clamp(0, screen.width.into());
-        let top = row.clamp(0, screen.height.into());
-        let right = (col + width).clamp(left, screen.width.into());
-        let bottom = (row + height).clamp(top, screen.height.into());
-        let area = Rect::new(left as u16, top as u16, (right - left) as u16, (bottom - top) as u16);
-        if area.is_empty() {
-            return area;
-        }
-        let buffer = &mut tty.buffer;
+    // a sanity limit: nothing on a terminal is this big
+    let area = Rect::new(0, 0, width.clamp(0, 1000) as u16, height.clamp(0, 1000) as u16);
+    let inner = frame.as_ref().map_or(area, |b| b.inner(area));
+    if !area.is_empty() {
+        let mut drawn = Buffer::empty(area);
         match drawing {
-            Drawing::Block(w) => w.render(area, buffer),
-            Drawing::Paragraph(w) => w.render(area, buffer),
-            Drawing::Gauge(w) => w.render(area, buffer),
-            Drawing::Sparkline(w) => w.render(area, buffer),
-            Drawing::Tabs(w) => w.render(area, buffer),
+            Drawing::Block(w) => w.render(area, &mut drawn),
+            Drawing::Paragraph(w) => w.render(area, &mut drawn),
+            Drawing::Gauge(w) => w.render(area, &mut drawn),
+            Drawing::Sparkline(w) => w.render(area, &mut drawn),
+            Drawing::Tabs(w) => w.render(area, &mut drawn),
             Drawing::List(w, selected) => {
-                StatefulWidget::render(w, area, buffer, &mut ListState::default().with_selected(selected));
+                StatefulWidget::render(w, area, &mut drawn, &mut ListState::default().with_selected(selected));
             }
             Drawing::Table(w, selected) => {
-                StatefulWidget::render(w, area, buffer, &mut TableState::default().with_selected(selected));
+                StatefulWidget::render(w, area, &mut drawn, &mut TableState::default().with_selected(selected));
             }
         }
-        frame.map_or(area, |b| b.inner(area))
-    });
+        with(vm, |_, tty| {
+            let (left, top, right, bottom, origin_col, origin_row) = tty.bounds();
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    let (sx, sy) = (origin_col + col + i64::from(x), origin_row + row + i64::from(y));
+                    if sx >= left && sx < right && sy >= top && sy < bottom {
+                        tty.buffer[(sx as u16, sy as u16)] = drawn[(x, y)].clone();
+                    }
+                }
+            }
+        });
+    }
     let items = [
-        vm.number(inner.x.into()),
-        vm.number(inner.y.into()),
+        vm.number(col as f64 + f64::from(inner.x)),
+        vm.number(row as f64 + f64::from(inner.y)),
         vm.number(inner.width.into()),
         vm.number(inner.height.into()),
     ];

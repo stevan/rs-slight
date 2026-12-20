@@ -80,9 +80,10 @@ impl Vm {
         let mut above: Option<(String, Word)> = None;
         loop {
             while frame != Word::NIL {
-                let (cells, env_field) = match self.heap.kind(frame) {
+                let kind = self.heap.kind(frame);
+                let (cells, env_field) = match kind {
                     K_ARGS => (4, 3),
-                    K_DEF => (1, 0),
+                    K_DEF | K_AT => (1, 9),
                     _ => (2, 1),
                 };
                 let code = self.heap.get(frame, 0);
@@ -93,10 +94,17 @@ impl Vm {
                     }
                     frame = self.heap.get(frame, 1);
                 }
-                if cells == 1 || !code.is_cell() {
+                if kind == K_DEF || !code.is_cell() {
                     continue;
                 }
                 let text = self.describe(code);
+                if kind == K_AT {
+                    // where a builtin failed: often the frame beneath is
+                    // waiting on the same line, and is then the same entry
+                    entries.push((text, 0));
+                    above = None;
+                    continue;
+                }
                 // Two frames at one place with one environment are the same
                 // activation (a statement and the call inside it, say), not
                 // two calls.

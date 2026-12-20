@@ -667,6 +667,10 @@ buffer, and `(tty/flush)` shows it, writing only what changed.
 | `(tty/flush)` | show what has been drawn |
 | `(tty/read)` | wait for the next event; other processes run meanwhile |
 | `(tty/widget col row w h description)` | draw a widget; see below |
+| `(tty/view col row w h)`, `(tty/view)` | confine drawing to a rectangle; or lift that |
+| `(tty/layout direction col row w h sizes)` | divide a rectangle into rows or cols |
+| `(tty/take-output)` | the lines printed since the screen opened, not yet taken |
+| `(tty/await-output)` | wait until something has been printed |
 
 Positions count from 0, column first.
 
@@ -711,7 +715,24 @@ it reads to the process that owns the picture:
         n))))
 ```
 
-Do not `print` while the screen is open; it writes over the display.
+**Printing.** `print` does not write on an open screen. Its lines are
+kept, and `(tty/take-output)` gives them, oldest first, so a program can
+show them where it chooses. `(tty/await-output)` parks a process until
+there is something to take. That is how the browser's transcript works,
+and it means a process that dies while the screen is open reports itself
+there too.
+
+**Views.** `(tty/view col row w h)` confines everything drawn afterwards
+to a rectangle, and measures positions from its corner; `(tty/view)` lifts
+that. A component can then draw as if it had the screen to itself. Views
+do not nest. `(ui/within rect thunk)` sets one, calls the thunk, and
+lifts it.
+
+**Layout.** `(tty/layout :rows 0 0 80 24 '(3 fill 1))` divides a rectangle
+into bands and gives their rectangles, here
+`((0 0 80 3) (0 3 80 20) (0 23 80 1))`. `:cols` divides it side by side.
+A size is a number of cells, `fill`, `(fill weight)`, `(percent n)`,
+`(min n)` or `(max n)`.
 
 ### Widgets
 
@@ -754,6 +775,25 @@ depends on values, build it with `list`:
         '(block (title "Names"))))
 ```
 
+A widget that hangs over the edge of the screen, or of the current view,
+is cut off there.
+
+### Building blocks
+
+`cli/lib/Ui.slight` has two small components. Each is a plain value with
+functions on it; nothing holds state of its own.
+
+| | |
+|---|---|
+| `(ui/line text)` | a line of text being typed, cursor at its end |
+| `(ui/line-key line event)` | the line after a key: characters, backspace, delete, left, right, home, end |
+| `(ui/line-text line)` | what has been typed |
+| `(ui/line-draw line rect prompt focused)` | draw it; a long line slides to keep the cursor in view |
+| `(ui/log-add log text)` | a log with text added; `()` is the empty log |
+| `(ui/log-draw log rect title focused)` | draw the newest lines that fit, in a border |
+| `(ui/frame title focused)` | a `(block ...)` option, bright when focused |
+| `(ui/within rect thunk)` | draw inside a rectangle |
+
 `cli/lib/Tty.slight` lists what each option accepts.
 `examples/widgets.slight` and `examples/editor.slight` are complete
 programs.
@@ -771,6 +811,11 @@ globals.
 (code/eval (code/parse "(defun twice (x) (* 2 x))"))
 (twice 21)                           ; => 42
 ```
+
+`(code/load name text)` evaluates the first form in a string in the same
+way, and also remembers the string as the source of whatever it defines,
+filed under `name`. A tool that lets someone type a definition uses it, so
+that `sys/source` and the browser can show the definition afterwards.
 
 Redefining a function with `code/eval` while a program runs changes what later
 calls do. Code made by `code/eval` is never reclaimed, so do not evaluate fresh
@@ -825,12 +870,17 @@ everything that is defined.
 │    (if (type/nil? lst) acc                                                       │
 │        (list/foldl (f acc (list/car lst)) f (list/cdr lst))))                    │
 └──────────────────────────────────────────────────────────────────────────────────┘
+┌Transcript────────────────────────────────────────────────────────────────────────┐
+│> (foldl 0 + (list 1 2 3))                                                        │
+│= 6                                                                               │
+└──────────────────────────────────────────────────────────────────────────────────┘
+> _
 ```
 
 The left pane lists namespaces and the middle one the names in the chosen
 namespace, private ones with a dash. Names without a namespace are under
 `(top)`. The third pane lists the definitions that use the chosen name.
-The bottom pane shows the definition as it is in its file, with the
+The Source pane shows the definition as it is in its file, with the
 comment above it; its title says what the name is, where it is defined and
 what else it is called. A builtin shows its usage and a description
 instead.
@@ -838,14 +888,29 @@ instead.
 Pressing enter on an entry of Used by goes to that definition, and
 backspace returns, so a chain of callers can be followed up and back.
 
+**The input line.** Tab round to the bottom line, type an expression and
+press enter. It is evaluated in a process of its own, so the browser stays
+alive while it runs. The transcript shows the line, anything it printed,
+and then `= ` and its value, or `! ` and the error with where it happened.
+A definition typed there appears in the panes above, with the text you
+typed as its source. Up and down recall earlier lines.
+
+Processes started from the line carry on in the background, and what they
+print arrives in the transcript when they print it. An expression that
+never finishes leaves the title reading `Transcript (running)`; the
+browser itself is unaffected. One that loops without ever pausing does
+stop everything, since scheduling is cooperative: ctrl-c twice ends the
+program.
+
 | Key | |
 |---|---|
-| left, right, tab | move between panes |
-| up, down | choose; in the source pane, scroll |
-| enter | in Used by: go to that definition |
+| tab | move to the next pane, the input line included |
+| left, right | move between the upper panes |
+| up, down | choose; in the source pane, scroll; on the input line, recall |
+| enter | in Used by: go to that definition; on the input line: evaluate |
 | backspace | go back to where enter was last pressed |
 | page-up, page-down | scroll the source |
-| q | quit |
+| q, ctrl-q | quit; while typing, only ctrl-q |
 
 The browser is written in Slight (`cli/lib/Browser.slight`) on the
 functions below, which any program can use.

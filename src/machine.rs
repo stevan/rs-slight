@@ -500,6 +500,13 @@ impl Vm {
                 Ok(None) => {}
                 Ok(Some(value)) => return Ok(value),
                 Err(mut fault) => loop {
+                    // A builtin's call frame is gone by the time it fails.
+                    // Leave a marker in its place, so that the handler's
+                    // continuation, and any trace of it, says where.
+                    if matches!(fault, Fault::Raise(_)) && self.fault_site != Word::NIL {
+                        let site = std::mem::replace(&mut self.fault_site, Word::NIL);
+                        self.push_frame(K_AT, &[site]);
+                    }
                     match fault {
                         Fault::Raise(payload) => match self.perform(payload) {
                             Ok(()) => break,
@@ -630,6 +637,10 @@ impl Vm {
                 self.pop_frame(2);
                 let env = self.cons(value, env);
                 self.eval(body, env);
+            }
+            K_AT => {
+                // resumed with a value to use in place of the failed call
+                self.pop_frame(1);
             }
             K_DEF => {
                 let g = self.heap.get(self.field(0), 0).as_imm(SUB_GLOBAL).unwrap() as usize;

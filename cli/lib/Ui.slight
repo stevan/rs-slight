@@ -1,0 +1,92 @@
+;; Small pieces for building screens: a one-line text input and a scrolling
+;; log, with a few helpers. Each is a plain value and some functions on it:
+;; make one, feed it events to get the next one, draw it into a rectangle.
+;; Nothing here holds state of its own.
+;;
+;; A rectangle is (col row width height), as tty/layout and tty/widget give.
+
+;; (ui/within rect thunk) calls thunk with drawing confined to a rectangle
+;; and positions measured from its corner. Views do not nest: afterwards
+;; the whole screen is open again.
+(defun ui/within (rect thunk)
+    (tty/view (car rect) (cadr rect) (caddr rect) (car (cdr (cddr rect))))
+    (let result (thunk))
+    (tty/view)
+    result)
+
+;; (ui/frame title focused) is a block option for a widget: a border with
+;; a title, bright if the pane has the keys.
+(defun ui/frame (title focused)
+    (list :block
+        (list :title title)
+        (list :border-style (if focused '(bold (fg cyan)) '(dim)))
+        (list :title-style  (if focused '(bold) '()))))
+
+;; -----------------------------------------------------------------------------
+;; A line of text being typed: (text cursor).
+;; -----------------------------------------------------------------------------
+
+;; (ui/line text) is a line holding text, with the cursor at its end.
+(defun ui/line (text) (list text (str/len text)))
+
+;; (ui/line-text line) is what has been typed.
+(defun ui/line-text (line) (car line))
+
+;; (ui/line-key line event) is the line after a key: characters are
+;; inserted at the cursor; backspace, delete, left, right, home and end do
+;; what they say. Any other event leaves it as it was.
+(defun ui/line-key (line event)
+    (let text (car line))
+    (let at   (cadr line))
+    (let key  (cadr event))
+    (cond
+        ((ne? (car event) :key) line)
+        ;; a modified character is a command for someone else, not text
+        ((and (str? key) (nil? (cddr event)))
+            (list (str/splice-at text at key) (inc at)))
+        ((eq? key :backspace)
+            (if (== at 0) line (list (str/splice-at text at ()) (dec at))))
+        ((eq? key :delete)
+            (if (== at (str/len text)) line (list (str/splice-at text (inc at) ()) at)))
+        ((eq? key :left)  (list text (max 0 (dec at))))
+        ((eq? key :right) (list text (min (str/len text) (inc at))))
+        ((eq? key :home)  (list text 0))
+        ((eq? key :end)   (list text (str/len text)))
+        (#true line)))
+
+;; (ui/line-draw line rect prompt focused) draws the prompt and the text on
+;; the first row of a rectangle. A long line slides to keep the cursor in
+;; view. With focused true, the screen's cursor is put where typing goes.
+(defun ui/line-draw (line rect prompt focused)
+    (let text  (car line))
+    (let at    (cadr line))
+    (let room  (max 1 (- (caddr rect) (str/len prompt))))
+    (let shift (max 0 (inc (- at room))))
+    (ui/within rect (lambda ()
+        (tty/clear)
+        (tty/put 0 0 prompt (if focused '(bold (fg cyan)) '(dim)))
+        (tty/put (str/len prompt) 0 (str/sub text shift (+ shift room)))
+        (when focused
+            (tty/cursor (+ (str/len prompt) (- at shift)) 0)))))
+
+;; -----------------------------------------------------------------------------
+;; A log: lines of text, newest first, of which the last few are shown.
+;; -----------------------------------------------------------------------------
+
+;; How many lines a log keeps.
+(define ui/log-limit 500)
+
+;; (ui/log-add log text) is the log with text added at the end. Text with
+;; newlines in it becomes several lines. () is the empty log.
+(defun ui/log-add (log text)
+    (let lines (str/split (str/concat text) "\n"))
+    (let added (foldl log (lambda (acc line) (cons line acc)) (if (nil? lines) (list "") lines)))
+    (if (> (length added) ui/log-limit) (take ui/log-limit added) added))
+
+;; (ui/log-draw log rect title focused) draws the newest lines that fit in
+;; a bordered rectangle, the last at the bottom.
+(defun ui/log-draw (log rect title focused)
+    (let rows (max 0 (- (car (cdr (cddr rect))) 2)))
+    (let shown (reverse (take (min rows (length log)) log)))
+    (tty/widget (car rect) (cadr rect) (caddr rect) (car (cdr (cddr rect)))
+        (list :paragraph (list :text shown) (ui/frame title focused))))

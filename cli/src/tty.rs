@@ -9,9 +9,9 @@
 //! Key presses and resizes are read on a thread of their own and sent into
 //! the interpreter's event stream "tty", where `(io '(next tty))` finds them.
 
-use std::io::{stdout, Stdout};
+use std::io::{stdout, Stdout, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -19,7 +19,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScree
 use crossterm::{cursor, execute};
 use ratatui_core::backend::TestBackend;
 use ratatui_core::buffer::{Buffer, Cell};
-use ratatui_core::layout::Rect;
+use ratatui_core::layout::{Direction, Layout, Rect};
 use ratatui_core::style::{Color, Modifier, Style};
 use ratatui_core::terminal::Terminal;
 use ratatui_crossterm::CrosstermBackend;
@@ -29,6 +29,7 @@ use slight::machine::Step;
 use slight::{Vm, Word};
 
 const LIBRARY: &str = include_str!("../lib/Tty.slight");
+const UI: &str = include_str!("../lib/Ui.slight");
 /// The documentation browser: `(browser/run)`.
 pub const BROWSER: &str = include_str!("../lib/Browser.slight");
 
@@ -53,27 +54,84 @@ pub struct Tty {
     pub(crate) buffer: Buffer,
     cursor: Option<(u16, u16)>,
     stop: Arc<AtomicBool>,
+    /// The rectangle drawing is confined to, as (col, row, width, height)
+    /// on the screen; `None` is the whole screen.
+    view: Option<(i64, i64, i64, i64)>,
+    /// Shared with the output redirect: true while the screen is open.
+    showing: Arc<AtomicBool>,
+    /// Lines printed while the screen was open and not yet taken.
+    printed: Arc<Mutex<Vec<String>>>,
+}
+
+/// What `io/print` writes to. While the screen is open, printing would
+/// scribble on it, so lines are kept here instead, for a program to take
+/// with tty/take-output and show where it likes. An event on the stream
+/// "out" says that there is something to take. Otherwise output goes where
+/// it always did.
+///
+/// The lines are held, not sent as events, so that whoever takes them gets
+/// everything printed so far, in order, at that moment.
+struct Output {
+    elsewhere: Box<dyn Write>,
+    showing: Arc<AtomicBool>,
+    printed: Arc<Mutex<Vec<String>>>,
+    signal: EventSender,
+    partial: Vec<u8>,
+}
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if !self.showing.load(Ordering::SeqCst) {
+            return self.elsewhere.write(bytes);
+        }
+        self.partial.extend_from_slice(bytes);
+        while let Some(end) = self.partial.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.partial.drain(..=end).collect();
+            let text = String::from_utf8_lossy(&line[..end]).into_owned();
+            let mut printed = self.printed.lock().unwrap();
+            if printed.is_empty() {
+                self.signal.send(Done::Unit); // once per batch is enough
+            }
+            printed.push(text);
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.elsewhere.flush()
+    }
 }
 
 /// Give a machine the terminal builtins and their library.
 pub fn install(vm: &mut Vm, mode: Mode) {
+    let showing = Arc::new(AtomicBool::new(false));
+    let printed = Arc::new(Mutex::new(Vec::new()));
     vm.host = Some(Box::new(Tty {
         mode,
         screen: None,
         buffer: Buffer::empty(Rect::new(0, 0, 0, 0)),
         cursor: None,
         stop: Arc::new(AtomicBool::new(false)),
+        view: None,
+        showing: Arc::clone(&showing),
+        printed: Arc::clone(&printed),
     }));
     vm.io.stream("tty");
+    let signal = vm.io.stream("out");
+    let elsewhere = std::mem::replace(&mut vm.out, Box::new(std::io::sink()));
+    vm.out = Box::new(Output { elsewhere, showing, printed, signal, partial: Vec::new() });
     vm.add_builtin("tty/open", Some(0), open, "(tty/open)", "Take over the screen. Gives its size as (cols rows). Prefer tty/with, which gives the screen back however its body ends.");
     vm.add_builtin("tty/close", Some(0), close, "(tty/close)", "Give the screen back.");
     vm.add_builtin("tty/size", Some(0), size, "(tty/size)", "The size of the screen, as (cols rows).");
     vm.add_builtin("tty/put", None, put, "(tty/put col row text [style])", "Write text into the buffer at a position, counting from 0. Anything off screen is clipped. Nothing shows until tty/flush. A style is a list such as (bold (fg red)).");
     vm.add_builtin("tty/clear", None, clear, "(tty/clear)  (tty/clear col row width height [style])", "Blank the whole buffer, or a rectangle of it.");
     vm.add_builtin("tty/cursor", None, set_cursor, "(tty/cursor col row)  (tty/cursor ())", "Show the cursor at a position, or hide it.");
+    vm.add_builtin("tty/take-output", Some(0), take_output, "(tty/take-output)", "The lines printed while the screen was open and not yet taken, oldest first, as a list of strings. io/print does not write on an open screen; it keeps its lines for this.");
+    vm.add_builtin("tty/view", None, view, "(tty/view col row width height)  (tty/view)", "Confine drawing to a rectangle of the screen and measure positions from its top left corner, until the next tty/view. With no arguments, the whole screen again. This is how a component draws without knowing where it has been put.");
+    vm.add_builtin("tty/layout", Some(6), layout, "(tty/layout direction col row width height sizes)", "Divide a rectangle into rows or cols, and give the pieces as a list of (col row width height). A size is a number of cells, fill, (fill weight), (percent n), (min n) or (max n).");
     vm.add_builtin("tty/flush", Some(0), flush, "(tty/flush)", "Show what has been drawn. Only the cells that changed since the last flush are written to the terminal.");
     vm.add_builtin("tty/widget", Some(5), crate::widgets::widget, "(tty/widget col row width height description)", "Draw a widget into a rectangle of the buffer, and give the rectangle left inside its border as (col row width height). A description is a kind and options, such as (list (items (\"a\" \"b\")) (selected 0) (block (title \"T\"))). Kinds: block paragraph list table gauge sparkline tabs.");
     vm.eval_named("Tty", LIBRARY).expect("the terminal library loads");
+    vm.eval_named("Ui", UI).expect("the UI library loads");
     vm.eval_named("Browser", BROWSER).expect("the browser loads");
 }
 
@@ -162,13 +220,28 @@ impl Tty {
         let (cols, rows) = self.size();
         self.buffer = Buffer::empty(Rect::new(0, 0, cols, rows));
         self.cursor = None;
+        self.view = None;
+        self.showing.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     fn close(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.showing.store(false, Ordering::SeqCst);
         if let Some(Screen::Real(_)) = self.screen.take() {
             restore();
+        }
+    }
+
+    /// The part of the screen that may be drawn on, as left, top, right and
+    /// bottom edges, and the origin that positions are measured from.
+    pub(crate) fn bounds(&self) -> (i64, i64, i64, i64, i64, i64) {
+        let (cols, rows) = (i64::from(self.buffer.area.width), i64::from(self.buffer.area.height));
+        match self.view {
+            None => (0, 0, cols, rows, 0, 0),
+            Some((col, row, width, height)) => {
+                (col.max(0), row.max(0), (col + width).min(cols), (row + height).min(rows), col, row)
+            }
         }
     }
 
@@ -365,34 +438,49 @@ fn put(vm: &mut Vm, args: &[Word]) -> Step<Word> {
     let text = vm.display(args[2]);
     let style = style(vm, args.get(3).copied().unwrap_or(Word::NIL))?;
     with(vm, |_, tty| {
-        let area = tty.buffer.area;
-        if row < 0 || row >= area.height.into() || col >= area.width.into() {
+        let (left, top, right, bottom, origin_col, origin_row) = tty.bounds();
+        let (x, y) = (origin_col + col, origin_row + row);
+        if y < top || y >= bottom || x >= right {
             return;
         }
-        // text starting left of the screen loses its first characters
-        let skip = (-col).max(0) as usize;
+        // text starting left of the edge loses its first characters
+        let skip = (left - x).max(0) as usize;
         let visible: String = text.chars().skip(skip).collect();
-        tty.buffer.set_string(col.max(0) as u16, row as u16, visible, style);
+        let start = x.max(left);
+        tty.buffer.set_stringn(start as u16, y as u16, visible, (right - start) as usize, style);
     });
     Ok(Word::NIL)
 }
 
 fn clear(vm: &mut Vm, args: &[Word]) -> Step<Word> {
-    if args.is_empty() {
-        with(vm, |_, tty| tty.buffer.reset());
-        return Ok(Word::NIL);
-    }
-    if args.len() < 4 || args.len() > 5 {
+    if !args.is_empty() && (args.len() < 4 || args.len() > 5) {
         let n = vm.number(args.len() as f64);
         return Err(vm.fail("tty/clear-expects-col-row-width-height-style", n));
     }
-    let (col, row) = (coordinate(vm, args[0])?, coordinate(vm, args[1])?);
-    let (width, height) = (coordinate(vm, args[2])?, coordinate(vm, args[3])?);
+    // with no arguments: everything that may be drawn on
+    let rect = match args {
+        [] => None,
+        _ => Some((
+            coordinate(vm, args[0])?,
+            coordinate(vm, args[1])?,
+            coordinate(vm, args[2])?,
+            coordinate(vm, args[3])?,
+        )),
+    };
     let style = style(vm, args.get(4).copied().unwrap_or(Word::NIL))?;
     with(vm, |_, tty| {
-        let area = tty.buffer.area;
-        for y in row.max(0)..(row + height).min(area.height.into()) {
-            for x in col.max(0)..(col + width).min(area.width.into()) {
+        let (left, top, right, bottom, origin_col, origin_row) = tty.bounds();
+        let (x0, y0, x1, y1) = match rect {
+            None => (left, top, right, bottom),
+            Some((col, row, width, height)) => (
+                (origin_col + col).max(left),
+                (origin_row + row).max(top),
+                (origin_col + col + width).min(right),
+                (origin_row + row + height).min(bottom),
+            ),
+        };
+        for y in y0..y1 {
+            for x in x0..x1 {
                 let cell = &mut tty.buffer[(x as u16, y as u16)];
                 cell.reset();
                 cell.set_style(style);
@@ -402,19 +490,77 @@ fn clear(vm: &mut Vm, args: &[Word]) -> Step<Word> {
     Ok(Word::NIL)
 }
 
+fn take_output(vm: &mut Vm, _: &[Word]) -> Step<Word> {
+    let lines = with(vm, |_, tty| std::mem::take(&mut *tty.printed.lock().unwrap()));
+    let items: Vec<Word> = lines.iter().map(|line| vm.make_str(line)).collect();
+    Ok(vm.make_list(&items))
+}
+
+/// (tty/view col row width height) confines drawing to a rectangle and
+/// measures positions from its corner; (tty/view) lifts that.
+fn view(vm: &mut Vm, args: &[Word]) -> Step<Word> {
+    let view = match args {
+        [] => None,
+        [col, row, width, height] => {
+            Some((coordinate(vm, *col)?, coordinate(vm, *row)?, coordinate(vm, *width)?, coordinate(vm, *height)?))
+        }
+        _ => {
+            let n = vm.number(args.len() as f64);
+            return Err(vm.fail("tty/view-expects-col-row-width-height", n));
+        }
+    };
+    with(vm, |_, tty| tty.view = view);
+    Ok(Word::NIL)
+}
+
+/// (tty/layout direction col row width height sizes) divides a rectangle
+/// into rows or columns and gives their rectangles.
+fn layout(vm: &mut Vm, args: &[Word]) -> Step<Word> {
+    let direction = match vm.as_sym(args[0]) {
+        Some("rows") => Direction::Vertical,
+        Some("cols") => Direction::Horizontal,
+        _ => return Err(vm.fail("tty/layout-direction-is-rows-or-cols", args[0])),
+    };
+    let (col, row) = (coordinate(vm, args[1])?, coordinate(vm, args[2])?);
+    let (width, height) = (coordinate(vm, args[3])?, coordinate(vm, args[4])?);
+    let Some(items) = vm.as_list(args[5]) else {
+        return Err(vm.fail("tty/layout-sizes-is-a-list", args[5]));
+    };
+    let mut constraints = Vec::new();
+    for item in items {
+        constraints.push(crate::widgets::constraint(vm, item)?);
+    }
+    let whole = Rect::new(0, 0, width.clamp(0, u16::MAX.into()) as u16, height.clamp(0, u16::MAX.into()) as u16);
+    let parts = Layout::default().direction(direction).constraints(constraints).split(whole);
+    let mut rects = Vec::new();
+    for part in parts.iter() {
+        let numbers = [
+            vm.number(col as f64 + f64::from(part.x)),
+            vm.number(row as f64 + f64::from(part.y)),
+            vm.number(part.width.into()),
+            vm.number(part.height.into()),
+        ];
+        rects.push(vm.make_list(&numbers));
+    }
+    Ok(vm.make_list(&rects))
+}
+
 fn set_cursor(vm: &mut Vm, args: &[Word]) -> Step<Word> {
     let cursor = match args {
         [Word::NIL] => None,
-        [col, row] => {
-            let (col, row) = (coordinate(vm, *col)?, coordinate(vm, *row)?);
-            Some((col.clamp(0, u16::MAX.into()) as u16, row.clamp(0, u16::MAX.into()) as u16))
-        }
+        [col, row] => Some((coordinate(vm, *col)?, coordinate(vm, *row)?)),
         _ => {
             let n = vm.number(args.len() as f64);
             return Err(vm.fail("tty/cursor-expects-col-row", n));
         }
     };
-    with(vm, |_, tty| tty.cursor = cursor);
+    with(vm, |_, tty| {
+        let (_, _, _, _, origin_col, origin_row) = tty.bounds();
+        tty.cursor = cursor.map(|(col, row)| {
+            let clamp = |n: i64| n.clamp(0, u16::MAX.into()) as u16;
+            (clamp(origin_col + col), clamp(origin_row + row))
+        });
+    });
     Ok(Word::NIL)
 }
 

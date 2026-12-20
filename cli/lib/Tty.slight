@@ -52,6 +52,13 @@
 (defun tty/read ()
     (proc/io '(next tty)))
 
+;; (tty/await-output) waits until something has been printed while the
+;; screen was open. io/print does not write on an open screen: it keeps its
+;; lines, and (tty/take-output) gives them. A process that shows a
+;; transcript waits here, then takes.
+(defun tty/await-output ()
+    (proc/io '(next out)))
+
 ;; Run thunk with the screen open, and give the screen back however it ends.
 (defun tty/with (thunk)
     (tty/open)

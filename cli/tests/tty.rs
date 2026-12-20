@@ -201,3 +201,118 @@ fn drawing_under_gc_stress() {
     );
     assert_eq!(tty::test_screen(&mut vm), ["0 2 4 6", " 1 3 5 7"]);
 }
+
+#[test]
+fn a_view_confines_drawing_and_moves_the_origin() {
+    let mut vm = machine(12, 4);
+    run(
+        &mut vm,
+        r#"(tty/open)
+           (dotimes 0 4 (lambda (row) (tty/put 0 row "............")))
+           (tty/view 2 1 6 2)
+           (tty/put 0 0 "abcdefghij")    ; cut at the view's right edge
+           (tty/put -2 1 "abcdefghij")   ; and at its left
+           (tty/put 0 2 "below")         ; outside it: not drawn
+           (tty/put 0 -1 "above")
+           (tty/view)
+           (tty/put 0 3 "whole")
+           (tty/flush)"#,
+    );
+    assert_eq!(tty::test_screen(&mut vm), ["............", "..abcdef....", "..cdefgh....", "whole......."]);
+}
+
+#[test]
+fn clear_and_cursor_and_widgets_respect_the_view() {
+    let mut vm = machine(10, 4);
+    run(
+        &mut vm,
+        r#"(tty/open)
+           (dotimes 0 4 (lambda (row) (tty/put 0 row "..........")))
+           (tty/view 1 1 5 2)
+           (tty/clear)
+           (tty/view 6 0 4 4)
+           (tty/widget -1 0 4 3 '(block))
+           (tty/view)
+           (tty/flush)"#,
+    );
+    assert_eq!(tty::test_screen(&mut vm), ["......──┐.", ".       │.", ".     ──┘.", ".........."]);
+}
+
+#[test]
+fn layout_divides_a_rectangle() {
+    let mut vm = machine(10, 4);
+    assert_eq!(run(&mut vm, "(tty/layout :rows 0 0 80 24 '(3 fill 1))"), "((0 0 80 3) (0 3 80 20) (0 23 80 1))");
+    assert_eq!(run(&mut vm, "(tty/layout :cols 5 2 60 10 '(20 fill))"), "((5 2 20 10) (25 2 40 10))");
+    assert_eq!(run(&mut vm, "(tty/layout :cols 0 0 100 1 '((percent 25) (fill 1) (fill 2)))"), "((0 0 25 1) (25 0 25 1) (50 0 50 1))");
+    assert_eq!(
+        run(&mut vm, "(list (try (lambda () (tty/layout :diagonal 0 0 1 1 '(1))) cadr) (try (lambda () (tty/layout :rows 0 0 1 1 '(wide))) cadr))"),
+        "(tty/layout-direction-is-rows-or-cols bad-size)"
+    );
+}
+
+#[test]
+fn printing_on_an_open_screen_is_kept_for_the_program() {
+    let mut vm = machine(20, 3);
+    let out = run(
+        &mut vm,
+        r#"(list (tty/take-output)
+                 (do (tty/open) (print "one") (print "two " 2) (tty/take-output))
+                 (tty/take-output)
+                 (do (print "three") (tty/close) (print "to the terminal") (tty/take-output)))"#,
+    );
+    assert_eq!(out, r#"(() ("one" "two 2") () ("three"))"#);
+    // and nothing was drawn
+    assert_eq!(tty::test_screen(&mut vm), Vec::<String>::new());
+}
+
+#[test]
+fn a_process_can_wait_for_something_to_be_printed() {
+    let mut vm = machine(20, 3);
+    let out = run(
+        &mut vm,
+        r#"(proc/run (lambda ()
+              (tty/open)
+              (fork (io/sleep 10) (print "late"))
+              (tty/await-output)
+              (tty/take-output)))"#,
+    );
+    assert_eq!(out, r#"("late")"#);
+}
+
+#[test]
+fn the_line_input() {
+    let mut vm = machine(20, 2);
+    let out = run(
+        &mut vm,
+        r#"(defun typed (line keys)
+             (if (nil? keys) line (typed (ui/line-key line (cons :key (car keys))) (cdr keys))))
+           (list (ui/line-text (typed (ui/line "") '(("a") ("b") ("c"))))
+                 (typed (ui/line "abc") '((left) (left) ("X")))
+                 (typed (ui/line "abc") '((home) (delete) (end) (backspace)))
+                 (typed (ui/line "abc") '((home) (left) (backspace) (end) (right) (delete)))
+                 (typed (ui/line "abc") '(("c" ctrl) (up) (f5))))"#,
+    );
+    assert_eq!(out, r#"("abc" ("aXbc" 2) ("b" 1) ("abc" 3) ("abc" 3))"#);
+    run(
+        &mut vm,
+        r#"(tty/open)
+           (ui/line-draw (ui/line "a long line of text") '(2 1 12 1) "> " #true)
+           (tty/flush)"#,
+    );
+    // slid left so that the cursor, after the last character, is in view
+    assert_eq!(tty::test_screen(&mut vm), ["", "  > e of text"]);
+}
+
+#[test]
+fn the_log() {
+    let mut vm = machine(14, 5);
+    run(
+        &mut vm,
+        r#"(tty/open)
+           (define log (foldl () ui/log-add (list "one" "two
+three" 4 "five")))
+           (ui/log-draw log '(0 0 14 5) "Log" #false)
+           (tty/flush)"#,
+    );
+    assert_eq!(tty::test_screen(&mut vm), ["┌Log─────────┐", "│three       │", "│4           │", "│five        │", "└────────────┘"]);
+}

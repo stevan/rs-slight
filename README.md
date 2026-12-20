@@ -89,11 +89,13 @@ the slash, and the Prelude gives the most used ones a short name too:
 | `io/` | `print pprint now localtime`, and `sleep slurp spew read-line` inside a process |
 | `err/` | `try raise error?` |
 | `ctl/` | `handle perform resume trace apply dotimes` |
-| `code/` | `parse eval gensym` |
+| `code/` | `parse eval load gensym` |
 | `proc/` | processes: `run spawn self parent send recv yield join kill` |
 | `sys/` | the running system: `globals value source doc alias private? users argv` |
 | `test/` | `run is ok diag` (in `lib/Test.slight`) |
 | `tty/` | the terminal and widgets (in the `slight` command) |
+| `ui/` | a line input and a log, for building screens |
+| `browser/` | the documentation browser |
 | `sched/` | the host half of the scheduler; internal |
 
 Short names exist for arithmetic and comparison, the type predicates, the
@@ -109,8 +111,9 @@ program that defines its own `map` simply takes the short name back.
 implementation detail. They work the same; tools show them as private.
 
 `slight --browse [files]` opens a browser on all of it: namespaces, names,
-and for each name its documentation and source. The documentation of a
-definition is the comment directly above it.
+what uses each name, and its documentation and source, with a line at the
+bottom for evaluating expressions and a transcript of what they give and
+print. The documentation of a definition is the comment directly above it.
 
 Differences from ts-slight worth knowing:
 

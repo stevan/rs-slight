@@ -139,14 +139,16 @@ fn a_gauge_out_of_range_is_clamped() {
 }
 
 #[test]
-fn a_widget_is_fitted_to_the_part_of_its_rectangle_on_screen() {
-    // It is drawn whole in what is left, not cut off at the edge.
+fn a_widget_is_cut_off_at_the_edge_of_the_screen() {
+    // It is drawn at its full size and what does not fit is not shown; the
+    // space inside it is reported as if all of it were there.
     let mut vm = machine(8, 3);
-    assert_eq!(run(&mut vm, "(tty/widget 5 1 10 10 '(block))"), "(6 2 1 0)");
-    assert_eq!(run(&mut vm, "(tty/widget -3 -3 6 5 '(block))"), "(1 1 1 0)");
-    assert_eq!(run(&mut vm, "(tty/widget 50 50 5 5 '(block))"), "(8 3 0 0)");
+    assert_eq!(run(&mut vm, "(tty/widget 5 1 10 10 '(block))"), "(6 2 8 8)");
+    assert_eq!(run(&mut vm, "(tty/widget -3 -3 6 5 '(block))"), "(-2 -2 4 3)");
+    assert_eq!(run(&mut vm, "(tty/widget 50 50 5 5 '(block))"), "(51 51 3 3)");
     assert_eq!(run(&mut vm, "(tty/widget 0 0 0 0 '(block))"), "(0 0 0 0)");
-    assert_eq!(screen(&mut vm, "(tty/clear) (tty/widget 5 1 10 10 '(block))"), ["", "     ┌─┐", "     └─┘"]);
+    assert_eq!(screen(&mut vm, "(tty/clear) (tty/widget 5 1 10 10 '(block))"), ["", "     ┌──", "     │"]);
+    assert_eq!(screen(&mut vm, "(tty/clear) (tty/widget -2 -1 6 3 '(block (title \"abcd\")))"), ["   │", "───┘", ""]);
 }
 
 #[test]

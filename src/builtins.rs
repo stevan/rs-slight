@@ -129,6 +129,7 @@ builtins! {
     // code/
     Parse "code/parse" 1, "(code/parse string)", "The first form in a string, as data; () if there is none.";
     Eval "code/eval" 1, "(code/eval data)", "Evaluate data as a top-level form, so it may define globals. Code made this way is never reclaimed.";
+    Load "code/load" 2, "(code/load name text)", "Evaluate the first form in a string as a top-level form, as code/eval does, and remember the string as its source under the given file name. So what it defines can be shown by sys/source, with any comment above it as documentation.";
     Gensym "code/gensym" 0, "(code/gensym)", "A symbol different from every other.";
 
     // sys/: the running system, for tools such as the documentation browser
@@ -625,6 +626,38 @@ impl Vm {
                 self.datum_lines.clear();
                 match datum {
                     Ok(datum) => datum.unwrap_or(Word::NIL),
+                    Err(message) => {
+                        let message = self.heap.alloc_str(&message);
+                        return self.raise("syntax", message);
+                    }
+                }
+            }
+            B::Load => {
+                let (name, text) = (self.want_str(x)?, self.want_str(y)?);
+                let current = self.sources.last().map(|(_, n)| n.clone());
+                self.begin_source(&name);
+                let mut reader = crate::reader::Reader::new(&text);
+                let start = reader.next_start();
+                let datum = reader.next(self);
+                // the text becomes a file of its own if it defines anything
+                let file = self.files.len() as u32;
+                self.def_recorded = false;
+                self.cur_form = Some((file, start as u32, reader.offset() as u32));
+                let code = datum.and_then(|d| d.map(|d| self.resolve_top(d)).transpose());
+                self.cur_form = None;
+                self.datum_lines.clear();
+                if self.def_recorded {
+                    self.files.push((name, text));
+                }
+                if let Some(n) = current {
+                    self.begin_source(&n);
+                }
+                match code {
+                    Ok(Some(code)) => {
+                        self.eval_code(code);
+                        return Ok(());
+                    }
+                    Ok(None) => Word::NIL,
                     Err(message) => {
                         let message = self.heap.alloc_str(&message);
                         return self.raise("syntax", message);

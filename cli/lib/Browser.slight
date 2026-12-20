@@ -11,13 +11,25 @@
 ;;   │ ;; the comment above the definition       │
 ;;   │ (defun ...)                               │
 ;;   └───────────────────────────────────────────┘
+;;   ┌Transcript─────────────────────────────────┐
+;;   │ what was typed, what it gave, and         │
+;;   │ anything that was printed                 │
+;;   └───────────────────────────────────────────┘
+;;   > a line of Slight to evaluate
 ;;
-;;   left, right, tab    move between the panes
+;;   tab                 move to the next pane
+;;   left, right         move between the upper panes
 ;;   up, down            choose; in the source pane, scroll
 ;;   enter               in Used by: go to that definition
-;;   backspace           go back to where you were before the last enter
-;;   page-up, page-down  scroll the source from anywhere
-;;   q                   quit
+;;   backspace           go back to where enter was last pressed
+;;   page-up, page-down  scroll the source
+;;   q, or ctrl-q        quit; only ctrl-q while typing
+;;
+;; On the bottom line: type an expression and press enter. It is evaluated
+;; in a process of its own, so the browser stays alive while it runs, and
+;; its value, anything it prints and any error are shown in the
+;; transcript. A definition made there appears in the panes above. Up and
+;; down recall earlier lines.
 ;;
 ;; A namespace is the part of a name before its first slash. Names with no
 ;; slash are gathered under (top). Private names, those made with defun-
@@ -139,10 +151,21 @@
 ;;   name     which name within it
 ;;   user     which entry of Used by
 ;;   scroll   how far the source is scrolled
-;;   focus    0 namespaces, 1 names, 2 used by, 3 source
+;;   focus    0 namespaces, 1 names, 2 used by, 3 source, 4 the input line
 ;;   back     where enter was pressed from: a list of (ns . name), newest first
 ;;   size     (cols rows)
+;;   line     the input line being typed (see ui/line)
+;;   log      the transcript (see ui/log-add)
+;;   history  lines entered before, newest first
+;;   recall   which of them is showing, or -1 for a fresh line
+;;   workers  pids of evaluations still running
 ;; -----------------------------------------------------------------------------
+
+;; (browser/set st key value ...) is st with several keys changed.
+(defun- browser/set (st ...changes)
+    (if (nil? changes) st
+        (apply browser/set
+            (cons (dict/put st (car changes) (cadr changes)) (cddr changes)))))
 
 (defun- browser/names (st)
     (cdr (nth (dict/get st :ns 0) (dict/get st :index ()))))
@@ -152,19 +175,21 @@
 
 (defun- browser/clamp (n low high) (max low (min n high)))
 
-;; How the screen is divided: (top left middle), the height of the upper
-;; panes and the widths of the first two.
+;; How the screen is divided. Gives the rectangles of the three upper
+;; panes, the source, the transcript, the input line and the hint line.
 (defun- browser/layout (st)
     (let cols (car (dict/get st :size ())))
     (let rows (cadr (dict/get st :size ())))
-    (list (max 6 (trunc (/ (* (dec rows) 2) 5)))
-          (min 18 (trunc (/ cols 4)))
-          (min 30 (trunc (/ cols 3)))))
+    (let bands (tty/layout :rows 0 0 cols rows
+        (list '(percent 30) :fill (if (< rows 24) 4 8) 1 1)))
+    (append
+        (tty/layout :cols 0 (cadr (car bands)) cols (car (cdr (cddr (car bands))))
+            (list (min 18 (trunc (/ cols 4))) (min 30 (trunc (/ cols 3))) :fill))
+        (cdr bands)))
 
 ;; How many lines of source fit in the Source pane.
 (defun- browser/source-rows (st)
-    (let rows (cadr (dict/get st :size ())))
-    (max 1 (- (- (dec rows) (car (browser/layout st))) 2)))
+    (max 1 (- (car (cdr (cddr (nth 3 (browser/layout st))))) 2)))
 
 ;; The furthest the source may scroll: until its last line is at the bottom
 ;; of the pane, and no further.
@@ -176,7 +201,7 @@
 
 ;; Choose a namespace and a name within it, as if for the first time.
 (defun- browser/choose (st ns name)
-    (dict/put (dict/put (dict/put (dict/put st :ns ns) :name name) :user 0) :scroll 0))
+    (browser/set st :ns ns :name name :user 0 :scroll 0))
 
 ;; Move the selection in the focused pane by `by`.
 (defun- browser/move (st by)
@@ -227,95 +252,212 @@
     (dict/put st :scroll
         (browser/clamp (+ (dict/get st :scroll 0) by) 0 (browser/max-scroll st))))
 
-(defun- browser/focus (st by)
-    (dict/put st :focus (browser/clamp (+ (dict/get st :focus 0) by) 0 3)))
+;; Read the index again, after something may have been defined, keeping
+;; the same name chosen if it is still there.
+(defun- browser/reindex (st)
+    (let name  (browser/chosen st))
+    (let index (browser/index))
+    (let place (if (nil? name) () (browser/locate name index 0)))
+    (let st    (browser/set st :index index :back ()))
+    (if (nil? place)
+        (browser/choose st (browser/clamp (dict/get st :ns 0) 0 (dec (length index))) 0)
+        (browser/set st :ns (car place) :name (cdr place))))
+
+;; -----------------------------------------------------------------------------
+;; Evaluating what is typed
+;; -----------------------------------------------------------------------------
+
+;; Runs in a process of its own. Evaluates the text and sends the browser
+;; (result pid outcome), where the outcome is (ok text) or
+;; (error text trace). Effects that are not errors pass through, so the
+;; code may send, receive and sleep like any other process.
+(defun- browser/evaluate (ui text)
+    (proc/send ui
+        (list :result (proc/self)
+            (handle
+                (lambda () (list :ok (str/repr (code/load "(typed)" text))))
+                (lambda (eff k)
+                    (if (error? eff)
+                        (list :error (str/repr eff) (ctl/trace k))
+                        (resume k (perform eff))))))))
+
+;; A trace without the browser's own frames at the bottom of it.
+(defun- browser/trace-lines (lines)
+    (map (lambda (line) (str/concat "     in " line))
+         (filter (lambda (line) (>= (str/index-of line "(Browser:") 0)) lines)))
+
+;; Enter on the input line: note it in the transcript, remember it, and
+;; start evaluating it.
+(defun- browser/submit (st)
+    (let text (ui/line-text (dict/get st :line ())))
+    (if (== text "") st
+        (do (let me (proc/self))
+            (let worker (fork (browser/evaluate me text)))
+            (browser/set st
+                :log     (ui/log-add (dict/get st :log ()) (str/concat "> " text))
+                :history (cons text (dict/get st :history ()))
+                :recall  -1
+                :line    (ui/line "")
+                :workers (cons worker (dict/get st :workers ()))))))
+
+;; An evaluation has finished: show what it gave, and look again at what
+;; is defined, since it may have defined something.
+(defun- browser/finished (st worker outcome)
+    (let log (dict/get st :log ()))
+    (browser/reindex
+        (browser/set st
+            :workers (filter (lambda (pid) (== pid worker)) (dict/get st :workers ()))
+            :log (if (eq? (car outcome) :ok)
+                     (ui/log-add log (str/concat "= " (cadr outcome)))
+                     (foldl (ui/log-add log (str/concat "! " (cadr outcome)))
+                            ui/log-add
+                            (browser/trace-lines (caddr outcome)))))))
+
+;; Up and down on the input line: earlier lines, and back to a fresh one.
+(defun- browser/recall (st by)
+    (let history (dict/get st :history ()))
+    (let at      (browser/clamp (+ (dict/get st :recall -1) by) -1 (dec (length history))))
+    (browser/set st
+        :recall at
+        :line (ui/line (if (< at 0) "" (nth at history)))))
 
 ;; -----------------------------------------------------------------------------
 ;; Drawing
 ;; -----------------------------------------------------------------------------
 
-;; A pane's border: bright where the keys are going.
-(defun- browser/frame (title focused)
-    (list :block
-        (list :title title)
-        (list :border-style (if focused '(bold (fg cyan)) '(dim)))
-        (list :title-style  (if focused '(bold) '()))))
+(defun- browser/widget (rect description)
+    (tty/widget (car rect) (cadr rect) (caddr rect) (car (cdr (cddr rect))) description))
+
+(defun- browser/hint (st)
+    (if (== (dict/get st :focus 0) 4)
+        "enter evaluates   up and down recall   tab leaves   ctrl-q quits"
+        (str/concat "tab and arrows move   enter follows a user"
+                    (if (nil? (dict/get st :back ())) "" "   backspace returns")
+                    "   q quits")))
 
 (defun- browser/draw (st)
-    (let cols   (car (dict/get st :size ())))
-    (let rows   (cadr (dict/get st :size ())))
     (let focus  (dict/get st :focus 0))
-    (let layout (browser/layout st))
-    (let top    (car layout))
-    (let left   (cadr layout))
-    (let middle (caddr layout))
+    (let panes  (browser/layout st))
     (let name   (browser/chosen st))
+    (let users  (browser/users name))
     (tty/clear)
-    (tty/widget 0 0 left top
+    (tty/cursor ())
+    (browser/widget (nth 0 panes)
         (list :list
             (list :items (map car (dict/get st :index ())))
             (list :selected (dict/get st :ns 0))
-            (browser/frame "Namespaces" (== focus 0))))
-    (tty/widget left 0 middle top
+            (ui/frame "Namespaces" (== focus 0))))
+    (browser/widget (nth 1 panes)
         (list :list
             (list :items (map browser/label (browser/names st)))
             (list :selected (dict/get st :name 0))
-            (browser/frame "Names" (== focus 1))))
-    (let users  (browser/users name))
-    (let right  (- cols (+ left middle)))
-    (if (nil? users)
-        (tty/widget (+ left middle) 0 right top
+            (ui/frame "Names" (== focus 1))))
+    (browser/widget (nth 2 panes)
+        (if (nil? users)
             (list :paragraph
                 (list :text (if (nil? name) "" "nothing that is loaded"))
                 '(style (dim))
-                (browser/frame "Used by" (== focus 2))))
-        (tty/widget (+ left middle) 0 right top
+                (ui/frame "Used by" (== focus 2)))
             (list :list
                 (list :items users)
                 (list :selected (dict/get st :user 0))
-                (browser/frame (str/concat "Used by (" (length users) ")") (== focus 2)))))
-    (tty/widget 0 top cols (- (dec rows) top)
+                (ui/frame (str/concat "Used by (" (length users) ")") (== focus 2)))))
+    (browser/widget (nth 3 panes)
         (list :paragraph
             (list :text (if (nil? name) "" (browser/source name)))
             (list :wrap (and (not (nil? name)) (browser/prose? name)))
             ;; clamped here too, in case the screen has just been resized
             (list :scroll (min (dict/get st :scroll 0) (browser/max-scroll st)))
-            (browser/frame (if (nil? name) "Source" (browser/title name)) (== focus 3))))
-    (tty/put 1 (dec rows)
-        (str/concat "arrows and tab move   enter goes to a user"
-                    (if (nil? (dict/get st :back ())) "" "   backspace goes back")
-                    "   q quits")
-        '(dim))
+            (ui/frame (if (nil? name) "Source" (browser/title name)) (== focus 3))))
+    (ui/log-draw (dict/get st :log ()) (nth 4 panes)
+        (if (nil? (dict/get st :workers ())) "Transcript" "Transcript (running)")
+        #false)
+    (ui/within (nth 6 panes) (lambda () (tty/put 1 0 (browser/hint st) '(dim))))
+    ;; last, so that the cursor it places is the one that stays
+    (ui/line-draw (dict/get st :line ()) (nth 5 panes) "> " (== focus 4))
     (tty/flush))
 
 ;; -----------------------------------------------------------------------------
 ;; The loop
+;;
+;; The browser is a process that receives: key and resize events, from a
+;; process that waits on the keyboard; (out), from one that waits for
+;; something to be printed; and (result pid outcome), from each evaluation.
 ;; -----------------------------------------------------------------------------
+
+(defun- browser/keys (ui)
+    (proc/send ui (tty/read))
+    (browser/keys ui))
+
+;; Tells the browser that something has been printed. The lines themselves
+;; are taken by the browser, so that it has all of them, in order, when it
+;; wants them.
+(defun- browser/outputs (ui)
+    (tty/await-output)
+    (proc/send ui (list :out))
+    (browser/outputs ui))
+
+;; Move whatever has been printed into the transcript.
+(defun- browser/printed (st)
+    (dict/put st :log (foldl (dict/get st :log ()) ui/log-add (tty/take-output))))
+
+;; A key while one of the upper panes or the source has the keys.
+(defun- browser/browse-key (st event)
+    (let page (max 1 (dec (browser/source-rows st))))
+    (cond
+        ((eq? event '(key up))        (browser/move st -1))
+        ((eq? event '(key down))      (browser/move st 1))
+        ((eq? event '(key left))      (dict/put st :focus (max 0 (dec (dict/get st :focus 0)))))
+        ((eq? event '(key right))     (dict/put st :focus (min 3 (inc (dict/get st :focus 0)))))
+        ((eq? event '(key enter))     (if (== (dict/get st :focus 0) 2) (browser/enter st) st))
+        ((eq? event '(key backspace)) (browser/back st))
+        ((eq? event '(key page-up))   (browser/scroll st (- 0 page)))
+        ((eq? event '(key page-down)) (browser/scroll st page))
+        (#true                        st)))
+
+;; A key while the input line has them.
+(defun- browser/type-key (st event)
+    (cond
+        ((eq? event '(key enter)) (browser/submit st))
+        ((eq? event '(key up))    (browser/recall st 1))
+        ((eq? event '(key down))  (browser/recall st -1))
+        (#true (dict/put st :line (ui/line-key (dict/get st :line ()) event)))))
 
 (defun- browser/loop (st)
     (browser/draw st)
-    (let event (tty/read))
-    (let page  (max 1 (dec (browser/source-rows st))))
+    (let event (proc/recv))
+    (let typing (== (dict/get st :focus 0) 4))
     (cond
-        ((eq? (car event) :resize)   (browser/loop (dict/put st :size (cdr event))))
-        ((eq? event '(key "q"))      :done)
-        ((eq? event '(key up))       (browser/loop (browser/move st -1)))
-        ((eq? event '(key down))     (browser/loop (browser/move st 1)))
-        ((eq? event '(key left))     (browser/loop (browser/focus st -1)))
-        ((eq? event '(key right))    (browser/loop (browser/focus st 1)))
+        ((eq? (car event) :resize) (browser/loop (dict/put st :size (cdr event))))
+        ((eq? (car event) :out)
+            (browser/loop (browser/printed st)))
+        ;; what an evaluation printed comes before what it gave
+        ((eq? (car event) :result)
+            (browser/loop (browser/finished (browser/printed st) (cadr event) (caddr event))))
+        ((eq? event '(key "q" ctrl)) st)
+        ((and (eq? event '(key "q")) (not typing)) st)
         ((eq? event '(key tab))
-            (browser/loop (dict/put st :focus (% (inc (dict/get st :focus 0)) 4))))
-        ((eq? event '(key enter))
-            (browser/loop (if (== (dict/get st :focus 0) 2) (browser/enter st) st)))
-        ((eq? event '(key backspace)) (browser/loop (browser/back st)))
-        ((eq? event '(key page-up))  (browser/loop (browser/scroll st (- 0 page))))
-        ((eq? event '(key page-down)) (browser/loop (browser/scroll st page)))
-        (#true                       (browser/loop st))))
+            (browser/loop (dict/put st :focus (% (inc (dict/get st :focus 0)) 5))))
+        (typing (browser/loop (browser/type-key st event)))
+        (#true  (browser/loop (browser/browse-key st event)))))
 
 ;; (browser/run) opens the browser on everything that is loaded, and gives
 ;; the symbol done when it is closed.
 (defun browser/run ()
     (proc/run (lambda ()
         (tty/with (lambda ()
-            (browser/loop
-                (dict/put (dict/put (dict/put () :index (browser/index)) :size (tty/size)) :focus 0)))))))
+            (let me      (proc/self))
+            (let keys    (fork (browser/keys me)))
+            (let outputs (fork (browser/outputs me)))
+            (let final
+                (browser/loop
+                    (browser/set ()
+                        :index (browser/index)
+                        :size  (tty/size)
+                        :focus 0
+                        :line  (ui/line "")
+                        :recall -1)))
+            (proc/kill keys)
+            (proc/kill outputs)
+            (map proc/kill (dict/get final :workers ()))
+            :done)))))
