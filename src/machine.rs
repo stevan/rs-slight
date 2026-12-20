@@ -60,12 +60,6 @@ pub struct Special {
     pub recv: u32,
     pub dead_letter: u32,
     pub underscore: u32,
-    pub match_exactly: u32,
-    pub match_at_least: u32,
-    pub match_tagged: u32,
-    pub match_tagged_at_least: u32,
-    pub match_item: u32,
-    pub match_tail: u32,
     pub no_match: u32,
     pub and: u32,
     pub or: u32,
@@ -140,6 +134,9 @@ pub struct Vm {
     pub io: crate::io::Io,
     pub(crate) host_fns: Vec<(String, Option<usize>, HostFn, String, String)>,
     pub(crate) scheds: Vec<Option<crate::sched::Sched>>,
+    /// The parts a pattern names, while a MATCH is deciding. Kept so that a
+    /// match allocates nothing but the environment it makes.
+    match_parts: Vec<Word>,
     /// Schedulers made so far. An address names its scheduler by this, since
     /// a slot in `scheds` is used again.
     pub(crate) sched_serial: u32,
@@ -177,12 +174,6 @@ impl Vm {
                 recv: 0,
                 dead_letter: 0,
                 underscore: 0,
-                match_exactly: 0,
-                match_at_least: 0,
-                match_tagged: 0,
-                match_tagged_at_least: 0,
-                match_item: 0,
-                match_tail: 0,
                 no_match: 0,
                 and: 0,
                 or: 0,
@@ -230,6 +221,7 @@ impl Vm {
             io: crate::io::Io::new(),
             host_fns: Vec::new(),
             scheds: Vec::new(),
+            match_parts: Vec::new(),
             sched_serial: 0,
             host: None,
         };
@@ -248,12 +240,6 @@ impl Vm {
             recv: vm.intern("recv"),
             dead_letter: vm.intern("proc/dead-letter"),
             underscore: vm.intern("_"),
-            match_exactly: vm.intern("match/exactly?"),
-            match_at_least: vm.intern("match/at-least?"),
-            match_tagged: vm.intern("match/tagged?"),
-            match_tagged_at_least: vm.intern("match/tagged-at-least?"),
-            match_item: vm.intern("match/item"),
-            match_tail: vm.intern("match/tail"),
             no_match: vm.intern("match/fail"),
             and: vm.intern("and"),
             or: vm.intern("or"),
@@ -655,6 +641,31 @@ impl Vm {
                 self.push_frame(kind, &[rest, env]);
                 self.eval(self.heap.get(rest, 0), env);
             }
+            Some(OP_MATCH) => {
+                // (MATCH depth pattern body otherwise): no frame, so body
+                // and otherwise are evaluated in place of this expression.
+                let depth = self.heap.get(rest, 0).as_int();
+                let rest = self.heap.get(rest, 1);
+                let pattern = self.heap.get(rest, 0);
+                let rest = self.heap.get(rest, 1);
+                let mut cell = env;
+                for _ in 0..depth {
+                    cell = self.heap.get(cell, 1);
+                }
+                let topic = self.heap.get(cell, 0);
+                let mut parts = std::mem::take(&mut self.match_parts);
+                parts.clear();
+                if self.fits(pattern, topic, &mut parts) {
+                    let mut inner = env;
+                    for &part in &parts {
+                        inner = self.cons(part, inner);
+                    }
+                    self.eval(self.heap.get(rest, 0), inner);
+                } else {
+                    self.eval(self.nth(rest, 1), env);
+                }
+                self.match_parts = parts;
+            }
             Some(OP_LAMBDA) => {
                 let closure = self.heap.alloc(CLOSURE, expr, env);
                 self.ret(closure);
@@ -672,6 +683,34 @@ impl Vm {
             }
         }
         Ok(None)
+    }
+
+    /// Whether a value fits a pattern, as the resolver stores one; and the
+    /// parts of the value the pattern names, in order.
+    fn fits(&self, mut pattern: Word, mut value: Word, parts: &mut Vec<Word>) -> bool {
+        loop {
+            if let Some(op) = pattern.as_imm(SUB_OP) {
+                if op == PAT_BIND {
+                    parts.push(value);
+                }
+                return true;
+            }
+            if !pattern.is_cell() {
+                return pattern == value; // (), a number, a symbol, a boolean
+            }
+            if self.heap.kind(pattern) != PAIR {
+                return self.equal(pattern, value); // a string or a float
+            }
+            let first = self.heap.get(pattern, 0);
+            if first == Word::op(OP_QUOTE) {
+                return self.equal(self.nth(pattern, 1), value);
+            }
+            if !self.heap.is(value, PAIR) || !self.fits(first, self.heap.get(value, 0), parts) {
+                return false;
+            }
+            pattern = self.heap.get(pattern, 1);
+            value = self.heap.get(value, 1);
+        }
     }
 
     fn step_return(&mut self) -> Step<Option<Word>> {

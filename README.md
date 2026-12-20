@@ -68,8 +68,8 @@ library. Anything after `--` is given to the program as the list `@ARGV`.
 | `(and a b ...)`, `(or a b ...)` | short-circuit; give the deciding value |
 | `(fork body ...)` | `(proc/spawn (lambda () body ...))` |
 
-The last seven are rewritten by the resolver into `if`, `let` and `lambda`; the machine
-never sees them.
+The last seven are rewritten by the resolver: into `if`, `let` and `lambda`,
+and for `match` and `recv` into a `match` operation of the machine's.
 
 **Values.** Numbers, strings, symbols, booleans (`#true`, `#false`), `()`,
 pairs, closures, builtins and continuations. There is no mutation: `let`
@@ -103,7 +103,7 @@ the slash, and the Prelude gives the most used ones a short name too:
 | `proc/` | processes: `run spawn self parent send recv yield join kill detach address read after cancel ask reply monitor demonitor join-race join-any join-all` |
 | `sys/` | the running system: `globals value source source-text edit-source doc alias private? users argv` |
 | `test/` | `run is ok diag` (in `lib/Test.slight`) |
-| `match/` | what a `match` becomes; internal |
+| `match/` | `match/fail`, what a `match` does when nothing fits; internal |
 | `tty/` | the terminal and widgets (in the `slight` command) |
 | `ui/` | a line input and a log, for building screens |
 | `edit/` | a text editor as a component |

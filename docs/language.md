@@ -403,9 +403,11 @@ A pattern is one of:
 - There are no guards. Match the shape, and test the rest in the body.
 - A clause's body is in tail position, so a function that loops through
   `match` runs in constant space.
-- It costs about what the same thing written by hand does: a match on
-  `(:add amount)` is 25 machine steps where `case` on the `car` with
-  `cadr` for the amount is 22, and the match has checked the length too.
+- It costs less than the same thing written by hand. A clause is tried
+  in one machine step, whatever its pattern: a match on `(:add amount)`
+  is 3 steps where `case` on the `car` with `cadr` for the amount is 22,
+  and a loop over a list is 17 steps an item where one written with
+  `car` and `cdr` is 30.
 
 A process's loop reads well as a match on its next message:
 
