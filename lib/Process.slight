@@ -19,6 +19,8 @@
 ;;   (proc/parent)         the pid of the process that spawned this one
 ;;   (proc/send pid msg)   put msg in a mailbox; never blocks; gives msg
 ;;   (proc/recv)           take the next message, waiting for one if need be
+;;   (recv (pattern body ...) ...)   take the next message and match it; one
+;;                         that fits no pattern is dropped, and the next taken
 ;;   (proc/yield)          let the other runnable processes go first
 ;;   (proc/join pid)       wait for a process to finish; gives its result, or
 ;;                         raises its error here
@@ -258,6 +260,14 @@
                             (dict/put values pid (cadr result)))
                         (do (map proc/demonitor monitors)
                             (perform (cadr result)))))))))
+
+;; (proc/dead-letter message) is what a (recv ...) does with a message none
+;; of its patterns fits, before it takes the next: it says so, as a process
+;; that dies of an error does. Define it again to do something else with
+;; them. Gives ().
+(defun proc/dead-letter (message)
+    (print "process " (proc/self) " dropped a message nothing fits: " (str/repr message))
+    ())
 
 ;; (proc/yield) lets every other runnable process take a turn first.
 (defun proc/yield () (perform '(proc/yield)))

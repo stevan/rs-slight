@@ -25,6 +25,8 @@
 //!   (match topic (pattern body ...)) -> LET topic, then for each clause an IF
 //!                                    on the pattern's tests, and a LET for
 //!                                    each name it binds
+//!   (recv (pattern body ...) ...)  -> a match on (proc/recv), in a loop that
+//!                                    drops a message nothing fits
 //!   (and a b ...), (or a b ...)   -> LET a, then IF on it
 //!   (fork body ...)               -> (proc/spawn (lambda () body ...))
 //!
@@ -211,9 +213,15 @@ impl Vm {
                     let topic = self.resolve(items[1], scope, false)?;
                     scope.push(HIDDEN);
                     let at = scope.len() - 1;
-                    let chain = self.resolve_match(&items[2..], at, scope);
+                    let chain = self.resolve_match(&items[2..], at, None, scope);
                     scope.truncate(at);
                     return Ok(self.code(&[Word::op(OP_LET), topic, chain?]));
+                }
+                if s == sp.recv {
+                    if items.len() < 2 {
+                        return bad(self, "recv expects (recv (pattern body ...) ...)");
+                    }
+                    return self.resolve_recv(&items[1..], scope);
                 }
                 if s == sp.fork {
                     return self.resolve_fork(d, sp.spawn, scope);
@@ -376,12 +384,63 @@ impl Vm {
     // The functions are called as globals, by number, so a local of the
     // same name does not change what a pattern means.
 
-    /// The clauses of a match whose topic is the scope entry `at`.
-    fn resolve_match(&mut self, clauses: &[Word], at: usize, scope: &mut Vec<u32>) -> Res {
+    /// (recv (pattern body ...) ...) takes the next message and matches it.
+    /// A message nothing fits is handed to proc/dead-letter, and the next is
+    /// taken; so the whole is a function that calls itself:
+    ///
+    ///   ((lambda again ()
+    ///       (match (proc/recv)
+    ///           clause ...
+    ///           (message (proc/dead-letter message) (again)))))
+    ///
+    /// The clause bodies are in tail position still. When the last pattern
+    /// fits anything there is nothing to drop, and it is a plain match.
+    fn resolve_recv(&mut self, clauses: &[Word], scope: &mut Vec<u32>) -> Res {
+        let sp = self.special;
+        let receive = Word::global(self.global_id(sp.proc_recv));
+        let receive = self.code(&[receive]);
+        let last = *clauses.last().unwrap();
+        let fits_anything = if self.heap.is(last, PAIR) {
+            let mut tests = Vec::new();
+            self.lower_pattern(self.heap.get(last, 0), &mut Vec::new(), &mut tests, &mut Vec::new())?;
+            tests.is_empty()
+        } else {
+            false
+        };
+        if fits_anything {
+            scope.push(HIDDEN);
+            let at = scope.len() - 1;
+            let chain = self.resolve_match(clauses, at, None, scope);
+            scope.truncate(at);
+            return Ok(self.code(&[Word::op(OP_LET), receive, chain?]));
+        }
+        let first_cell = self.heap.perm_mark();
+        scope.push(HIDDEN); // the function itself
+        let again = scope.len() - 1;
+        scope.push(HIDDEN); // the message
+        let chain = self.resolve_match(clauses, again + 1, Some(again), scope);
+        scope.truncate(again);
+        let body = self.code(&[Word::op(OP_LET), receive, chain?]);
+        let lambda = self.code(&[Word::op(OP_LAMBDA), Word::int(0).unwrap(), Word::int(LAMBDA_SELF).unwrap(), body]);
+        self.functions.push((first_cell, self.heap.perm_mark(), sp.recv));
+        Ok(self.code(&[lambda]))
+    }
+
+    /// The clauses of a match whose topic is the scope entry `at`. A value
+    /// nothing fits is an error; or, in a recv, a dead letter, after which
+    /// the function at the scope entry `again` is called.
+    fn resolve_match(&mut self, clauses: &[Word], at: usize, again: Option<usize>, scope: &mut Vec<u32>) -> Res {
         let Some((&clause, rest)) = clauses.split_first() else {
             // nothing fitted
-            let fail = Word::global(self.global_id(self.special.no_match));
-            return Ok(self.code(&[fail, Word::var((scope.len() - 1 - at) as u32)]));
+            let topic = Word::var((scope.len() - 1 - at) as u32);
+            return Ok(match again {
+                None => self.call(self.special.no_match, &[topic]),
+                Some(again) => {
+                    let drop = self.call(self.special.dead_letter, &[topic]);
+                    let retry = self.code(&[Word::var((scope.len() - 1 - again) as u32)]);
+                    self.code(&[Word::op(OP_DO), drop, retry])
+                }
+            });
         };
         if !self.heap.is(clause, PAIR) {
             return Err(format!("clause is not a list: {}", self.show(clause)));
@@ -389,12 +448,19 @@ impl Vm {
         let items = self.items(clause)?;
         let outer = self.cur_line;
         self.cur_line = self.line_of(clause);
-        let r = self.resolve_match_clause(&items, rest, at, scope);
+        let r = self.resolve_match_clause(&items, rest, at, again, scope);
         self.cur_line = outer;
         r
     }
 
-    fn resolve_match_clause(&mut self, items: &[Word], rest: &[Word], at: usize, scope: &mut Vec<u32>) -> Res {
+    fn resolve_match_clause(
+        &mut self,
+        items: &[Word],
+        rest: &[Word],
+        at: usize,
+        again: Option<usize>,
+        scope: &mut Vec<u32>,
+    ) -> Res {
         let mut tests = Vec::new();
         let mut binds = Vec::new();
         self.lower_pattern(items[0], &mut Vec::new(), &mut tests, &mut binds)?;
@@ -419,7 +485,7 @@ impl Vm {
             // fits anything: the clauses after it can never be reached
             return Ok(body);
         }
-        let otherwise = self.resolve_match(rest, at, scope)?;
+        let otherwise = self.resolve_match(rest, at, again, scope)?;
         Ok(self.code(&[Word::op(OP_IF), test, body, otherwise]))
     }
 

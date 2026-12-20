@@ -428,6 +428,8 @@ A process's loop reads well as a match on its next message:
 
 A message that fits no clause ends such a process with `no-match`. A
 final `(_ (counter n))` clause ignores what it does not understand.
+`recv`, under Processes, is a match on the next message that does that
+for you.
 
 ## Lists
 
@@ -631,6 +633,7 @@ share nothing and communicate by sending each other messages.
 | `(proc/self)`, `(proc/parent)` | this process's pid, and its parent's |
 | `(proc/send pid msg)` | put a message in a mailbox; never waits; gives `msg` |
 | `(proc/recv)` | take the next message, waiting if there is none |
+| `(recv (pattern body ...) ...)` | take the next message and match it; one that fits nothing is dropped |
 | `(proc/yield)` | let the other runnable processes go first |
 | `(proc/join pid)` | wait for a process to finish; gives its value |
 | `(proc/join-race pids)` | wait for the first of several to end; gives `(pid result)` |
@@ -734,6 +737,41 @@ How processes behave:
           (try (lambda () (proc/join dropped)) cadr))))
 ; => (working wanted no-process)
 ```
+
+### Receiving by pattern
+
+`(recv (pattern body ...) ...)` takes the next message and matches it, as
+`(match (proc/recv) ...)` would, with one difference: a message that fits
+no pattern is dropped, and the next one is taken. So a process written
+with `recv` is not ended by a message it does not understand.
+
+```lisp
+(defun counter (n)
+    (recv
+        ((:add amount)  (counter (+ n amount)))
+        ((:get to)      (proc/reply to n) (counter n))
+        (:stop          n)))
+
+(proc/run (lambda ()
+    (let c (fork (counter 0)))
+    (proc/send c '(add 5))
+    (proc/send c '(add 10))
+    (let seen (proc/ask c '(get)))
+    (proc/send c :stop)
+    (list seen (proc/join c))))
+; => (15 15)
+```
+
+- A dropped message is passed to `(proc/dead-letter message)` first,
+  which prints `process 2 dropped a message nothing fits: ...`. Define
+  `proc/dead-letter` again to do something else with them.
+- When the last pattern fits anything, as `_` or a bare name does,
+  nothing can be dropped, and `recv` is exactly a `match` on
+  `(proc/recv)`.
+- `recv` gives the value of the clause it took, can be written anywhere
+  an expression can, and its clause bodies are in tail position.
+- It reads the process's own mailbox. For an address, write
+  `(match (proc/read address) ...)`.
 
 ### Asking, and addresses
 

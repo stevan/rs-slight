@@ -107,7 +107,7 @@ confirm before building much:
 
 ## Things to know before changing anything
 
-- **Run `cargo test --workspace` before and after.** 142 tests pass. The
+- **Run `cargo test --workspace` before and after.** 143 tests pass. The
   core tests take about 20 seconds because they run each program a second
   time collecting before every step.
 - **Everything is in a namespace.** New functions go in one, and get a
@@ -321,10 +321,9 @@ of them `proc/ask`, `proc/ask-within`, `proc/reply`, `proc/join-race`,
 scheduler's own effect dispatch in `lib/Process.slight` is written with
 it. Left open:
 
-- There is no `recv` form with patterns, as a64-slight has. A process
-  writes `(match (proc/recv) ...)`, and a message that fits no clause
-  ends it with `no-match` unless it has a `_` clause. a64-slight logs
-  such a message as a dead letter and carries on.
+- `(recv (pattern body ...) ...)` is a match on the next message that
+  drops what fits nothing, as a64-slight's does. It reads the mailbox
+  only; there is no such form for an address.
 - No guards, and a name cannot appear twice in a pattern.
 - The browser, the editor and the Prelude still take lists apart by
   hand.

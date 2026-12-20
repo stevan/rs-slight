@@ -196,6 +196,31 @@ fn joining_several_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_recv_loop_runs_in_constant_space() {
+    // 20,000 messages through a process that loops in (recv ...), every
+    // other one fitting nothing and dropped. The loop that takes the next
+    // message after a drop, and the tail call in each clause, must not grow.
+    let capture = Capture::default();
+    let mut vm = Vm::with_prelude();
+    vm.out = Box::new(capture.clone());
+    let v = vm
+        .eval_str(
+            "(defun tally (n) (recv ((:add amount) (tally (+ n amount))) (:stop n)))
+             (defun feed (t n) (when (> n 0) (proc/send t '(add 1)) (proc/send t :noise) (feed t (dec n))))
+             (proc/run (lambda ()
+                 (let t (fork (tally 0)))
+                 (feed t 10000)
+                 (proc/send t :stop)
+                 (proc/join t)))",
+        )
+        .unwrap();
+    assert_eq!(vm.show(v), "10000");
+    assert!(vm.heap.capacity() < 8192, "heap grew to {} cells", vm.heap.capacity());
+    let output = String::from_utf8(capture.0.borrow().clone()).unwrap();
+    assert_eq!(output.lines().filter(|line| line.contains("dropped a message nothing fits: noise")).count(), 10000);
+}
+
+#[test]
 fn children_nobody_joins_leave_nothing_behind() {
     // 20,000 children, none joined. A fork whose pid is thrown away is
     // detached, and so is one given to proc/detach; neither result may be

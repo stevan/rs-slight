@@ -64,10 +64,11 @@ library. Anything after `--` is given to the program as the list `@ARGV`.
 | `(cond (test body ...) ...)` | first true test wins |
 | `(case topic (value body ...) ... (#true default ...))` | compares with `eq?` |
 | `(match topic (pattern body ...) ...)` | first pattern that fits; binds the names in it |
+| `(recv (pattern body ...) ...)` | `match` on the next message; one that fits nothing is dropped and the next taken |
 | `(and a b ...)`, `(or a b ...)` | short-circuit; give the deciding value |
 | `(fork body ...)` | `(proc/spawn (lambda () body ...))` |
 
-The last six are rewritten by the resolver into `if` and `let`; the machine
+The last seven are rewritten by the resolver into `if`, `let` and `lambda`; the machine
 never sees them.
 
 **Values.** Numbers, strings, symbols, booleans (`#true`, `#false`), `()`,
@@ -168,6 +169,7 @@ control primitives.
 | `(proc/self)`, `(proc/parent)` | this process's pid, and its parent's |
 | `(proc/send pid msg)` | put a message in a mailbox; never blocks |
 | `(proc/recv)` | take the next message, waiting if there is none |
+| `(recv (pattern body ...) ...)` | take the next message and match it; one that fits nothing is dropped |
 | `(proc/yield)` | let the other runnable processes go first |
 | `(proc/join pid)` | wait for a process; gives its value or raises its error |
 | `(proc/join-race pids)` | wait for the first of several to end; gives `(pid result)` |
