@@ -3,6 +3,7 @@
 ;;   (proc/run thunk)      run thunk as process 1, and everything it spawns
 ;;   (proc/spawn thunk)    start a process; gives its pid
 ;;   (fork body ...)       sugar for (proc/spawn (lambda () body ...))
+;;   (proc/detach pid)     say that nobody will join a child; gives its pid
 ;;   (proc/self)           this process's pid
 ;;   (proc/parent)         the pid of the process that spawned this one
 ;;   (proc/send pid msg)   put msg in a mailbox; never blocks; gives msg
@@ -36,6 +37,19 @@
 
 ;; (proc/spawn thunk) starts a new process running thunk, and gives its pid.
 (defun proc/spawn (thunk) (perform (list :proc/spawn thunk)))
+
+;; (proc/spawn-detached thunk) starts a process whose result nobody will
+;; ask for, and gives its pid. It is (proc/detach (proc/spawn thunk)) in one
+;; step, and what a (fork ...) becomes when nothing is done with its value.
+(defun proc/spawn-detached (thunk) (perform (list :proc/spawn thunk #true)))
+
+;; (proc/detach pid) says that nobody will join a child of the caller, so
+;; its result is dropped when it ends, or now if it already has. Without
+;; this a parent holds the result of every child it never joins for as long
+;; as it lives. A detached process can still be sent to, killed, and joined
+;; while it runs. On a process that is not the caller's child it does
+;; nothing. Gives pid.
+(defun proc/detach (pid) (perform (list :proc/detach pid)))
 
 ;; (proc/self) is the pid of the process that calls it.
 (defun proc/self () (perform '(proc/self)))
@@ -93,12 +107,13 @@
 ;; -----------------------------------------------------------------------------
 ;; The process table is a dict from pid to a record:
 ;;
-;;   (parent joiners zombies ticket)
+;;   (parent joiners zombies ticket detached)
 ;;
 ;;   parent     pid of the process that spawned it
 ;;   joiners    list of (pid . continuation) waiting in (join) on this one
 ;;   zombies    dict of finished children nobody has joined: pid -> result
 ;;   ticket     the I/O ticket, while the process waits for one
+;;   detached   #true if its parent will not ask for its result
 ;;
 ;; A pid is alive exactly while it has a record. Mailboxes are not here:
 ;; they belong to the host half of the scheduler.
@@ -110,13 +125,23 @@
 (defun- proc/rec-joiners (rec) (cadr rec))
 (defun- proc/rec-zombies (rec) (caddr rec))
 (defun- proc/rec-ticket  (rec) (car (cdr (cddr rec))))
+(defun- proc/rec-detached (rec) (cadr (cdr (cddr rec))))
+
+;; A record with one field replaced.
+(defun- proc/with-joiners (rec joiners)
+    (list (proc/rec-parent rec) joiners (proc/rec-zombies rec) (proc/rec-ticket rec) (proc/rec-detached rec)))
+(defun- proc/with-zombies (rec zombies)
+    (list (proc/rec-parent rec) (proc/rec-joiners rec) zombies (proc/rec-ticket rec) (proc/rec-detached rec)))
+(defun- proc/with-ticket (rec ticket)
+    (list (proc/rec-parent rec) (proc/rec-joiners rec) (proc/rec-zombies rec) ticket (proc/rec-detached rec)))
 
 ;; What a process runs: its body, then an effect to say it has finished.
 (defun- proc/body (thunk)
     (lambda () (perform (list :proc/exit (thunk)))))
 
 ;; Remove a process and pass on its result: to whoever is joining it, or
-;; failing that to its parent to hold. Gives the new process table.
+;; failing that to its parent to hold, unless it was detached. Gives the new
+;; process table.
 (defun- proc/reap (pid result s procs)
     (let rec     (dict/get procs pid ()))
     (let procs   (dict/del procs pid))
@@ -127,13 +152,11 @@
         ((not (nil? joiners))
             (proc/wake joiners result s procs)
             procs)
-        ((nil? prec)
+        ((or (nil? prec) (proc/rec-detached rec))
             procs)
         (#true
             (dict/put procs (proc/rec-parent rec)
-                (list (proc/rec-parent prec) (proc/rec-joiners prec)
-                      (dict/put (proc/rec-zombies prec) pid result)
-                      (proc/rec-ticket prec))))))
+                (proc/with-zombies prec (dict/put (proc/rec-zombies prec) pid result))))))
 
 (defun- proc/wake (joiners result s procs)
     (when (not (nil? joiners))
@@ -170,7 +193,7 @@
 (defun proc/run (main)
     (let s (sched/new))
     (sched/spawn s 1 (proc/body main))
-    (proc/loop s (dict/put () 1 (list 0 () () ())) 2 () ()))
+    (proc/loop s (dict/put () 1 (list 0 () () () #false)) 2 () ()))
 
 ;; (sched/run s) gives one of three things:
 ;;
@@ -206,8 +229,7 @@
                 (do
                     (sched/wake s (car waiter) (cdr waiter) (cadr done))
                     (proc/loop s
-                        (dict/put procs (car waiter)
-                            (list (proc/rec-parent rec) (proc/rec-joiners rec) (proc/rec-zombies rec) ()))
+                        (dict/put procs (car waiter) (proc/with-ticket rec ()))
                         next main io))))))
 
 (defun- proc/exit (pid result s procs next main io)
@@ -224,7 +246,27 @@
         (:proc/spawn
             (sched/spawn s next (proc/body (cadr eff)))
             (sched/resume s pid k next)
-            (proc/loop s (dict/put procs next (list pid () () ())) (+ next 1) main io))
+            (proc/loop s
+                (dict/put procs next (list pid () () () (not (nil? (cddr eff)))))
+                (+ next 1) main io))
+
+        (:proc/detach
+            (let to   (cadr eff))
+            (let trec (dict/get procs to ()))
+            (sched/resume s pid k to)
+            (proc/loop s
+                (cond
+                    ;; a running child of ours: mark it
+                    ((and (not (nil? trec)) (== (proc/rec-parent trec) pid))
+                        (dict/put procs to
+                            (list pid (proc/rec-joiners trec) (proc/rec-zombies trec)
+                                  (proc/rec-ticket trec) #true)))
+                    ;; a finished one: let its result go
+                    ((dict/has? (proc/rec-zombies rec) to)
+                        (dict/put procs pid
+                            (proc/with-zombies rec (dict/del (proc/rec-zombies rec) to))))
+                    (#true procs))
+                next main io))
 
         (:proc/parent
             (sched/resume s pid k (proc/rec-parent rec))
@@ -239,19 +281,14 @@
                 ((not (nil? trec))
                     (proc/loop s
                         (dict/put procs to
-                            (list (proc/rec-parent trec)
-                                  (cons (cons pid k) (proc/rec-joiners trec))
-                                  (proc/rec-zombies trec)
-                                  (proc/rec-ticket trec)))
+                            (proc/with-joiners trec (cons (cons pid k) (proc/rec-joiners trec))))
                         next main io))
                 ;; a finished child of ours: collect its result
                 ((not (nil? held))
                     (sched/wake s pid k held)
                     (proc/loop s
                         (dict/put procs pid
-                            (list (proc/rec-parent rec) (proc/rec-joiners rec)
-                                  (dict/del (proc/rec-zombies rec) to)
-                                  (proc/rec-ticket rec)))
+                            (proc/with-zombies rec (dict/del (proc/rec-zombies rec) to)))
                         next main io))
                 (#true
                     (sched/resume s pid k (list :error (list :error :no-process to)))
@@ -279,8 +316,7 @@
             (let ticket (io/submit (cadr eff)))
             (if (num? ticket)
                 (proc/loop s
-                    (dict/put procs pid
-                        (list (proc/rec-parent rec) (proc/rec-joiners rec) (proc/rec-zombies rec) ticket))
+                    (dict/put procs pid (proc/with-ticket rec ticket))
                     next main
                     (dict/put io ticket (cons pid k)))
                 ;; not a request the host understands: raise in the process

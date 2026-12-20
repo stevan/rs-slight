@@ -25,6 +25,10 @@
 //!   (and a b ...), (or a b ...)   -> LET a, then IF on it
 //!   (fork body ...)               -> (proc/spawn (lambda () body ...))
 //!
+//! A `fork` whose value is thrown away, because it is a form of a sequence
+//! other than the last, calls proc/spawn-detached instead: nobody holds the
+//! pid, so the child's result is not kept for anyone.
+//!
 //! Three top-level forms manage names and produce no code of their own:
 //!
 //!   (alias new old)     make `new` another name for the global `old`. Both
@@ -179,12 +183,7 @@ impl Vm {
                     return Ok(self.code(&[Word::op(OP_LET), topic, chain?]));
                 }
                 if s == sp.fork {
-                    if items.len() < 2 {
-                        return bad(self, "fork expects (fork body ...)");
-                    }
-                    let spawn = Word::global(self.global_id(sp.spawn));
-                    let thunk = self.resolve_lambda(None, sp.fork, Word::NIL, &items[1..], scope)?;
-                    return Ok(self.code(&[spawn, thunk]));
+                    return self.resolve_fork(d, sp.spawn, scope);
                 }
                 if s == sp.and || s == sp.or {
                     return self.resolve_logic(s == sp.and, &items[1..], scope);
@@ -379,6 +378,24 @@ impl Vm {
         Ok(node)
     }
 
+    /// `(fork body ...)` as a call of `spawn` on a thunk.
+    fn resolve_fork(&mut self, form: Word, spawn: u32, scope: &mut Vec<u32>) -> Res {
+        let items = self.items(form)?;
+        if items.len() < 2 {
+            return Err(format!("fork expects (fork body ...): {}", self.show(form)));
+        }
+        let fork = self.special.fork;
+        let spawn = Word::global(self.global_id(spawn));
+        let thunk = self.resolve_lambda(None, fork, Word::NIL, &items[1..], scope)?;
+        Ok(self.code(&[spawn, thunk]))
+    }
+
+    /// Whether a form is `(fork ...)`, with `fork` not a local name.
+    fn is_fork(&self, form: Word, scope: &[u32]) -> bool {
+        self.heap.is(form, PAIR)
+            && self.heap.get(form, 0).as_imm(SUB_SYM).is_some_and(|s| s == self.special.fork && !scope.contains(&s))
+    }
+
     /// Each form of a sequence keeps its own line, so a frame waiting in
     /// the middle of a body reports the statement it is waiting on.
     fn resolve_seq(&mut self, forms: &[Word], scope: &mut Vec<u32>, top: bool) -> Res {
@@ -410,6 +427,15 @@ impl Vm {
                 out.push(self.code(&[Word::op(OP_LET), value, body?]));
                 self.cur_line = outer;
                 break;
+            }
+            // a fork whose pid nobody takes keeps no result for anyone
+            if i + 1 < forms.len() && self.is_fork(form, scope) {
+                let outer = self.cur_line;
+                self.cur_line = self.line_of(form);
+                let call = self.resolve_fork(form, self.special.spawn_detached, scope);
+                self.cur_line = outer;
+                out.push(call?);
+                continue;
             }
             out.push(self.resolve(form, scope, top)?);
         }

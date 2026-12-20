@@ -174,7 +174,7 @@ The loop's state is its arguments:
 (proc/loop s procs next main io)
 
   s       the scheduler value
-  procs   dict: pid → (proc/parent joiners zombies ticket)
+  procs   dict: pid → (proc/parent joiners zombies ticket detached)
   next    the next pid to hand out
   main    () until process 1 finishes, then its result
   io      dict: ticket → (pid . k)
@@ -187,7 +187,8 @@ values, and the dictionaries share structure with their predecessors.
 
 | Effect | What happens |
 |---|---|
-| `proc/spawn` | allot a pid, add a record, `sched/spawn` the child, `sched/resume` the parent with the pid |
+| `proc/spawn` | allot a pid, add a record, `sched/spawn` the child, `sched/resume` the parent with the pid; a third item in the effect marks the child detached |
+| `proc/detach` | mark a running child of the caller detached, or drop a finished one from the caller's zombies |
 | `proc/exit` | the process finished; pass on its result (below) |
 | `(error ...)` | the process failed; report it if nobody is joining, then as for exit |
 | `proc/join` | add to the target's joiners; or collect a held result; or raise `no-process` |
@@ -201,6 +202,19 @@ woken with it. Otherwise, if the parent is alive, it is recorded among the
 parent's zombies, to be collected by a later `proc/join` or discarded when the
 parent itself ends. That bounds how long a result can linger: no longer
 than the process that might ask for it.
+
+That bound is not enough for a parent that lives long and never asks: a
+loop that forks a handler per request held one result per request, 860,000
+cells after 100,000 children that each gave a four-item list. So a child
+can be **detached**, and its result is then dropped at its end. It happens
+in two ways. `(proc/detach pid)` marks a child whose pid the parent keeps,
+as the browser does with its evaluations, which it may kill but never
+joins. And the resolver turns a `(fork ...)` that is a form of a sequence
+other than the last into a call of `proc/spawn-detached`, since nothing
+holds the pid to join with. The rule goes by where the `fork` is written,
+and looks no further: a `fork` that is the last form of a `do` or an `if`
+is not detached, even if that form's own value is thrown away. The same
+100,000 children then peak at 234 cells.
 
 ## I/O
 

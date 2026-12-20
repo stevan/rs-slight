@@ -98,7 +98,7 @@ the slash, and the Prelude gives the most used ones a short name too:
 | `err/` | `try raise error?` |
 | `ctl/` | `handle perform resume trace apply dotimes` |
 | `code/` | `parse eval load reload gensym` |
-| `proc/` | processes: `run spawn self parent send recv yield join kill` |
+| `proc/` | processes: `run spawn self parent send recv yield join kill detach` |
 | `sys/` | the running system: `globals value source source-text edit-source doc alias private? users argv` |
 | `test/` | `run is ok diag` (in `lib/Test.slight`) |
 | `tty/` | the terminal and widgets (in the `slight` command) |
@@ -169,6 +169,7 @@ control primitives.
 | `(proc/yield)` | let the other runnable processes go first |
 | `(proc/join pid)` | wait for a process; gives its value or raises its error |
 | `(proc/kill pid)` | end a process, which may be the caller |
+| `(proc/detach pid)` | say that nobody will join a child of the caller; gives its pid |
 | `(io/sleep ms)` | wait, while other processes run |
 | `(io/slurp path)`, `(io/spew path data)` | read or write a whole file |
 | `(io/read-line)` | a line of standard input, or `()` at the end |
@@ -204,6 +205,10 @@ How it behaves:
 - **Results.** A finished process's result goes to whoever is joining it.
   If nobody is, its parent holds it until the parent joins or exits, so a
   result can be collected once, and only a parent can collect it late.
+  A parent that never joins would hold each result for as long as it
+  lives, about 77 bytes for a four-item list, so a `fork` whose value is
+  thrown away (a form of a body other than the last) keeps no result, and
+  nor does a child given to `proc/detach`.
 - **Ending.** `proc/run` returns when nothing is left to run. Processes still
   waiting in `proc/recv` are dropped if process 1 has finished; if process 1 is
   itself stuck, `proc/run` raises `(error deadlock pids)`.
@@ -503,7 +508,7 @@ Release build on x86-64 Linux, one run each:
 | The libraries, browser and editor included | about 6,800 cells (61 KB) of permanent code, 11 KB of debug tables |
 | `fib 25` (5.6M steps) | 0.06 s; the heap does not grow beyond the libraries |
 | 100,000 parked continuations | 10 cells (90 bytes) each |
-| 1,000,000-iteration tail loop | heap stays at or under 2048 cells (asserted in the tests) |
+| 1,000,000-iteration tail loop | the heap is no larger than after 1,000 iterations (asserted in the tests) |
 | 1,000 processes asleep at once | 3.3 MB resident, one thread |
 | 10 MB of strings built and dropped | arena back under 64 KB (asserted in the tests) |
 

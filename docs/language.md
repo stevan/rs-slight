@@ -554,6 +554,7 @@ share nothing and communicate by sending each other messages.
 | `(proc/yield)` | let the other runnable processes go first |
 | `(proc/join pid)` | wait for a process to finish; gives its value |
 | `(proc/kill pid)` | end a process; a process may kill itself |
+| `(proc/detach pid)` | say that nobody will join a child; gives its pid |
 
 Process calls only work inside `proc/run`. Top-level code is not a process.
 
@@ -612,6 +613,13 @@ How processes behave:
   joiners. If there are none yet, its parent holds it until the parent
   joins or itself finishes. Only a parent can join a process after it has
   ended, and only once.
+- **Unless nobody can ask for it.** A parent that starts many children and
+  never joins them would hold every result for as long as it lives. So a
+  `fork` whose value is thrown away, because it is a form of a body other
+  than the last, starts a detached child: its result is dropped when it
+  ends. `(proc/detach pid)` does the same for a child whose pid is kept,
+  to send to or to kill. A detached child can still be joined while it
+  runs; afterwards joining it raises `(error no-process pid)`.
 - **`proc/run` ends when nothing can run.** Processes still waiting in `proc/recv`
   are discarded if process 1 has finished. If process 1 is itself stuck,
   `proc/run` raises `(error deadlock pids)`.
@@ -621,6 +629,18 @@ How processes behave:
     (let child (fork (car 5)))
     (try (lambda () (proc/join child)) (lambda (e) (list :child-failed (cadr e))))))
 ; => (child-failed not-a-pair)
+```
+
+```lisp
+(proc/run (lambda ()
+    (let me (proc/self))
+    (fork (proc/send me :working) :unwanted)     ; detached: nothing is kept
+    (let kept (fork :wanted))
+    (let dropped (proc/detach (fork :unwanted)))
+    (list (proc/recv)
+          (proc/join kept)
+          (try (lambda () (proc/join dropped)) cadr))))
+; => (working wanted no-process)
 ```
 
 ## Input and output

@@ -215,8 +215,8 @@ exactly the case where it still has work to do.
 So tail position is not something the resolver analyses. It is a fact about
 the shape of `k`: a call is a tail call when no frame was pushed between it
 and its caller's caller. A loop written as recursion runs in constant
-space, and the test suite checks that a million iterations fit in 2,048
-cells.
+space, and the test suite checks that a million iterations leave the heap
+no larger than a thousand do.
 
 ## Layer 5: control
 

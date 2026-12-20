@@ -116,6 +116,24 @@ fn finished_processes_leave_nothing_behind() {
 }
 
 #[test]
+fn children_nobody_joins_leave_nothing_behind() {
+    // 20,000 children, none joined. A fork whose pid is thrown away is
+    // detached, and so is one given to proc/detach; neither result may be
+    // kept by the parent, which lives throughout.
+    for spawn in ["(fork (list n n n n)) (proc/yield)", "(let p (proc/detach (fork (list n n n n)))) (proc/yield)"] {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(defun churn (n) (when (> n 0) {spawn} (churn (dec n))))
+                 (proc/run (lambda () (churn 20000) :done))"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), "done");
+        assert!(vm.heap.capacity() < 8192, "{spawn}: heap grew to {} cells", vm.heap.capacity());
+    }
+}
+
+#[test]
 fn prelude() {
     check("prelude", false);
 }

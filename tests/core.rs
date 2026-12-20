@@ -80,15 +80,22 @@ fn deep_non_tail_recursion_lives_on_the_heap() {
 
 #[test]
 fn tail_calls_run_in_constant_space() {
-    let mut vm = Vm::with_prelude();
-    let v = vm
-        .eval_str("(defun loop (i acc) (if (= i 0) acc (loop (- i 1) (+ acc 1)))) (loop 1000000 0)")
-        .unwrap();
-    assert_eq!(vm.show(v), "1000000");
-    // not counting the library's code, which is permanent
-    let cells = vm.heap.dynamic_capacity();
-    assert!(cells <= 2048, "heap grew to {cells} cells");
-    assert!(vm.heap.collections > 0);
+    // The heap after a million iterations is the size it is after a
+    // thousand. The size itself is not asserted: it follows what the
+    // libraries hold, and has been a multiple of the loop's needs.
+    let run = |n: u32| {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!("(defun loop (i acc) (if (= i 0) acc (loop (- i 1) (+ acc 1)))) (loop {n} 0)"))
+            .unwrap();
+        assert_eq!(vm.show(v), n.to_string());
+        // not counting the library's code, which is permanent
+        (vm.heap.dynamic_capacity(), vm.heap.collections)
+    };
+    let (short, _) = run(1000);
+    let (long, collections) = run(1_000_000);
+    assert_eq!(long, short, "heap grew from {short} to {long} cells");
+    assert!(collections > 100);
 }
 
 #[test]

@@ -107,7 +107,7 @@ confirm before building much:
 
 ## Things to know before changing anything
 
-- **Run `cargo test --workspace` before and after.** 134 tests pass. The
+- **Run `cargo test --workspace` before and after.** 135 tests pass. The
   core tests take about 20 seconds because they run each program a second
   time collecting before every step.
 - **Everything is in a namespace.** New functions go in one, and get a
