@@ -347,8 +347,10 @@ it. Left open:
   who has the keys, is a `match` for the events that always mean one
   thing with a `cond` inside its last clause; and the ring example's
   actor tests whether it is the last in the ring between two patterns.
-- The examples are not written with `match`. Eight of them choose by
-  the shape of a message or an event and would read better for it.
+- The examples are written with `match` and `recv` where they choose
+  by the shape of a message or an event. None of them wanted a guard:
+  the ring's actor, which looked as if it would, is an `if` inside its
+  ping clause.
 
 **What would follow:**
 

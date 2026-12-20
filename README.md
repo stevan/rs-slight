@@ -191,11 +191,10 @@ control primitives.
 
 ```
 (defun counter (n)
-    (let msg (proc/recv))
-    (case (car msg)
-        (:add  (counter (+ n (cadr msg))))
-        (:get  (proc/send (cadr msg) n) (counter n))
-        (:stop n)))
+    (recv
+        ((:add amount)  (counter (+ n amount)))
+        ((:get from)    (proc/send from n) (counter n))
+        ((:stop)        n)))
 
 (proc/run (lambda ()
     (let c (fork (counter 0)))
@@ -336,8 +335,9 @@ named key is a symbol.
     (tty/clear)
     (tty/put 2 1 (concat "keys pressed: " count) '(bold))
     (tty/flush)
-    (let event (proc/recv))
-    (if (eq? event '(key "q")) count (ui (inc count))))
+    (recv
+        ((:key "q")  count)
+        (_           (ui (inc count)))))
 
 (proc/run (lambda ()
     (tty/with (lambda ()
@@ -553,12 +553,13 @@ ts-slight:
 
 | Actors, pings | Messages | rs-slight | ts-slight |
 |---|---|---|---|
-| 1,000, 100 | 100,000 | 0.15 s, 3.6 MB | 1.1 s, 139 MB |
-| 10,000, 100 | 1,000,000 | 1.5 s, 8 MB | 9.6 s, 237 MB |
-| 100,000, 10 | 1,000,000 | 3.3 s, 54 MB | 13.5 s, 898 MB |
+| 1,000, 100 | 100,000 | 0.12 s, 3.9 MB | 1.1 s, 139 MB |
+| 10,000, 100 | 1,000,000 | 1.3 s, 8.2 MB | 9.6 s, 237 MB |
+| 100,000, 10 | 1,000,000 | 2.8 s, 55.5 MB | 13.5 s, 898 MB |
 
-Memory is peak resident. A message costs about 90 machine steps, nearly
-all of them the program's own. A process in the ring costs roughly 500
+Memory is peak resident. A message costs about 70 machine steps, nearly
+all of them the program's own; it was about 90 before the actor was
+written with `recv`. A process in the ring costs roughly 500
 bytes, counting the room the collector keeps free. With the scheduler
 written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 

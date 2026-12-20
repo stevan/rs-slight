@@ -4,12 +4,13 @@
 (defun start (thunk) (handle (lambda () (do (thunk) '(done))) list))
 (defun next (k) (resume k '()))
 
+;; An event is (done), or ((yield value) k): what was yielded, and the
+;; rest of the generator.
 (defun gen-take (n event)
-  (cond
-    ((== n 0)                 ())
-    ((eq? (car event) :done)  ())
-    (#true (cons (cadr (car event))
-                 (gen-take (dec n) (next (cadr event)))))))
+  (if (== n 0) ()
+      (match event
+        ((:done)              ())
+        (((:yield value) k)   (cons value (gen-take (dec n) (next k)))))))
 
 (defun count-from (i)
   (do (perform (list 'yield i))

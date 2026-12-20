@@ -1,11 +1,10 @@
 ;; Two processes exchanging messages.
 
 (defun ponger ()
-    (let msg (proc/recv))
-    (if (eq? (car msg) :stop)
-        :pong-done
-        (do (proc/send (cadr msg) (list :pong (proc/self)))
-            (ponger))))
+    (recv
+        ((:ping from)  (proc/send from (list :pong (proc/self)))
+                       (ponger))
+        ((:stop _)     :pong-done)))
 
 (defun pinger (target n)
     (if (== n 0)
