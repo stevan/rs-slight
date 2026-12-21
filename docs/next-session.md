@@ -39,8 +39,8 @@ browser's plan. What it added, all of it in `README.md` and
   the browser, the editor and the examples are written with them.
 - A sweep that steps over code.
 
-"Addresses, timers and monitors" below has what was decided along the way
-and what the owner has not yet confirmed.
+"Addresses, timers and monitors" below has what was decided along the way,
+all of it since confirmed by the owner.
 
 ## What to build
 
@@ -317,7 +317,8 @@ of them `proc/ask`, `proc/ask-within`, `proc/reply`, `proc/join-race`,
 `proc/join-any` and `proc/join-all`.
 `docs/scheduler-design.md` has how, and what each costs.
 
-**Decided by building, and open to being undone:**
+**Decided.** Each of these was first a choice made while building. The
+owner confirmed them all on 21 December 2026, after merging the work:
 
 - An address is a type of its own and is closed by the collector, where
   a64-slight's needed `disconnect`.
@@ -333,13 +334,16 @@ of them `proc/ask`, `proc/ask-within`, `proc/reply`, `proc/join-race`,
 - Monitoring a process that has already ended reports `no-process`, even
   to its parent, who could still join it for the real result. The
   join-several functions work round it by joining on that notice.
-- A parent that kills its child keeps no result for it (**decided** by the
-  owner), so joining it afterwards raises `no-process`, not `killed`.
+- A parent that kills its child keeps no result for it, so joining it
+  afterwards raises `no-process`, not `killed`.
   Whoever was joining at the time, and any monitor, still hears `killed`.
 - The join-several functions are `proc/join-race` and so on, not
   a64-slight's `join/race`, to stay in the `proc/` namespace. And
   `proc/join-race` takes the winner's result, where a64-slight's left it
   to be joined again.
+- `match` is an operation of the machine's, so the machine does now see
+  one piece of sugar.
+- `^name` is how a pattern asks for the value of a variable.
 
 **`match`** came from the same look at a64-slight, and is built:
 `(match topic (pattern body ...) ...)`, in `docs/language.md`. The
