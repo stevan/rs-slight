@@ -57,6 +57,22 @@ pub enum Done {
     Nothing,
 }
 
+/// The longest wait there is: about 136 years. A longer one, or an
+/// endless one, is this long.
+const LONGEST: Duration = Duration::from_secs(u32::MAX as u64);
+
+/// A length of time from a number of milliseconds, whatever the number.
+/// `Duration::from_secs_f64` panics on infinity, and on anything too large
+/// for it; adding a huge one to the time now panics as well. None of that
+/// is for a program's argument to decide. Not a number, or less than
+/// nothing, is no time at all.
+pub fn duration_ms(ms: f64) -> Duration {
+    if ms.is_nan() || ms <= 0.0 {
+        return Duration::ZERO;
+    }
+    Duration::try_from_secs_f64(ms / 1000.0).map_or(LONGEST, |length| length.min(LONGEST))
+}
+
 type Completion = (u32, Result<Done, String>);
 type Job = (u32, Request);
 
@@ -214,7 +230,11 @@ impl Io {
         self.owner.insert(ticket, owner);
         *self.owned.entry(owner).or_insert(0) += 1;
         match request {
-            Request::Sleep(length) => self.timers.push(Reverse((Instant::now() + length, ticket))),
+            Request::Sleep(length) => {
+                let now = Instant::now();
+                let at = now.checked_add(length).unwrap_or(now + LONGEST);
+                self.timers.push(Reverse((at, ticket)))
+            }
             Request::Next(stream) => match self.streams[stream].unread.pop_front() {
                 Some(event) => self.ready.push_back((ticket, stream, event)),
                 None => self.streams[stream].waiting.push_back(ticket),

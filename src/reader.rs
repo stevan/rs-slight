@@ -5,6 +5,13 @@ use crate::heap::PAIR;
 use crate::machine::Vm;
 use crate::word::Word;
 
+/// What the reader is in the middle of: a list, with the line it began on
+/// and its items so far, or a ' waiting for the form it quotes.
+enum Open {
+    List(u32, Vec<Word>),
+    Quote(u32),
+}
+
 pub struct Reader<'a> {
     src: &'a [u8],
     pos: usize,
@@ -75,52 +82,85 @@ impl<'a> Reader<'a> {
         self.form(vm).map(Some)
     }
 
+    /// One form. Lists inside lists are kept in `open`, innermost last,
+    /// and not in calls of this function, so that text nested a hundred
+    /// thousand deep is read, or refused, and does not run off the end of
+    /// the stack of the machine this runs on.
     fn form(&mut self, vm: &mut Vm) -> Result<Word, String> {
-        self.skip_space();
-        let Some(&c) = self.src.get(self.pos) else {
-            return Err("unexpected end of input".into());
-        };
-        let line = self.line_here();
-        match c {
-            b'(' => {
-                self.pos += 1;
-                let mut items = Vec::new();
-                loop {
-                    self.skip_space();
-                    match self.src.get(self.pos) {
-                        None => return Err("unclosed '('".into()),
-                        Some(b')') => {
-                            self.pos += 1;
-                            break;
-                        }
-                        Some(_) => items.push(self.form(vm)?),
+        let mut open: Vec<Open> = Vec::new();
+        let read = self.form_in(vm, &mut open);
+        // an error may have left quotes open
+        self.quoted -= open.iter().filter(|o| matches!(o, Open::Quote(_))).count() as u32;
+        read
+    }
+
+    fn form_in(&mut self, vm: &mut Vm, open: &mut Vec<Open>) -> Result<Word, String> {
+        loop {
+            self.skip_space();
+            let Some(&c) = self.src.get(self.pos) else {
+                return Err(match open.last() {
+                    Some(Open::List(..)) => "unclosed '('".into(),
+                    _ => "unexpected end of input".into(),
+                });
+            };
+            let line = self.line_here();
+            let mut value = match c {
+                b'(' => {
+                    self.pos += 1;
+                    open.push(Open::List(line, Vec::new()));
+                    continue;
+                }
+                b')' => match open.pop() {
+                    Some(Open::List(line, items)) => {
+                        self.pos += 1;
+                        self.located(vm, line, &items)
+                    }
+                    other => {
+                        open.extend(other);
+                        return Err(format!("unexpected ')' at byte {}", self.pos));
+                    }
+                },
+                b'\'' => {
+                    self.pos += 1;
+                    self.quoted += 1;
+                    open.push(Open::Quote(line));
+                    continue;
+                }
+                b'"' => self.string(vm)?,
+                b':' => {
+                    // :name is shorthand for 'name. Inside a ' it is quoted
+                    // already, and is the symbol: '(:fg :red) is (fg red),
+                    // not a list of two (quote ...) forms.
+                    self.pos += 1;
+                    let name = self.atom(vm)?;
+                    if self.quoted > 0 {
+                        name
+                    } else {
+                        let quote = Word::sym(vm.special.quote);
+                        self.located(vm, line, &[quote, name])
                     }
                 }
-                Ok(self.located(vm, line, &items))
-            }
-            b')' => Err(format!("unexpected ')' at byte {}", self.pos)),
-            b'\'' => {
-                self.pos += 1;
-                self.quoted += 1;
-                let quoted = self.form(vm);
-                self.quoted -= 1;
-                let quote = Word::sym(vm.special.quote);
-                Ok(self.located(vm, line, &[quote, quoted?]))
-            }
-            b'"' => self.string(vm),
-            b':' => {
-                // :name is shorthand for 'name. Inside a ' it is quoted
-                // already, and is the symbol: '(:fg :red) is (fg red),
-                // not a list of two (quote ...) forms.
-                self.pos += 1;
-                let name = self.atom(vm)?;
-                if self.quoted > 0 {
-                    return Ok(name);
+                _ => self.atom(vm)?,
+            };
+            // A value is complete. It is the form asked for, or an item of
+            // the list it is in, or what a quote was waiting for, which
+            // completes a value in its turn.
+            loop {
+                match open.last_mut() {
+                    None => return Ok(value),
+                    Some(Open::List(_, items)) => {
+                        items.push(value);
+                        break;
+                    }
+                    Some(Open::Quote(line)) => {
+                        let line = *line;
+                        open.pop();
+                        self.quoted -= 1;
+                        let quote = Word::sym(vm.special.quote);
+                        value = self.located(vm, line, &[quote, value]);
+                    }
                 }
-                let quote = Word::sym(vm.special.quote);
-                Ok(self.located(vm, line, &[quote, name]))
             }
-            _ => self.atom(vm),
         }
     }
 

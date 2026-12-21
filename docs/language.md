@@ -599,6 +599,8 @@ Strings are indexed by character, starting at 0.
   `~` joins exactly two strings.
 - `str/repr` gives the text a value would be written as, quotes included.
 - Also: `lc str/repeat str/last-index-of str/ends-with str/pad-end hex`.
+- A string too long to hold, asked of `str/repeat` or the padding
+  functions, is `(error too-long n)`.
 - `(str/split-at s i)` gives the two halves. `(str/splice-at s i text)`
   inserts text at `i`; with `()` in place of the text it deletes the
   character before `i`.
@@ -1115,7 +1117,7 @@ Inside `proc/run`, these wait without stopping other processes:
 
 | Call | Meaning |
 |---|---|
-| `(io/sleep ms)` | wait |
+| `(io/sleep ms)` | wait; any number that is not negative, and `(/ 1 0)` is for ever |
 | `(io/slurp path)` | the contents of a file, as a string |
 | `(io/spew path data)` | write a string, or a list one item per line |
 | `(io/read-line)` | a line from standard input, or `()` at the end |
@@ -1307,6 +1309,16 @@ globals.
 way, and also remembers the string as the source of whatever it defines,
 filed under `name`. A tool that lets someone type a definition uses it, so
 that `sys/source` and the browser can show the definition afterwards.
+
+Data may be nested as deeply as a program cares to build it, and is read,
+written and compared all the same. Code may not: forms more than 400 deep
+are `(error syntax ...)`.
+
+```lisp
+(define deep (code/parse (str/concat (str/repeat "(" 5000) (str/repeat ")" 5000))))
+(str/len (str/repr deep))                 ; => 10000
+(try (lambda () (code/eval deep)) cadr)   ; => syntax
+```
 
 Data made by a program can hold what text cannot: a function itself, where
 its name would be, or a dictionary.

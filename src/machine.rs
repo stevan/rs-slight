@@ -136,6 +136,8 @@ pub struct Vm {
     pub(crate) gensyms: u32,
 
     // Debug tables, filled by the reader and resolver; see debug.rs.
+    /// The resolver's: how many forms deep it is.
+    pub(crate) depth: u32,
     pub(crate) datum_lines: HashMap<u32, u32>,
     pub(crate) cur_line: u32,
     pub(crate) noted_line: u32,
@@ -239,6 +241,7 @@ impl Vm {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0x9e3779b97f4a7c15, |d| d.as_nanos() as u64 | 1),
             gensyms: 0,
+            depth: 0,
             datum_lines: HashMap::new(),
             cur_line: 0,
             noted_line: u32::MAX,

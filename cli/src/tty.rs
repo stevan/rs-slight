@@ -423,10 +423,15 @@ fn flush(vm: &mut Vm, _: &[Word]) -> Step<Word> {
     }
 }
 
-/// A coordinate: any whole number, including ones off the screen.
+/// A coordinate: any whole number, including ones off the screen. One
+/// further off than any screen could be is brought in to a million
+/// million, where it is still off every screen and several can be added
+/// together: at the far end of the range, adding an origin to a position
+/// overflowed, which in a debug build is a panic.
 pub(crate) fn coordinate(vm: &mut Vm, w: Word) -> Step<i64> {
+    const FAR: i64 = 1 << 40;
     match vm.as_num(w) {
-        Some(n) if n.fract() == 0.0 => Ok(n as i64),
+        Some(n) if n.fract() == 0.0 => Ok((n as i64).clamp(-FAR, FAR)),
         _ => Err(vm.fail("not-a-coordinate", w)),
     }
 }

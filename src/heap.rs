@@ -136,6 +136,12 @@ impl Heap {
         self.due
     }
 
+    /// Whether a string of this many bytes can be allocated. The arena is
+    /// addressed with 32 bits.
+    pub fn text_fits(&self, bytes: usize) -> bool {
+        self.text.len().saturating_add(4).saturating_add(bytes) < u32::MAX as usize
+    }
+
     pub fn alloc_str(&mut self, s: &str) -> Word {
         let offset = self.text.len();
         assert!(offset + 4 + s.len() < u32::MAX as usize, "text arena exceeds 4 GB");

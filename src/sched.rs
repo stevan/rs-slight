@@ -689,7 +689,7 @@ impl Vm {
                     // nobody will ever read it: no timer
                     None => Word::int(0).unwrap(),
                     Some((told, reader)) => {
-                        let length = std::time::Duration::from_secs_f64(length.max(0.0) / 1000.0);
+                        let length = crate::io::duration_ms(length);
                         let serial = self.scheds[index].as_ref().unwrap().serial;
                         let ticket = self.io.submit_for(serial, crate::io::Request::Sleep(length));
                         let sched = self.scheds[index].as_mut().unwrap();

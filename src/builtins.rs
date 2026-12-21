@@ -365,10 +365,22 @@ impl Vm {
             }
             B::PadEnd | B::PadStart => {
                 let (s, width, fill) = (self.want_str(x)?, self.want_index(y)?, self.want_str(z)?);
+                // at most this many bytes: every character of the padding
+                // as long as the longest in the fill
+                let widest = fill.chars().map(char::len_utf8).max().unwrap_or(0);
+                if !self.heap.text_fits(s.len().saturating_add(width.saturating_mul(widest))) {
+                    return self.raise("too-long", y);
+                }
                 self.heap.alloc_str(&pad(&s, width, &fill, which == B::PadStart))
             }
             B::StrRepeat => {
                 let (s, times) = (self.want_str(x)?, self.want_index(y)?);
+                // checked before it is built: the text of a few characters
+                // a thousand million times over is more than there is room
+                // for, and asking for it must not end the program
+                if !self.heap.text_fits(s.len().saturating_mul(times)) {
+                    return self.raise("too-long", y);
+                }
                 self.heap.alloc_str(&s.repeat(times))
             }
             B::StrSplit => {
@@ -952,7 +964,7 @@ impl Vm {
         let timeout = if ms == Word::NIL {
             None
         } else {
-            Some(std::time::Duration::from_secs_f64(self.want_num(ms)?.max(0.0) / 1000.0))
+            Some(crate::io::duration_ms(self.want_num(ms)?))
         };
         let polled = self.io.poll(timeout, owner);
         if self.io.interrupted() {
@@ -997,7 +1009,7 @@ impl Vm {
         match (name.as_str(), &items[1..]) {
             ("sleep", [ms]) => {
                 let ms = self.num_of(*ms)?;
-                (ms >= 0.0).then(|| Request::Sleep(std::time::Duration::from_secs_f64(ms / 1000.0)))
+                (ms >= 0.0).then(|| Request::Sleep(crate::io::duration_ms(ms)))
             }
             ("slurp", [path]) => Some(Request::Slurp(text(path)?)),
             ("spew", [path, data]) => {
@@ -1141,32 +1153,81 @@ impl Vm {
 
     /// Structural equality: pairs by content, strings and numbers by value,
     /// everything else by identity.
-    pub fn equal(&self, mut a: Word, mut b: Word) -> bool {
+    /// Lists are compared item by item along their length, in a loop. An
+    /// item that is itself a list is put aside and compared afterwards, so
+    /// that lists nested a million deep are compared without a million
+    /// calls on the stack of the machine this runs on. A flat list puts
+    /// nothing aside, and the first few put aside need no allocation.
+    pub fn equal(&self, a: Word, b: Word) -> bool {
+        // most comparisons are of two things that are not both lists
+        if a == b {
+            return true;
+        }
+        if !self.heap.is(a, PAIR) || !self.heap.is(b, PAIR) {
+            return self.same(a, b);
+        }
+        self.equal_lists(a, b)
+    }
+
+    fn equal_lists(&self, mut a: Word, mut b: Word) -> bool {
+        let mut near = [(Word::NIL, Word::NIL); 8];
+        let mut held = 0;
+        let mut far: Vec<(Word, Word)> = Vec::new();
         loop {
-            if a == b {
-                return true;
-            }
-            if !a.is_cell() || !b.is_cell() {
-                return false;
-            }
-            match (self.heap.kind(a), self.heap.kind(b)) {
-                (PAIR, PAIR) => {
-                    if !self.equal(self.heap.get(a, 0), self.heap.get(b, 0)) {
+            if a != b {
+                if !self.heap.is(a, PAIR) || !self.heap.is(b, PAIR) {
+                    if !self.same(a, b) {
                         return false;
+                    }
+                } else {
+                    let (first_a, first_b) = (self.heap.get(a, 0), self.heap.get(b, 0));
+                    if first_a != first_b {
+                        if self.heap.is(first_a, PAIR) && self.heap.is(first_b, PAIR) {
+                            if held < near.len() {
+                                near[held] = (first_a, first_b);
+                                held += 1;
+                            } else {
+                                far.push((first_a, first_b));
+                            }
+                        } else if !self.same(first_a, first_b) {
+                            return false;
+                        }
                     }
                     a = self.heap.get(a, 1);
                     b = self.heap.get(b, 1);
+                    continue;
                 }
-                (STR, STR) => return self.heap.str(a) == self.heap.str(b),
-                (FLOAT, FLOAT) => return self.heap.float(a) == self.heap.float(b),
-                // The same code over the same environment is the same
-                // function, in whichever cell: a local function is made
-                // anew each time one defined beside it names it.
-                (CLOSURE, CLOSURE) => {
-                    return self.heap.get(a, 0) == self.heap.get(b, 0) && self.heap.get(a, 1) == self.heap.get(b, 1);
-                }
-                _ => return false,
             }
+            // in any order: all of them must be equal
+            if let Some(pair) = far.pop() {
+                (a, b) = pair;
+            } else if held > 0 {
+                held -= 1;
+                (a, b) = near[held];
+            } else {
+                return true;
+            }
+        }
+    }
+
+    /// Whether two values that are not both pairs are equal.
+    fn same(&self, a: Word, b: Word) -> bool {
+        if a == b {
+            return true;
+        }
+        if !a.is_cell() || !b.is_cell() {
+            return false;
+        }
+        match (self.heap.kind(a), self.heap.kind(b)) {
+            (STR, STR) => self.heap.str(a) == self.heap.str(b),
+            (FLOAT, FLOAT) => self.heap.float(a) == self.heap.float(b),
+            // The same code over the same environment is the same
+            // function, in whichever cell: a local function is made
+            // anew each time one defined beside it names it.
+            (CLOSURE, CLOSURE) => {
+                self.heap.get(a, 0) == self.heap.get(b, 0) && self.heap.get(a, 1) == self.heap.get(b, 1)
+            }
+            _ => false,
         }
     }
 }
