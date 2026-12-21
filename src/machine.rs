@@ -25,8 +25,9 @@ use crate::reader::Reader;
 use crate::resolver::*;
 use crate::word::*;
 
-/// Free cells kept in hand at the start of every step. A step that needs
-/// more than this simply grows the heap.
+/// Free cells kept in hand at the start of every step, to begin with. A
+/// step that needs more grows the heap, and the reserve is raised to what
+/// that step needed: see `Vm::reserve`.
 const RESERVE: usize = 32;
 
 pub const PRELUDE: &str = include_str!("../lib/Prelude.slight");
@@ -95,9 +96,19 @@ pub struct Vm {
     /// alias name -> the name it stands for
     pub(crate) aliases: HashMap<u32, u32>,
     pub(crate) private: std::collections::HashSet<u32>,
+    /// Cells that are not code but which code refers to: a dictionary or a
+    /// closure, say, in data given to code/eval. Code is never reclaimed
+    /// and the collector does not look inside it, so these are roots, and
+    /// like the code they are kept for good.
+    pub(crate) held: std::collections::HashSet<u32>,
     /// The texts that definitions came from, and where in them each global
     /// was defined: name -> (file, start, end), in bytes.
     pub(crate) files: Vec<(String, String)>,
+    /// Which of `files` were read from disk, and so can be written back.
+    /// A library built into the program has a name and no file, whatever
+    /// happens to be called that in the working directory.
+    pub(crate) on_disk: std::collections::HashSet<u32>,
+    pub(crate) edit_undo: Option<crate::debug::EditUndo>,
     pub(crate) defs: HashMap<u32, (u32, u32, u32)>,
     pub(crate) cur_form: Option<(u32, u32, u32)>,
     pub(crate) def_recorded: bool,
@@ -111,6 +122,11 @@ pub struct Vm {
 
     /// Collect before every step. Slow; flushes out rooting mistakes.
     pub gc_stress: bool,
+    /// Free cells kept in hand at the start of every step: the most any one
+    /// step has been seen to need. A step that needs more than is free
+    /// makes the heap grow, and cells once added are never given back, so
+    /// each size of step may do that only once.
+    pub reserve: usize,
     pub steps: u64,
     /// When set, counts machine steps by the function whose code is being
     /// evaluated. Slow; for finding out where a program spends its steps.
@@ -120,6 +136,8 @@ pub struct Vm {
     pub(crate) gensyms: u32,
 
     // Debug tables, filled by the reader and resolver; see debug.rs.
+    /// The resolver's: how many forms deep it is.
+    pub(crate) depth: u32,
     pub(crate) datum_lines: HashMap<u32, u32>,
     pub(crate) cur_line: u32,
     pub(crate) noted_line: u32,
@@ -155,7 +173,7 @@ pub struct Vm {
 impl Vm {
     pub fn new() -> Vm {
         let mut vm = Vm {
-            heap: Heap::new(1024),
+            heap: Heap::new(6144),
             symbols: Vec::new(),
             symbol_ids: HashMap::new(),
             globals: Vec::new(),
@@ -163,7 +181,10 @@ impl Vm {
             global_ids: HashMap::new(),
             aliases: HashMap::new(),
             private: Default::default(),
+            held: Default::default(),
             files: Vec::new(),
+            on_disk: Default::default(),
+            edit_undo: None,
             defs: HashMap::new(),
             cur_form: None,
             def_recorded: false,
@@ -212,6 +233,7 @@ impl Vm {
             k: Word::NIL,
             m: Word::NIL,
             gc_stress: false,
+            reserve: RESERVE,
             steps: 0,
             profile: None,
             out: Box::new(std::io::stdout()),
@@ -219,6 +241,7 @@ impl Vm {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0x9e3779b97f4a7c15, |d| d.as_nanos() as u64 | 1),
             gensyms: 0,
+            depth: 0,
             datum_lines: HashMap::new(),
             cur_line: 0,
             noted_line: u32::MAX,
@@ -502,6 +525,13 @@ impl Vm {
         self.eval_named("<input>", src)
     }
 
+    /// As `eval_named`, for text read from the file at `path`. What it
+    /// defines can be written back there: see `sys/source-file`.
+    pub fn eval_file(&mut self, path: &str, src: &str) -> Result<Word, String> {
+        self.on_disk.insert(self.files.len() as u32);
+        self.eval_named(path, src)
+    }
+
     /// Read, resolve and run each form in turn. Returns the last value, which
     /// stays rooted until the next run. `name` is what traces call this text.
     ///
@@ -538,13 +568,29 @@ impl Vm {
         self.m = Word::NIL;
         self.cancel_timers(None);
         self.scheds.clear(); // none outlives the form that made it
+        self.io.forget_owned(); // nor does what their loops were waiting for
         self.eval(code, Word::NIL);
+        // If the free list ran out while this form was being read, that
+        // was the reader and not a step: collect, and leave the reserve.
+        if self.heap.overdraft() > 0 {
+            self.collect();
+        }
+        let mut free_before = self.heap.free_count();
         loop {
             // The only place collection happens: between steps, when every
             // live reference is in a register or the global table.
-            if self.gc_stress || self.heap.free_count() < RESERVE || self.heap.text_pressure() {
+            if self.gc_stress || self.heap.free_count() < self.reserve || self.heap.collection_due() {
+                // If the last step ran the free list out, the heap grew to
+                // let it finish. Keep in hand from now on what that step
+                // had and what it was given, so that a step of its size
+                // never grows the heap again.
+                let overdraft = self.heap.overdraft();
+                if overdraft > 0 {
+                    self.reserve = self.reserve.max(free_before + overdraft);
+                }
                 self.collect();
             }
+            free_before = self.heap.free_count();
             self.steps += 1;
             if self.steps & 0xfff == 0 && self.io.interrupted() {
                 self.fault_site = Word::NIL;
@@ -594,7 +640,8 @@ impl Vm {
             self.io.cancel(ticket);
         }
         let scheduled = self.scheds.iter().flatten().flat_map(|s| s.roots());
-        self.heap.collect(registers.into_iter().chain(self.globals.iter().copied()).chain(scheduled));
+        let held = self.held.iter().map(|&cell| Word::cell(cell));
+        self.heap.collect(registers.into_iter().chain(self.globals.iter().copied()).chain(held).chain(scheduled));
         // An address nothing refers to any more is closed, and its slot
         // can be given out again.
         for (slot, serial) in std::mem::take(&mut self.heap.dead_addrs) {
@@ -603,10 +650,13 @@ impl Vm {
             }
         }
         // If a collection frees little, the next one is close behind. Grow
-        // so the collector's work stays proportional to allocation.
+        // so the collector's work stays proportional to allocation, and so
+        // that there is always more free than the reserve: otherwise every
+        // step would collect.
         let capacity = self.heap.dynamic_capacity();
-        if !self.gc_stress && self.heap.free_count() < capacity / 4 {
-            self.heap.grow(capacity / 2);
+        let (free, wanted) = (self.heap.free_count(), (capacity / 4).max(self.reserve * 2));
+        if !self.gc_stress && free < wanted {
+            self.heap.grow((capacity / 2).max(wanted - free));
         }
     }
 

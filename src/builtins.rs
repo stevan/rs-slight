@@ -122,7 +122,7 @@ builtins! {
     Now "io/now" 0, "(io/now)", "Milliseconds since the start of 1970.";
     Localtime "io/localtime" 0, "(io/localtime)", "The date and time, in UTC, as a string.";
     IoSubmit "io/submit" 1, "(io/submit request)", "Start an operation and give its ticket at once. Requests: (sleep ms) (slurp path) (spew path data) (read-line) (next stream). A request that makes no sense gives (error payload) instead of a ticket. Used by the scheduler; programs call io/sleep and the like.";
-    IoPoll "io/poll" 1, "(io/poll ms)", "The next finished operation, as (ticket result), waiting at most ms milliseconds; () if there is none. With () for ms, waits as long as anything is outstanding. Gives #true when what finished was a timer set with proc/after, which has been dealt with.";
+    IoPoll "io/poll" 1, "(io/poll ms)", "The next finished operation of those started with io/submit, as (ticket result), waiting at most ms milliseconds; () if there is none. With () for ms, waits as long as any of them is outstanding. What a scheduler started is its own, and is not given here.";
     IoCancel "io/cancel" 1, "(io/cancel ticket)", "Lose interest in an operation. Gives the ticket.";
     IoPending "io/pending" 0, "(io/pending)", "How many operations are outstanding.";
 
@@ -141,7 +141,9 @@ builtins! {
     SysAlias "sys/alias" 1, "(sys/alias name)", "The name this one is an alias of, or ().";
     SysPrivate "sys/private?" 1, "(sys/private? name)", "Whether the name was defined with defun- or define-.";
     SysSourceText "sys/source-text" 1, "(sys/source-text name)", "The definition of a global exactly as it is in its file, together with the comment above it; () if it has no source.";
-    SysEditSource "sys/edit-source" 2, "(sys/edit-source name text)", "Replace the definition of a global, and the comment above it, with new text in the remembered copy of its file. The text must begin with a definition of the same name. Nothing is evaluated and nothing is written to disk: follow with (code/reload name) and io/spew. Gives (file text), the file's name and its whole new contents.";
+    SysEditSource "sys/edit-source" 2, "(sys/edit-source name text)", "Replace the definition of a global, and the comment above it, with new text in the remembered copy of its file. The text must be one definition of the same name, with nothing after it but comments, and the definition must have a top-level form to itself. Nothing is evaluated and nothing is written to disk: follow with (code/reload name), with (sys/undo-edit name) if that fails, and io/spew. Gives (file text), the file's name and its whole new contents.";
+    SysUndoEdit "sys/undo-edit" 1, "(sys/undo-edit name)", "Put back what the last sys/edit-source changed, if it was this global's definition: its text, and where everything after it is. For when code/reload then fails: the old definition is still the one running, and this makes its text the remembered one again. Gives #true, or #false if there was nothing to put back.";
+    SysSourceFile "sys/source-file" 1, "(sys/source-file name)", "The path of the file on disk that the definition of a global was read from. () if it has no source, or its source is not a file: a library built into the program, or text given to code/load.";
     SysUsers "sys/users" 1, "(sys/users name)", "The globals whose definitions mention this one, under any of its names, as a sorted list of symbols. Found by reading their source, so a local variable of the same name counts too.";
 
     // err/
@@ -154,6 +156,7 @@ builtins! {
     // ctl/
     Handle "ctl/handle" 2, "(ctl/handle thunk handler)", "Call thunk. If it performs, call (handler payload k) and give that as the result; k is the rest of what thunk had to do. If it never performs, give its value.";
     Perform "ctl/perform" 1, "(ctl/perform payload)", "Stop here and call the nearest handler with the payload and a continuation. Gives whatever the continuation is later resumed with.";
+    Handled "ctl/handled?" 0, "(ctl/handled?)", "Whether any handler is installed around the caller, so that an effect performed here would be given to one. With none, performing ends the program.";
     Resume "ctl/resume" 2, "(ctl/resume k value)", "Carry on from where k was captured, giving value as the result of its perform. A continuation can be resumed once.";
     Trace "ctl/trace" 1, "(ctl/trace k)", "The calls waiting in a continuation that has not been resumed, innermost first, as a list of strings.";
     Apply "ctl/apply" 2, "(ctl/apply f arguments)", "Call f with the items of a list as its arguments.";
@@ -167,6 +170,9 @@ builtins! {
     SchedResume "sched/resume" 4, "(sched/resume s pid k value)", "Queue a parked process at the front, so that it runs next. Internal to the process library.";
     SchedKill "sched/kill" 3, "(sched/kill s pid result)", "Forget a process, and send (exit pid result) to whatever monitors it. Internal to the process library.";
     SchedJoined "sched/joined?" 2, "(sched/joined? s pid)", "Whether proc/join-race, proc/join-any or proc/join-all is waiting for a process. Internal to the process library.";
+    SchedSubmit "sched/submit" 2, "(sched/submit s request)", "As io/submit, for a scheduler's loop: the operation is that scheduler's, and only its sched/poll is given the result. Internal to the process library.";
+    SchedPoll "sched/poll" 2, "(sched/poll s ms)", "As io/poll, for a scheduler's loop: the next finished operation of this scheduler's own, and with () for ms it waits only while one of its own is outstanding. Another scheduler's results are left for it. Gives #true when what finished was a timer set with proc/after, which has been dealt with. Internal to the process library.";
+    SchedIsPid "sched/pid?" 1, "(sched/pid? value)", "Whether a value could be a pid: a whole number that is not negative. Internal to the process library.";
     SchedTimers "sched/timers" 1, "(sched/timers s)", "How many timers are waiting to send, not counting those with nobody left to tell. Internal to the process library.";
 }
 
@@ -359,10 +365,22 @@ impl Vm {
             }
             B::PadEnd | B::PadStart => {
                 let (s, width, fill) = (self.want_str(x)?, self.want_index(y)?, self.want_str(z)?);
+                // at most this many bytes: every character of the padding
+                // as long as the longest in the fill
+                let widest = fill.chars().map(char::len_utf8).max().unwrap_or(0);
+                if !self.heap.text_fits(s.len().saturating_add(width.saturating_mul(widest))) {
+                    return self.raise("too-long", y);
+                }
                 self.heap.alloc_str(&pad(&s, width, &fill, which == B::PadStart))
             }
             B::StrRepeat => {
                 let (s, times) = (self.want_str(x)?, self.want_index(y)?);
+                // checked before it is built: the text of a few characters
+                // a thousand million times over is more than there is room
+                // for, and asking for it must not end the program
+                if !self.heap.text_fits(s.len().saturating_mul(times)) {
+                    return self.raise("too-long", y);
+                }
                 self.heap.alloc_str(&s.repeat(times))
             }
             B::StrSplit => {
@@ -491,55 +509,15 @@ impl Vm {
                 self.list(PAIR, &keys)
             }
 
-            B::IoSubmit => match self.io_request(x) {
-                // A ticket, or (error payload) if the request makes no
-                // sense. It does not raise: the caller is a scheduler, and
-                // the mistake belongs to one of its processes.
-                Some(request) => Word::int(self.io.submit(request) as i32).unwrap(),
-                None => {
-                    let kind = Word::sym(self.intern("bad-io-request"));
-                    let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, x]);
-                    let tag = Word::sym(self.special.error);
-                    self.list(PAIR, &[tag, payload])
-                }
-            },
-            B::IoPoll => {
-                // (io-poll ms) waits at most ms; (io-poll ()) waits for as
-                // long as anything is pending. Gives (ticket result) or ().
-                let timeout = if x == Word::NIL {
-                    None
-                } else {
-                    Some(std::time::Duration::from_secs_f64(self.want_num(x)?.max(0.0) / 1000.0))
-                };
-                let polled = self.io.poll(timeout);
-                if self.io.interrupted() {
-                    // woken to stop, not because something finished
-                    self.io.clear_interrupt();
-                    let trace = self.trace(Word::NIL, self.k, self.m);
-                    return Err(Fault::Fatal(format!("interrupted{}", trace.join(""))));
-                }
-                match polled {
-                    None => Word::NIL,
-                    // a timer's sleep: the scheduler it belongs to has
-                    // sent what it was set to send
-                    Some((ticket, _)) if self.fire_timer(ticket) => Word::TRUE,
-                    Some((ticket, outcome)) => {
-                        let result = match outcome {
-                            Ok(done) => {
-                                let value = self.done_value(done);
-                                let ok = Word::sym(self.intern("ok"));
-                                self.list(PAIR, &[ok, value])
-                            }
-                            Err(message) => {
-                                let kind = Word::sym(self.intern("io"));
-                                let message = self.heap.alloc_str(&message);
-                                let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, message]);
-                                self.list(PAIR, &[Word::sym(self.special.error), payload])
-                            }
-                        };
-                        self.list(PAIR, &[Word::int(ticket as i32).unwrap(), result])
-                    }
-                }
+            B::IoSubmit => self.io_submit(0, x),
+            B::IoPoll => self.io_poll(0, x)?,
+            B::SchedSubmit => {
+                let owner = self.sched_serial_of(x)?;
+                self.io_submit(owner, y)
+            }
+            B::SchedPoll => {
+                let owner = self.sched_serial_of(x)?;
+                self.io_poll(owner, y)?
             }
             B::IoCancel => {
                 let ticket = self.want_index(x)?;
@@ -586,7 +564,25 @@ impl Vm {
                 let names: Vec<Word> = names.into_iter().map(Word::sym).collect();
                 self.list(PAIR, &names)
             }
+            B::SysUndoEdit => {
+                let Some(name) = x.as_imm(SUB_SYM) else {
+                    return self.raise("not-a-symbol", x);
+                };
+                match self.edit_undo.take_if(|undo| undo.name == name) {
+                    None => Word::bool(false),
+                    Some(undo) => {
+                        self.files[undo.file as usize].1.replace_range(undo.top..undo.top + undo.len, &undo.old);
+                        for (other, span) in undo.spans {
+                            self.defs.insert(other, span);
+                        }
+                        self.lines[..undo.lines.len()].copy_from_slice(&undo.lines);
+                        Word::bool(true)
+                    }
+                }
+            }
             B::SysEditSource => {
+                // Whatever the last edit was, it stands from here on.
+                self.edit_undo = None;
                 let Some(name) = x.as_imm(SUB_SYM) else {
                     return self.raise("not-a-symbol", x);
                 };
@@ -601,6 +597,7 @@ impl Vm {
                 let datum = reader.next(self);
                 self.datum_lines.clear();
                 let form_end = reader.offset();
+                let after = reader.next_start();
                 let datum = match datum {
                     Ok(Some(datum)) => datum,
                     Ok(None) => return self.raise("not-a-definition", x),
@@ -617,6 +614,32 @@ impl Vm {
                 if !defines || parts.get(1).and_then(|w| w.as_imm(SUB_SYM)) != Some(name) {
                     return self.raise("not-a-definition-of", x);
                 }
+                // Only the first form would be evaluated. Anything after it
+                // would go into the file unread.
+                if after < text.len() {
+                    let rest = text[after..].lines().next().unwrap_or("");
+                    let rest = self.heap.alloc_str(rest);
+                    return self.raise("text-after-definition", rest);
+                }
+                // Definitions made by one top-level form, as in
+                // (do (define a 1) (define b 2)), each have the whole form
+                // as their text. Replacing it for one would leave the
+                // others pointing into text that has gone.
+                let shared = self.defs.iter().any(|(&other, span)| {
+                    other != name && span.0 == file && (span.1 as usize) < end && (span.2 as usize) > top
+                });
+                if shared {
+                    return self.raise("shares-its-form", x);
+                }
+                self.edit_undo = Some(crate::debug::EditUndo {
+                    name,
+                    file,
+                    top,
+                    len: text.len(),
+                    old: self.files[file as usize].1[top..end].to_string(),
+                    spans: self.defs.iter().filter(|(_, span)| span.0 == file).map(|(&other, &span)| (other, span)).collect(),
+                    lines: self.lines.clone(),
+                });
                 // Splice it into the file's text, and move everything after it.
                 let old = &self.files[file as usize].1;
                 let last_line = old[..end].matches('\n').count() as u32 + 1;
@@ -667,7 +690,14 @@ impl Vm {
                     }
                 }
             }
-            B::SysValue | B::SysSource | B::SysSourceText | B::SysDoc | B::SysAlias | B::SysPrivate | B::SysUsers => {
+            B::SysValue
+            | B::SysSource
+            | B::SysSourceText
+            | B::SysSourceFile
+            | B::SysDoc
+            | B::SysAlias
+            | B::SysPrivate
+            | B::SysUsers => {
                 let Some(name) = x.as_imm(SUB_SYM) else {
                     return self.raise("not-a-symbol", x);
                 };
@@ -684,6 +714,13 @@ impl Vm {
                             let text = self.files[file as usize].1[top..end].to_string();
                             self.heap.alloc_str(&text)
                         }
+                    },
+                    B::SysSourceFile => match self.defs.get(&name) {
+                        Some(&(file, _, _)) if self.on_disk.contains(&file) => {
+                            let path = self.files[file as usize].0.clone();
+                            self.heap.alloc_str(&path)
+                        }
+                        _ => Word::NIL,
                     },
                     B::SysUsers => {
                         let users: Vec<Word> = self.users(name).into_iter().map(Word::sym).collect();
@@ -801,6 +838,8 @@ impl Vm {
             B::SchedResume => self.sched_enqueue(x, y, z, w, true)?,
             B::SchedKill => self.sched_kill(x, y, z)?,
             B::SchedTimers => self.sched_timers(x)?,
+            B::SchedIsPid => self.sched_is_pid(x),
+            B::Handled => Word::bool(self.m != Word::NIL),
             B::SchedJoined => self.sched_joined(x, y)?,
 
             B::Handle => return self.handle(x, y),
@@ -904,6 +943,60 @@ impl Vm {
 
     /// Read a request such as (sleep 100) or (slurp "path") into plain data
     /// that can be handed to another thread.
+    /// (io/submit request), for an owner: a ticket, or (error payload) if
+    /// the request makes no sense. It does not raise: the caller is a
+    /// scheduler, and the mistake belongs to one of its processes.
+    fn io_submit(&mut self, owner: u32, request: Word) -> Word {
+        match self.io_request(request) {
+            Some(request) => Word::int(self.io.submit_for(owner, request) as i32).unwrap(),
+            None => {
+                let kind = Word::sym(self.intern("bad-io-request"));
+                let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, request]);
+                let tag = Word::sym(self.special.error);
+                self.list(PAIR, &[tag, payload])
+            }
+        }
+    }
+
+    /// (io/poll ms), for an owner: waits at most ms, or with () for as long
+    /// as anything of the owner's is pending. Gives (ticket result) or ().
+    fn io_poll(&mut self, owner: u32, ms: Word) -> Step<Word> {
+        let timeout = if ms == Word::NIL {
+            None
+        } else {
+            Some(crate::io::duration_ms(self.want_num(ms)?))
+        };
+        let polled = self.io.poll(timeout, owner);
+        if self.io.interrupted() {
+            // woken to stop, not because something finished
+            self.io.clear_interrupt();
+            let trace = self.trace(Word::NIL, self.k, self.m);
+            return Err(Fault::Fatal(format!("interrupted{}", trace.join(""))));
+        }
+        Ok(match polled {
+            None => Word::NIL,
+            // a timer's sleep: the scheduler it belongs to has
+            // sent what it was set to send
+            Some((ticket, _)) if self.fire_timer(ticket) => Word::TRUE,
+            Some((ticket, outcome)) => {
+                let result = match outcome {
+                    Ok(done) => {
+                        let value = self.done_value(done);
+                        let ok = Word::sym(self.intern("ok"));
+                        self.list(PAIR, &[ok, value])
+                    }
+                    Err(message) => {
+                        let kind = Word::sym(self.intern("io"));
+                        let message = self.heap.alloc_str(&message);
+                        let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, message]);
+                        self.list(PAIR, &[Word::sym(self.special.error), payload])
+                    }
+                };
+                self.list(PAIR, &[Word::int(ticket as i32).unwrap(), result])
+            }
+        })
+    }
+
     fn io_request(&self, request: Word) -> Option<Request> {
         let mut items = Vec::new();
         let mut p = request;
@@ -916,7 +1009,7 @@ impl Vm {
         match (name.as_str(), &items[1..]) {
             ("sleep", [ms]) => {
                 let ms = self.num_of(*ms)?;
-                (ms >= 0.0).then(|| Request::Sleep(std::time::Duration::from_secs_f64(ms / 1000.0)))
+                (ms >= 0.0).then(|| Request::Sleep(crate::io::duration_ms(ms)))
             }
             ("slurp", [path]) => Some(Request::Slurp(text(path)?)),
             ("spew", [path, data]) => {
@@ -1060,32 +1153,81 @@ impl Vm {
 
     /// Structural equality: pairs by content, strings and numbers by value,
     /// everything else by identity.
-    pub fn equal(&self, mut a: Word, mut b: Word) -> bool {
+    /// Lists are compared item by item along their length, in a loop. An
+    /// item that is itself a list is put aside and compared afterwards, so
+    /// that lists nested a million deep are compared without a million
+    /// calls on the stack of the machine this runs on. A flat list puts
+    /// nothing aside, and the first few put aside need no allocation.
+    pub fn equal(&self, a: Word, b: Word) -> bool {
+        // most comparisons are of two things that are not both lists
+        if a == b {
+            return true;
+        }
+        if !self.heap.is(a, PAIR) || !self.heap.is(b, PAIR) {
+            return self.same(a, b);
+        }
+        self.equal_lists(a, b)
+    }
+
+    fn equal_lists(&self, mut a: Word, mut b: Word) -> bool {
+        let mut near = [(Word::NIL, Word::NIL); 8];
+        let mut held = 0;
+        let mut far: Vec<(Word, Word)> = Vec::new();
         loop {
-            if a == b {
-                return true;
-            }
-            if !a.is_cell() || !b.is_cell() {
-                return false;
-            }
-            match (self.heap.kind(a), self.heap.kind(b)) {
-                (PAIR, PAIR) => {
-                    if !self.equal(self.heap.get(a, 0), self.heap.get(b, 0)) {
+            if a != b {
+                if !self.heap.is(a, PAIR) || !self.heap.is(b, PAIR) {
+                    if !self.same(a, b) {
                         return false;
+                    }
+                } else {
+                    let (first_a, first_b) = (self.heap.get(a, 0), self.heap.get(b, 0));
+                    if first_a != first_b {
+                        if self.heap.is(first_a, PAIR) && self.heap.is(first_b, PAIR) {
+                            if held < near.len() {
+                                near[held] = (first_a, first_b);
+                                held += 1;
+                            } else {
+                                far.push((first_a, first_b));
+                            }
+                        } else if !self.same(first_a, first_b) {
+                            return false;
+                        }
                     }
                     a = self.heap.get(a, 1);
                     b = self.heap.get(b, 1);
+                    continue;
                 }
-                (STR, STR) => return self.heap.str(a) == self.heap.str(b),
-                (FLOAT, FLOAT) => return self.heap.float(a) == self.heap.float(b),
-                // The same code over the same environment is the same
-                // function, in whichever cell: a local function is made
-                // anew each time one defined beside it names it.
-                (CLOSURE, CLOSURE) => {
-                    return self.heap.get(a, 0) == self.heap.get(b, 0) && self.heap.get(a, 1) == self.heap.get(b, 1);
-                }
-                _ => return false,
             }
+            // in any order: all of them must be equal
+            if let Some(pair) = far.pop() {
+                (a, b) = pair;
+            } else if held > 0 {
+                held -= 1;
+                (a, b) = near[held];
+            } else {
+                return true;
+            }
+        }
+    }
+
+    /// Whether two values that are not both pairs are equal.
+    fn same(&self, a: Word, b: Word) -> bool {
+        if a == b {
+            return true;
+        }
+        if !a.is_cell() || !b.is_cell() {
+            return false;
+        }
+        match (self.heap.kind(a), self.heap.kind(b)) {
+            (STR, STR) => self.heap.str(a) == self.heap.str(b),
+            (FLOAT, FLOAT) => self.heap.float(a) == self.heap.float(b),
+            // The same code over the same environment is the same
+            // function, in whichever cell: a local function is made
+            // anew each time one defined beside it names it.
+            (CLOSURE, CLOSURE) => {
+                self.heap.get(a, 0) == self.heap.get(b, 0) && self.heap.get(a, 1) == self.heap.get(b, 1)
+            }
+            _ => false,
         }
     }
 }

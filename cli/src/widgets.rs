@@ -211,7 +211,9 @@ pub(crate) fn constraint(vm: &mut Vm, item: Word) -> Step<Constraint> {
         (Some(n), _, _, _) => Constraint::Length(n.max(0.0) as u16),
         (_, Some("fill"), _, _) => Constraint::Fill(1),
         (_, _, Some("fill"), Some(n)) => Constraint::Fill(n),
-        (_, _, Some("percent"), Some(n)) => Constraint::Percentage(n),
+        // More than all of it is a mistake, and Ratatui's table asserts
+        // that it is not made: that ended the program.
+        (_, _, Some("percent"), Some(n)) if n <= 100 => Constraint::Percentage(n),
         (_, _, Some("min"), Some(n)) => Constraint::Min(n),
         (_, _, Some("max"), Some(n)) => Constraint::Max(n),
         _ => return Err(vm.fail("bad-size", item)),

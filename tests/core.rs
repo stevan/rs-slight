@@ -275,3 +275,83 @@ fn a_match_clause_body_is_in_tail_position() {
     };
     assert_eq!(run(200_000), run(1000));
 }
+
+#[test]
+fn values_in_evaluated_code_are_kept() {
+    // Data given to code/eval can hold a value with no written form. The
+    // code then refers to the value itself, and the collector does not
+    // look inside code: unless the machine holds the value it is freed,
+    // and the code is left pointing at whatever uses its cell next.
+    // A dictionary, quoted, with nothing else referring to it:
+    assert_eq!(
+        ok("(define d (dict/put (dict/put () 1 \"one\") 2 \"two\"))
+            (define g (code/eval (list 'lambda '() (list 'quote d))))
+            (define d ())
+            (list (type/of (g)) (dict/get (g) 1 ()) (dict/get (g) 2 ()))"),
+        "(dict \"one\" \"two\")"
+    );
+    // A function, where the name of one would be:
+    assert_eq!(
+        ok("(define g (code/eval (list 'lambda '() (list (lambda (x) (str/concat \"hello \" x)) \"world\"))))
+            (list (g) (g))"),
+        "(\"hello world\" \"hello world\")"
+    );
+    assert_eq!(ok("(code/eval (list (lambda (x) (* x 2)) 21))"), "42");
+}
+
+#[test]
+fn deeply_nested_data_is_read_written_and_compared() {
+    // Reading, writing, comparing and quoting a list each called
+    // themselves once for every list inside a list, on the stack of the
+    // machine this runs on. Nested deeply enough, that ran off its end and
+    // the program was killed: 50,000 deep in text, or a million built by a
+    // program.
+    assert_eq!(
+        ok("(define text (str/concat (str/repeat \"(\" 20000) (str/repeat \")\" 20000)))
+            (define a (code/parse text))
+            (define b (code/parse text))
+            (list (eq? a b)
+                  (eq? a (list b))
+                  (eq? (str/repr a) text)
+                  (eq? (code/eval (list :quote a)) a)
+                  (try (lambda () (code/parse (str/repeat \"(\" 20000))) cdr)
+                  (str/len (str/repr (code/parse (str/concat (str/repeat \"'\" 20000) \"x\")))))"),
+        "(#t #f #t #t (syntax \"unclosed '('\") 160001)"
+    );
+    // a list that ends in something other than (), inside lists
+    assert_eq!(ok("(list (list (cons 1 2) (cons (list 3) 4)) 5)"), "(((1 . 2) ((3) . 4)) 5)");
+    assert_eq!(ok("(eq? (list (list (cons 1 2)) 3) (list (list (cons 1 2)) 3))"), "#t");
+    assert_eq!(ok("(eq? (list (list (cons 1 2)) 3) (list (list (cons 1 9)) 3))"), "#f");
+    assert_eq!(ok("(eq? (list (list 1 (list 2 \"x\")) 3) (list (list 1 (list 2 \"y\")) 3))"), "#f");
+    assert_eq!(ok("(eq? (list 1 (list 2)) (list 1 (list 2) 3))"), "#f");
+}
+
+#[test]
+fn code_nested_too_deeply_is_refused() {
+    // Code inside code is resolved by calls inside calls, and a program
+    // can make code from data nested as deeply as it likes. There is a
+    // limit, and passing it is an error like any other mistake in code.
+    let nested = |open: &str, close: &str, depth: usize| {
+        format!(
+            "(try (lambda () (code/eval (code/parse (str/concat (str/repeat \"{open}\" {depth}) \"1\" (str/repeat \"{close}\" {depth}))))) cadr)"
+        )
+    };
+    assert_eq!(ok(&nested("(+ 1 ", ")", 40)), "41");
+    assert_eq!(ok(&nested("(+ 1 ", ")", 500)), "syntax");
+    assert_eq!(ok(&nested("((lambda () ", "))", 500)), "syntax");
+    assert_eq!(
+        ok("(try (lambda () (code/eval (code/parse (str/concat \"(match 1 (\" (str/repeat \"(\" 500) \"x\" (str/repeat \")\" 500) \" 2))\")))) cadr)"),
+        "syntax"
+    );
+    // and the machine is none the worse for it
+    assert_eq!(ok(&format!("{} (+ 1 2)", nested("(+ 1 ", ")", 500))), "3");
+}
+
+#[test]
+fn a_string_too_long_to_hold_is_refused() {
+    // Asked for before it was built, this used to end the program.
+    assert_eq!(ok("(try (lambda () (str/repeat \"aaaaaaaaaa\" 1000000000)) cdr)"), "(too-long 1000000000)");
+    assert_eq!(ok("(try (lambda () (str/pad-end \"x\" 1073741823 \"\u{1F600}\")) cadr)"), "too-long");
+    assert_eq!(ok("(list (str/repeat \"ab\" 3) (str/pad-start \"x\" 5 \"ab\") (str/repeat \"\" 1000000000))"), "(\"ababab\" \"ababx\" \"\")");
+}
+

@@ -184,7 +184,7 @@ The loop's state is its arguments:
 (proc/loop s procs next main io)
 
   s       the scheduler value
-  procs   dict: pid → (proc/parent joiners zombies ticket detached)
+  procs   dict: pid → (proc/parent joiners zombies waiting detached)
   next    the next pid to hand out
   main    () until process 1 finishes, then its result
   io      dict: ticket → (pid . k)
@@ -201,11 +201,49 @@ values, and the dictionaries share structure with their predecessors.
 | `proc/detach` | mark a running child of the caller detached, or drop a finished one from the caller's zombies |
 | `proc/exit` | the process finished; pass on its result (below) |
 | `(error ...)` | the process failed; report it if nobody is joining, then as for exit |
-| `proc/join` | add to the target's joiners; or collect a held result; or raise `no-process` |
-| `proc/kill` | cancel any I/O ticket, then as for exit with `(error killed pid)`; if the killer is the parent, the child is detached first, so nothing is held |
+| `proc/join` | add to the target's joiners, and note in the joiner's record whom it is joining; or collect a held result; or raise `no-process` |
+| `proc/kill` | cancel any I/O ticket, take it out of the joiners of whatever it was joining, then as for exit with `(error killed pid)`; if the killer is the parent, the child is detached first, so nothing is held |
 | `proc/io` | submit the request, park the process against its ticket |
 | `proc/parent` | resume with the parent's pid |
-| anything else | perform it again outside `proc/run`, and resume with the answer |
+| one of the above, put together wrongly | the process ends with `(error bad-effect effect)` |
+| anything else | if any handler is installed outside `proc/run`, perform it again there and resume with the answer; if none is, the process ends with `(error unhandled effect)` |
+
+**A process's mistake is its own.** The loop is ordinary Slight code
+running outside every process, so an error raised in it ends `proc/run`
+and every process with it. Nothing a process can put in an effect may do
+that. There are three kinds of mistake, and each stays with the process
+that made it:
+
+- *A pid that is not one*, given to `proc/join`, `proc/kill` or
+  `proc/detach`. The process table is a dictionary, and a string or a
+  fraction is not a key: looking one up raised `not-a-key` in the loop.
+  Now the loop checks first (`sched/pid?`) and answers with an error
+  value, `(error (error not-a-pid value))`, which the function that
+  performed the effect raises where it was called, as `proc/join` always
+  has with a failed process's error. A `try` around the call catches it.
+  Joining oneself gets `join-self` the same way; it used to wait for ever.
+- *An effect of the scheduler's own, with the wrong shape*, such as
+  `(proc/spawn)` with no function. It fits no clause, and used to be taken
+  for somebody else's effect and passed outward. The Rust half had the
+  same fault in a worse form: it took the items of `(proc/send)` without
+  looking, and read off the end of the heap.
+- *An effect nobody knows.* Passing it outward is right when a handler is
+  there to receive it. When none is, performing it would end the program,
+  so the loop asks first (`ctl/handled?`).
+
+In the last two the process ends with the error, as it would for one it
+raised itself: reported if nobody is joining it, raised in whoever is.
+
+**A killed joiner is forgotten.** A process waiting in `proc/join` is in
+its target's list of joiners as `(pid . continuation)`. If it was killed
+while it waited, the entry used to stay until the target ended, and with
+it the dead process's whole continuation: a long-lived server that
+clients join and are killed waiting for held every one of them. The
+joiner's record now says whom it is joining, in the field that holds an
+I/O ticket when it waits for that instead (a process waits for one thing
+at a time), and `proc/kill` takes it out of that list. The list is
+searched to do it, so killing many joiners of one process costs by their
+number each time.
 
 **Passing on a result** (`proc/reap`): if anyone is joining, they are all
 woken with it. Otherwise, if the parent is alive, it is recorded among the
@@ -359,12 +397,13 @@ records the ticket in `timers`. The ticket is the timer a program holds,
 and `proc/cancel` removes the entry and cancels the ticket.
 
 **Firing.** The Slight loop still does the polling, since that is where
-the machine waits. But `io/poll` asks the schedulers about each sleep
-that ends, and if it was a timer's, the message is delivered there and
-then and `io/poll` gives `#true`, which the loop takes to mean "go
-round again". It asks every scheduler, not only the one whose loop is
-polling, so a timer that ends while an inner `proc/run` is waiting still
-sends.
+the machine waits. But `sched/poll` asks about each sleep that ends, and
+if it was a timer's, the message is delivered there and then and
+`sched/poll` gives `#true`, which the loop takes to mean "go round
+again". A timer's sleep belongs to its scheduler like any other ticket
+(see I/O, below): one that ends while an inner `proc/run` is waiting is
+kept, and sends when the outer loop next polls, which is the first moment
+anything of the outer scheduler's could run.
 
 **A timer belongs to whoever will read its message**, not to whoever set
 it: `timed` is keyed by that process, and `sched/kill` cancels what it
@@ -393,13 +432,29 @@ records `ticket → (pid . k)` in `io` and the ticket in the process's
 record. The process is now parked: it is in neither the run queue nor a
 mailbox.
 
-When `io/poll` returns that ticket, `proc/deliver` wakes the process with
-the result. If the process was killed meanwhile, the ticket had already
-been cancelled and removed.
+When `sched/poll` returns that ticket, `proc/deliver` wakes the process
+with the result. If the process was killed meanwhile, the ticket had
+already been cancelled and removed.
 
 The loop polls at two moments: without waiting, whenever `sched/run`
 returns `poll`; and with no time limit, when the run queue is empty. The
 second is the only time the program is idle.
+
+**Every ticket has an owner.** There is one completion queue and there
+can be more than one loop polling it, because a process may call
+`proc/run`. The loop submits with `(sched/submit s request)` and polls
+with `(sched/poll s ms)`, and the queue records which scheduler each
+ticket is for. A loop is given only its own. What finishes for another is
+set aside until that one polls, and a wait with no time limit ends when
+nothing of the caller's own is outstanding. When a scheduler is freed,
+whatever it still had outstanding is cancelled.
+
+Before this the inner loop was handed whatever finished. A ticket it had
+not submitted was not in its `io` dictionary, so it was dropped, and the
+outer process waiting for it waited for ever: `(error deadlock ...)` at
+best. In the browser the ticket was the next key press. `io/submit` and
+`io/poll` remain for code with no scheduler; their tickets are nobody's,
+and `io/poll` gives only those.
 
 ## Smaller decisions
 
@@ -416,8 +471,9 @@ a joiner's, are left to the collector.
 
 **A scheduler is a value, not a global.** Each `proc/run` makes its own, and the
 handler installed on a process is that particular scheduler. A process can
-call `proc/run` itself, and the outer scheduler can interleave two such inner
-ones without their queues or pids mixing.
+call `proc/run` itself, and the inner scheduler's queue, pids and I/O are
+its own. To the outer scheduler the whole inner run is one long step of
+that process: nothing else of the outer one runs until it returns.
 
 **Scheduling order.** `proc/send` and `proc/recv` put the calling process at the back
 of the queue even when it could continue, so processes that communicate
@@ -473,8 +529,16 @@ What was given up:
   program waits for such a timer to end.
 - **No links.** A process can be told of another's end with a monitor,
   but nothing ends one process because another did.
-- **An inner scheduler waiting for I/O blocks the outer one.** Its loop
-  waits in `io/poll`, which stops the whole machine.
+- **An inner scheduler blocks the outer one**, while it runs and while it
+  waits for I/O: its loop waits in `sched/poll`, which stops the whole
+  machine. What the outer one was waiting for is kept for it, not lost.
+- **An unknown effect is contained only when nothing is outside.** With a
+  handler around `proc/run`, such as a `try`, the loop cannot tell whether
+  that handler knows the effect, and passes it on. If it does not, the
+  effect reaches the top and ends the program, as it would from anywhere.
+- **A scheduler whose loop is killed is not freed** until the top-level
+  form ends: a process that called `proc/run` and was killed during it
+  leaves that inner scheduler, and what it was waiting for, behind.
 - **A `try` between a process and the scheduler adds a hop** to every
   `proc/send` and `proc/recv` made inside it, because it must pass them outward by
   hand.

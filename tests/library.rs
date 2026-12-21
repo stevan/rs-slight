@@ -36,6 +36,24 @@ fn run_file(name: &str, stress: bool) -> String {
     output
 }
 
+/// What a heap came to: its size, and the most cells a collection found
+/// live.
+fn cells(vm: &Vm) -> (usize, usize) {
+    (vm.heap.capacity(), vm.heap.peak_live)
+}
+
+/// Requires that a program run for longer, in a machine of its own, left a
+/// heap no larger and with no more live in it. A long run is
+/// compared with a short one, and not with a number of cells, because the
+/// libraries' own data and the size the heap starts at both move that
+/// number. The allowance is for where the collections happen to fall, and
+/// for a step that needs more than is free and adds a few hundred cells,
+/// once.
+fn assert_bounded(what: &str, short: (usize, usize), long: (usize, usize)) {
+    assert!(long.0 <= short.0 + 512, "{what}: the heap grew from {} cells to {} with more work", short.0, long.0);
+    assert!(long.1 <= short.1 + 128, "{what}: live cells grew from {} to {} with more work", short.1, long.1);
+}
+
 fn check(name: &str, stress: bool) {
     let normal = run_file(name, false);
     assert!(normal.lines().filter(|l| l.starts_with("ok ")).count() > 5);
@@ -104,15 +122,18 @@ fn processes_survive_the_collector() {
 fn finished_processes_leave_nothing_behind() {
     // 20,000 children spawned and joined in turn: the heap must not grow
     // with the number of processes that have ever existed.
-    let mut vm = Vm::with_prelude();
-    let v = vm
-        .eval_str(
-            "(defun churn (n acc) (if (== n 0) acc (churn (dec n) (+ acc (proc/join (fork 1))))))
-             (proc/run (lambda () (churn 20000 0)))",
-        )
-        .unwrap();
-    assert_eq!(vm.show(v), "20000");
-    assert!(vm.heap.capacity() < 8192, "heap grew to {} cells", vm.heap.capacity());
+    let run = |n: u32| {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(defun churn (n acc) (if (== n 0) acc (churn (dec n) (+ acc (proc/join (fork 1))))))
+                 (proc/run (lambda () (churn {n} 0)))"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), n.to_string());
+        cells(&vm)
+    };
+    assert_bounded("children joined", run(2000), run(20000));
 }
 
 #[test]
@@ -120,25 +141,28 @@ fn addresses_nobody_holds_are_closed() {
     // 20,000 asks, each with an address of its own. The collector closes an
     // address once nothing refers to it, and its slot is given out again:
     // an address made afterwards must be in a low slot, and the heap small.
-    let mut vm = Vm::with_prelude();
-    let v = vm
-        .eval_str(
-            "(defun server (n) (let m (proc/recv)) (proc/reply (car m) n) (server (inc n)))
-             (defun churn (s n) (when (> n 0) (proc/ask s ()) (churn s (dec n))))
-             (proc/run (lambda ()
-                 (let s (proc/detach (fork (server 0))))
-                 (churn s 20000)
-                 (list (proc/ask s ()) (str/repr (proc/address)))))",
-        )
-        .unwrap();
-    let shown = vm.show(v);
-    let slot: u32 = shown
-        .strip_prefix("(20000 \"#<address ")
-        .and_then(|rest| rest.strip_suffix(">\")"))
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("unexpected result {shown}"));
-    assert!(slot < 4096, "address slots are not reused: {slot}");
-    assert!(vm.heap.capacity() < 8192, "heap grew to {} cells", vm.heap.capacity());
+    let run = |n: u32| {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(defun server (n) (let m (proc/recv)) (proc/reply (car m) n) (server (inc n)))
+                 (defun churn (s n) (when (> n 0) (proc/ask s ()) (churn s (dec n))))
+                 (proc/run (lambda ()
+                     (let s (proc/detach (fork (server 0))))
+                     (churn s {n})
+                     (list (proc/ask s ()) (str/repr (proc/address)))))"
+            ))
+            .unwrap();
+        let shown = vm.show(v);
+        let slot: u32 = shown
+            .strip_prefix(&format!("({n} \"#<address "))
+            .and_then(|rest| rest.strip_suffix(">\")"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("unexpected result {shown}"));
+        assert!(slot < 4096, "address slots are not reused: {slot}");
+        cells(&vm)
+    };
+    assert_bounded("asks", run(2000), run(20000));
 }
 
 #[test]
@@ -177,21 +201,24 @@ fn joining_several_leaves_nothing_behind() {
     // and detached, since one that had already finished cannot be killed
     // and its result would be held.
     for join in ["(proc/join-all kids)", "(proc/join-any kids)", "(proc/join-race kids)"] {
-        let mut vm = Vm::with_prelude();
-        let v = vm
-            .eval_str(&format!(
-                "(defun churn (n)
-                     (when (> n 0)
-                         (let kids (list (fork (list n n n n)) (fork n) (fork (proc/yield) n) (fork n)))
-                         {join}
-                         (map proc/kill kids)
-                         (map proc/detach kids)
-                         (churn (dec n))))
-                 (proc/run (lambda () (churn 5000) :done))"
-            ))
-            .unwrap();
-        assert_eq!(vm.show(v), "done");
-        assert!(vm.heap.capacity() < 8192, "{join}: heap grew to {} cells", vm.heap.capacity());
+        let run = |n: u32| {
+            let mut vm = Vm::with_prelude();
+            let v = vm
+                .eval_str(&format!(
+                    "(defun churn (n)
+                         (when (> n 0)
+                             (let kids (list (fork (list n n n n)) (fork n) (fork (proc/yield) n) (fork n)))
+                             {join}
+                             (map proc/kill kids)
+                             (map proc/detach kids)
+                             (churn (dec n))))
+                     (proc/run (lambda () (churn {n}) :done))"
+                ))
+                .unwrap();
+            assert_eq!(vm.show(v), "done");
+            cells(&vm)
+        };
+        assert_bounded(join, run(500), run(5000));
     }
 }
 
@@ -200,24 +227,27 @@ fn a_recv_loop_runs_in_constant_space() {
     // 20,000 messages through a process that loops in (recv ...), every
     // other one fitting nothing and dropped. The loop that takes the next
     // message after a drop, and the tail call in each clause, must not grow.
-    let capture = Capture::default();
-    let mut vm = Vm::with_prelude();
-    vm.out = Box::new(capture.clone());
-    let v = vm
-        .eval_str(
-            "(defun tally (n) (recv ((:add amount) (tally (+ n amount))) (:stop n)))
-             (defun feed (t n) (when (> n 0) (proc/send t '(add 1)) (proc/send t :noise) (feed t (dec n))))
-             (proc/run (lambda ()
-                 (let t (fork (tally 0)))
-                 (feed t 10000)
-                 (proc/send t :stop)
-                 (proc/join t)))",
-        )
-        .unwrap();
-    assert_eq!(vm.show(v), "10000");
-    assert!(vm.heap.capacity() < 8192, "heap grew to {} cells", vm.heap.capacity());
-    let output = String::from_utf8(capture.0.borrow().clone()).unwrap();
-    assert_eq!(output.lines().filter(|line| line.contains("dropped a message nothing fits: noise")).count(), 10000);
+    let run = |n: usize| {
+        let capture = Capture::default();
+        let mut vm = Vm::with_prelude();
+        vm.out = Box::new(capture.clone());
+        let v = vm
+            .eval_str(&format!(
+                "(defun tally (n) (recv ((:add amount) (tally (+ n amount))) (:stop n)))
+                 (defun feed (t n) (when (> n 0) (proc/send t '(add 1)) (proc/send t :noise) (feed t (dec n))))
+                 (proc/run (lambda ()
+                     (let t (fork (tally 0)))
+                     (feed t {n})
+                     (proc/send t :stop)
+                     (proc/join t)))"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), n.to_string());
+        let output = String::from_utf8(capture.0.borrow().clone()).unwrap();
+        assert_eq!(output.lines().filter(|line| line.contains("dropped a message nothing fits: noise")).count(), n);
+        cells(&vm)
+    };
+    assert_bounded("messages", run(1000), run(10000));
 }
 
 #[test]
@@ -226,15 +256,18 @@ fn children_nobody_joins_leave_nothing_behind() {
     // detached, and so is one given to proc/detach; neither result may be
     // kept by the parent, which lives throughout.
     for spawn in ["(fork (list n n n n)) (proc/yield)", "(let p (proc/detach (fork (list n n n n)))) (proc/yield)"] {
-        let mut vm = Vm::with_prelude();
-        let v = vm
-            .eval_str(&format!(
-                "(defun churn (n) (when (> n 0) {spawn} (churn (dec n))))
-                 (proc/run (lambda () (churn 20000) :done))"
-            ))
-            .unwrap();
-        assert_eq!(vm.show(v), "done");
-        assert!(vm.heap.capacity() < 8192, "{spawn}: heap grew to {} cells", vm.heap.capacity());
+        let run = |n: u32| {
+            let mut vm = Vm::with_prelude();
+            let v = vm
+                .eval_str(&format!(
+                    "(defun churn (n) (when (> n 0) {spawn} (churn (dec n))))
+                     (proc/run (lambda () (churn {n}) :done))"
+                ))
+                .unwrap();
+            assert_eq!(vm.show(v), "done");
+            cells(&vm)
+        };
+        assert_bounded(spawn, run(2000), run(20000));
     }
 }
 
@@ -283,13 +316,104 @@ fn strings_survive_compaction() {
 fn children_killed_by_their_parent_leave_nothing_behind() {
     // 20,000 children, each killed by its parent while it waits. The
     // parent keeps no (error killed pid) for any of them.
-    let mut vm = Vm::with_prelude();
-    let v = vm
-        .eval_str(
-            "(defun churn (n) (when (> n 0) (let p (fork (proc/recv))) (proc/yield) (proc/kill p) (churn (dec n))))
-             (proc/run (lambda () (churn 20000) :done))",
-        )
-        .unwrap();
-    assert_eq!(vm.show(v), "done");
-    assert!(vm.heap.capacity() < 8192, "heap grew to {} cells", vm.heap.capacity());
+    let run = |n: u32| {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(defun churn (n) (when (> n 0) (let p (fork (proc/recv))) (proc/yield) (proc/kill p) (churn (dec n))))
+                 (proc/run (lambda () (churn {n}) :done))"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), "done");
+        cells(&vm)
+    };
+    assert_bounded("children killed", run(2000), run(20000));
+}
+
+#[test]
+fn killed_joiners_leave_nothing_behind() {
+    // Children that wait to join a long-lived process and are killed
+    // waiting. Each used to stay in that process's list of joiners, with
+    // the whole of its continuation, for as long as the process lived.
+    let run = |n: u32| {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(defun churn (server n)
+                     (when (> n 0)
+                         (let joiner (fork (proc/join server)))
+                         (proc/yield)
+                         (proc/kill joiner)
+                         (churn server (dec n))))
+                 (proc/run (lambda ()
+                     (let server (fork (proc/recv)))
+                     (churn server {n})
+                     (proc/kill server)
+                     :done))"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), "done");
+        cells(&vm)
+    };
+    assert_bounded("joiners killed", run(500), run(5000));
+}
+
+#[test]
+fn uneven_allocation_leaves_nothing_behind() {
+    // What is live never changes: one dictionary of 60 keys. Each turn
+    // makes a little garbage, a different amount each time, and then one
+    // step, (dict/keys d), that needs 60 cells at once: more than the
+    // machine keeps in hand. When the free list ran out in that step the
+    // heap used to grow by half, with no collection to follow, and it did
+    // so again whenever a collection happened to fall badly: 71,442 cells
+    // after 16,000 turns, with 306 live. An even loop never showed it,
+    // because its collections always fall in the same place. How far it
+    // had grown went up and down with the number of turns, so each length
+    // is compared with a machine that builds the dictionary and does no
+    // turns, not with a shorter run.
+    let run = |n: u32| {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(defun build (i d) (if (== i 60) d (build (+ i 1) (dict/put d i i))))
+                 (define d (build 0 ()))
+                 (defun junk (k acc) (if (== k 0) acc (junk (- k 1) (cons k acc))))
+                 (defun turn (n acc)
+                     (if (== n 0) acc
+                         (do (junk (% (* n n) 23) ())
+                             (turn (- n 1) (car (dict/keys d))))))
+                 (turn {n} 0)"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), "0");
+        cells(&vm)
+    };
+    // The size of the heap is compared with the idle machine's, and what
+    // is live with the shortest run's: the idle machine never collects.
+    let (idle, short) = (run(0).0, run(1000));
+    assert_bounded("1000 uneven turns", (idle, short.1), short);
+    for turns in [4000, 16000] {
+        assert_bounded(&format!("{turns} uneven turns"), (idle, short.1), run(turns));
+    }
+}
+
+#[test]
+fn a_large_step_grows_the_heap_once() {
+    // One step that needs 3,000 cells: splitting a text into its words. The
+    // heap has to grow to let the first one finish. After that the machine
+    // keeps that much in hand, so the same step never grows it again.
+    let run = |n: u32| {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(define text (str/repeat \"word \" 3000))
+                 (defun turn (n acc) (if (== n 0) acc (turn (- n 1) (list/length (str/split text \" \")))))
+                 (turn {n} 0)"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), "3001");
+        assert!(vm.reserve >= 3000, "the reserve is {} cells", vm.reserve);
+        cells(&vm)
+    };
+    assert_bounded("large steps", run(4), run(40));
 }

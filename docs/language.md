@@ -599,6 +599,8 @@ Strings are indexed by character, starting at 0.
   `~` joins exactly two strings.
 - `str/repr` gives the text a value would be written as, quotes included.
 - Also: `lc str/repeat str/last-index-of str/ends-with str/pad-end hex`.
+- A string too long to hold, asked of `str/repeat` or the padding
+  functions, is `(error too-long n)`.
 - `(str/split-at s i)` gives the two halves. `(str/splice-at s i text)`
   inserts text at `i`; with `()` in place of the text it deletes the
   character before `i`.
@@ -824,12 +826,29 @@ How processes behave:
 - **`proc/run` ends when nothing can run.** Processes still waiting in `proc/recv`
   are discarded if process 1 has finished. If process 1 is itself stuck,
   `proc/run` raises `(error deadlock pids)`.
+- **A mistake ends the process that made it, and no other.** Something
+  that is not a pid, given to `proc/join`, `proc/kill` or `proc/detach`,
+  is `(error not-a-pid value)` where it was given, and a `try` there
+  catches it. So is joining oneself, `(error join-self pid)`. A process
+  that performs an effect nothing handles ends with
+  `(error unhandled effect)`, unless a handler is installed around
+  `proc/run`: then the effect is passed out to it.
+- **A process may call `proc/run`.** The inner run has its own processes,
+  pids and timers, and while it runs nothing else of the outer one does.
 
 ```lisp
 (proc/run (lambda ()
     (let child (fork (car 5)))
     (try (lambda () (proc/join child)) (lambda (e) (list :child-failed (cadr e))))))
 ; => (child-failed not-a-pair)
+```
+
+```lisp
+(proc/run (lambda ()
+    (let odd (fork (perform (list :no-such-effect))))
+    (list (try (lambda () (proc/join "nobody")) cdr)
+          (try (lambda () (proc/join odd)) cdr))))
+; => ((not-a-pid "nobody") (unhandled (no-such-effect)))
 ```
 
 ```lisp
@@ -1098,7 +1117,7 @@ Inside `proc/run`, these wait without stopping other processes:
 
 | Call | Meaning |
 |---|---|
-| `(io/sleep ms)` | wait |
+| `(io/sleep ms)` | wait; any number that is not negative, and `(/ 1 0)` is for ever |
 | `(io/slurp path)` | the contents of a file, as a string |
 | `(io/spew path data)` | write a string, or a list one item per line |
 | `(io/read-line)` | a line from standard input, or `()` at the end |
@@ -1291,9 +1310,29 @@ way, and also remembers the string as the source of whatever it defines,
 filed under `name`. A tool that lets someone type a definition uses it, so
 that `sys/source` and the browser can show the definition afterwards.
 
+Data may be nested as deeply as a program cares to build it, and is read,
+written and compared all the same. Code may not: forms more than 400 deep
+are `(error syntax ...)`.
+
+```lisp
+(define deep (code/parse (str/concat (str/repeat "(" 5000) (str/repeat ")" 5000))))
+(str/len (str/repr deep))                 ; => 10000
+(try (lambda () (code/eval deep)) cadr)   ; => syntax
+```
+
+Data made by a program can hold what text cannot: a function itself, where
+its name would be, or a dictionary.
+
+```lisp
+(code/eval (list (lambda (x) (* x 2)) 21))     ; => 42
+(define table (dict/put () :answer 42))
+(define lookup (code/eval (list :lambda '(key) (list :dict/get (list :quote table) :key 0))))
+(lookup :answer)                          ; => 42
+```
+
 Redefining a function with `code/eval` while a program runs changes what later
-calls do. Code made by `code/eval` is never reclaimed, so do not evaluate fresh
-text in an endless loop.
+calls do. Code made by `code/eval` is never reclaimed, and neither is a value
+it holds like these, so do not evaluate fresh text in an endless loop.
 
 `(code/gensym)` gives a symbol that is different from every other.
 
@@ -1414,6 +1453,7 @@ functions below, which any program can use.
 | `(sys/value name)` | the value of a global |
 | `(sys/source name)` | `(file line text)` of its definition, or `()` |
 | `(sys/source-text name)` | the definition with the comment above it, as written |
+| `(sys/source-file name)` | the path of the file on disk its definition was read from, or `()`: a built-in library and text given to `code/load` are not files |
 | `(sys/doc name)` | its documentation, or `()` |
 | `(sys/alias name)` | what it is an alias of, or `()` |
 | `(sys/private? name)` | whether it was defined as private |
@@ -1433,12 +1473,13 @@ functions below, which any program can use.
 `(str/to-sym "name")` makes a symbol from a string, and `(concat :name)`
 the reverse.
 
-Two more are what the browser's editor is made of:
+Three more are what the browser's editor is made of:
 
 | Call | |
 |---|---|
 | `(sys/edit-source name text)` | put new text in place of a definition and its comment, in the remembered text of its file. Gives `(file contents)`. Evaluates nothing and writes nothing |
 | `(code/reload name)` | evaluate a definition again from its remembered text |
+| `(sys/undo-edit name)` | put back what the last `sys/edit-source` changed, if it was this definition. Gives `#true`, or `#false` if there was nothing to put back |
 
 ```lisp
 ;; (half n) is n over two.
@@ -1454,6 +1495,24 @@ Two more are what the browser's editor is made of:
 
 `quarter` was not touched; it calls `half` through the global table, so it
 found the new one.
+
+The text given to `sys/edit-source` must be one definition of the same
+name. Anything after it but a comment is refused, because only the first
+form would ever be evaluated. So is a definition that shares its top-level
+form with another, as both do in `(do (define a 1) (define b 2))`: its
+text is the whole form.
+
+New text can read perfectly well and still fail when `code/reload`
+evaluates it. The old definition is then still the one running, and
+`sys/undo-edit` makes its text the remembered one again.
+
+```lisp
+(define rate 2)
+(sys/edit-source :rate "(define rate (car 5))")
+(try (lambda () (code/reload :rate)) cadr)     ; => not-a-pair
+(sys/undo-edit :rate)                          ; => #t
+(list rate (sys/source-text :rate))            ; => (2 "(define rate 2)")
+```
 
 ## When something goes wrong
 

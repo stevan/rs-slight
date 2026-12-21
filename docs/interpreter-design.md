@@ -174,6 +174,15 @@ it. Permanent cells come from blocks appended to the heap, so code gets
 ever-increasing indices in the order it is produced. The debug tables rely
 on that.
 
+Quoted data and literals are copied into permanent cells with the code.
+One kind of value cannot be: a dictionary, a function, a continuation or
+an address that a program put into data and gave to `code/eval`. The code
+refers to the value itself, in the ordinary heap, where the collector
+would never find the reference. So the machine keeps a set of such cells
+and marks from it at every collection. They are kept for as long as the
+code is, which is for good. Before this the value was freed and the code
+went on pointing at its cell, which soon held something else.
+
 ## Layer 4: the machine
 
 Four registers:
@@ -333,11 +342,37 @@ reclaimed by a conventional collector, with one rule that keeps it simple:
 
 > The collector runs only between machine steps.
 
-At that moment every live reference is in a register, the global table or
-the scheduler. A step that is building something never has to protect it
+At that moment every live reference is in a register, the global table,
+the scheduler, or the set of values that code refers to (below). A step that is building something never has to protect it
 from the collector, which removes the most common source of bugs in a
 hand-written collector. Allocation never collects; if the free list runs
 out mid-step, the heap grows.
+
+That rule has a cost which has to be paid for somewhere. The machine
+starts each step with a reserve of free cells, 32 to begin with, and
+collects first if it has fewer. A step that needs more than is free when
+it starts (`dict/keys` of a large dictionary, `str/split` of a long text,
+`code/parse`) runs the free list out, and the heap grows to let it
+finish. Cells once added are never given back, so this must not be able
+to happen over and over. Three things see to that:
+
+- The heap grows by what the step turns out to need, not by a share of
+  its own size: 256 cells, then as many again as it has already added.
+  A step that needs n more cells adds fewer than 2n + 256.
+- The next step begins with a collection, since most of what the heap
+  held was probably dead.
+- The reserve is raised to what was free when the step began plus what
+  was added, which is at least what the step needed. A step of that size
+  never runs the free list out again.
+
+So the heap is bounded by what is live and a few times the largest single
+step the program has taken, however long it runs. It used to grow by half
+its size whenever the free list ran out, with no collection to follow.
+Whether a collection or that growth came first depended on where in the
+program's rhythm the free list happened to empty, and a program with a
+few hundred live cells and uneven allocation reached hundreds of
+megabytes. A loop that allocates the same amount every time round never
+showed it, because for such a loop the answer is always the same.
 
 A collection is: mark from the roots, slide live text to the front of the
 arena, sweep. Marking follows the second word of each cell in a loop and
@@ -348,9 +383,17 @@ The sweep steps over code. Permanent cells are allocated in blocks of
 256, and the heap keeps where each block starts, so a collection costs by
 the cells that can be collected and not by how much has been loaded.
 
-The heap grows when a collection leaves less than a quarter of it free. A
-burst of string allocation triggers a collection even when cells are
-plentiful.
+The heap grows by half when a collection leaves less than a quarter of it
+free, or less than twice the reserve. That leaves it between half and
+three quarters full, and where in that range a program settles decides
+how much collecting it does: the fuller, the more. A burst of string
+allocation triggers a collection even when cells are plentiful.
+
+The heap starts at 6,144 cells (54 KB). The collector's work at each run
+is what is live plus the size of the heap, and the libraries' own
+closures are a few hundred live cells, so a much smaller start means
+many more runs for a program that allocates at all: `fib` was 5% slower
+starting from 1,024.
 
 `--gc-stress` collects before every step. The tests run their programs
 both ways and require the same answer.
@@ -478,8 +521,21 @@ Figures from a release build on x86-64 Linux:
 - **Stop-the-world, non-generational collection.** Short to write and easy
   to trust. Every collection re-marks everything live, so a program with a
   great deal of long-lived data pays for it repeatedly.
+- **The resolver calls itself.** A program's own recursion is frames on
+  the heap, and so is the collector's marking, but the Rust code around
+  the machine runs on the stack of whatever thread it is given. Anything
+  there that called itself once for each list inside a list could be run
+  off the end of that stack by data nested deeply enough, which a program
+  can build in a loop, or read from text: the reader, the printer,
+  equality and the copying of quoted data all did, and ended the program.
+  Each is now a loop with a list of what remains to be done. The resolver
+  itself is too large to turn inside out, and has a limit instead: code
+  nested more than 400 forms deep (64 in a debug build, where every call
+  takes ten times the room) is refused as a syntax error. Data has no
+  limit.
 - **Permanent code.** The collector skips it entirely, but anything made by
-  `code/eval`, `code/load` or `code/reload` is never reclaimed. Each edit
+  `code/eval`, `code/load` or `code/reload` is never reclaimed, and neither
+  is a dictionary or function that data given to `code/eval` held. Each edit
   accepted in the browser leaves the old definition's code behind.
 
 ## Reading order

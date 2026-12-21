@@ -13,12 +13,20 @@
 //!                oldest, or waits for one. Unread events are kept, so a
 //!                cancelled request never loses a key.
 //!
+//! Every ticket has an owner: the scheduler whose loop asked for it, or
+//! nobody (0), for code that calls io/submit itself. `poll` gives an owner
+//! only its own. More than one loop can be polling this queue, because a
+//! process may call proc/run: what finishes for another is set aside until
+//! that one polls, and a wait ends when nothing of the caller's own is
+//! outstanding. Before this the inner loop was handed the outer one's
+//! results, did not know them, and dropped them.
+//!
 //! Workers deal only in plain Rust data. Results are turned into heap
 //! values by the interpreter thread when it polls, so the heap needs no
 //! locking.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -47,6 +55,22 @@ pub enum Done {
     List(Vec<Done>),
     /// End of input.
     Nothing,
+}
+
+/// The longest wait there is: about 136 years. A longer one, or an
+/// endless one, is this long.
+const LONGEST: Duration = Duration::from_secs(u32::MAX as u64);
+
+/// A length of time from a number of milliseconds, whatever the number.
+/// `Duration::from_secs_f64` panics on infinity, and on anything too large
+/// for it; adding a huge one to the time now panics as well. None of that
+/// is for a program's argument to decide. Not a number, or less than
+/// nothing, is no time at all.
+pub fn duration_ms(ms: f64) -> Duration {
+    if ms.is_nan() || ms <= 0.0 {
+        return Duration::ZERO;
+    }
+    Duration::try_from_secs_f64(ms / 1000.0).map_or(LONGEST, |length| length.min(LONGEST))
 }
 
 type Completion = (u32, Result<Done, String>);
@@ -80,6 +104,12 @@ pub struct Io {
     next: u32,
     /// Tickets submitted and neither finished nor cancelled.
     live: HashSet<u32>,
+    /// Whose each ticket is, from when it is submitted until its result is
+    /// handed over or it is cancelled; and how many each owner has.
+    owner: HashMap<u32, u32>,
+    owned: HashMap<u32, usize>,
+    /// Finished, and waiting for their owner to poll.
+    parked: VecDeque<Completion>,
     timers: BinaryHeap<Reverse<(Instant, u32)>>,
     done_tx: Sender<Message>,
     done_rx: Receiver<Message>,
@@ -105,6 +135,9 @@ impl Io {
         Io {
             next: 0,
             live: HashSet::new(),
+            owner: HashMap::new(),
+            owned: HashMap::new(),
+            parked: VecDeque::new(),
             timers: BinaryHeap::new(),
             done_tx,
             done_rx,
@@ -118,8 +151,42 @@ impl Io {
         }
     }
 
+    /// How many operations have been asked for and not yet handed over.
     pub fn pending(&self) -> usize {
-        self.live.len()
+        self.owner.len()
+    }
+    /// The same, for one owner.
+    pub fn pending_for(&self, owner: u32) -> usize {
+        self.owned.get(&owner).copied().unwrap_or(0)
+    }
+
+    /// The ticket is no longer anybody's: handed over, or cancelled.
+    fn disown(&mut self, ticket: u32) {
+        if let Some(owner) = self.owner.remove(&ticket) {
+            match self.owned.get_mut(&owner) {
+                Some(count) if *count > 1 => *count -= 1,
+                _ => {
+                    self.owned.remove(&owner);
+                }
+            }
+        }
+    }
+
+    /// Cancel everything an owner has outstanding: its scheduler has gone,
+    /// and nothing will ever poll for it.
+    pub fn forget(&mut self, owner: u32) {
+        let tickets: Vec<u32> = self.owner.iter().filter(|(_, o)| **o == owner).map(|(t, _)| *t).collect();
+        for ticket in tickets {
+            self.cancel(ticket);
+        }
+    }
+
+    /// The same for every owner but nobody.
+    pub fn forget_owned(&mut self) {
+        let tickets: Vec<u32> = self.owner.iter().filter(|(_, o)| **o != 0).map(|(t, _)| *t).collect();
+        for ticket in tickets {
+            self.cancel(ticket);
+        }
     }
 
     /// A flag a host thread may set to stop the program: the machine ends
@@ -146,17 +213,28 @@ impl Io {
         self.streams.iter().position(|s| s.name == name)
     }
 
+    /// Start an operation for nobody in particular.
     pub fn submit(&mut self, request: Request) -> u32 {
+        self.submit_for(0, request)
+    }
+
+    pub fn submit_for(&mut self, owner: u32, request: Request) -> u32 {
         loop {
             self.next = (self.next + 1) & TICKET_MASK;
-            if self.next != 0 && !self.live.contains(&self.next) {
+            if self.next != 0 && !self.live.contains(&self.next) && !self.owner.contains_key(&self.next) {
                 break;
             }
         }
         let ticket = self.next;
         self.live.insert(ticket);
+        self.owner.insert(ticket, owner);
+        *self.owned.entry(owner).or_insert(0) += 1;
         match request {
-            Request::Sleep(length) => self.timers.push(Reverse((Instant::now() + length, ticket))),
+            Request::Sleep(length) => {
+                let now = Instant::now();
+                let at = now.checked_add(length).unwrap_or(now + LONGEST);
+                self.timers.push(Reverse((at, ticket)))
+            }
             Request::Next(stream) => match self.streams[stream].unread.pop_front() {
                 Some(event) => self.ready.push_back((ticket, stream, event)),
                 None => self.streams[stream].waiting.push_back(ticket),
@@ -173,6 +251,8 @@ impl Io {
     /// Forget a ticket: its result, if one ever arrives, is discarded.
     pub fn cancel(&mut self, ticket: u32) {
         self.live.remove(&ticket);
+        self.disown(ticket);
+        self.parked.retain(|(parked, _)| *parked != ticket);
         // An event already set aside for it goes back where it came from.
         if let Some(i) = self.ready.iter().position(|(t, _, _)| *t == ticket) {
             let (_, stream, event) = self.ready.remove(i).unwrap();
@@ -180,40 +260,71 @@ impl Io {
         }
     }
 
-    /// The next finished ticket. `timeout` of `None` waits for as long as
-    /// anything is pending; `Some(0)` does not wait at all.
-    pub fn poll(&mut self, timeout: Option<Duration>) -> Option<Completion> {
+    /// A finished ticket goes to its owner if that is who is polling, and
+    /// is set aside if not.
+    fn hand_over(&mut self, me: u32, completion: Completion) -> Option<Completion> {
+        if self.owner.get(&completion.0) == Some(&me) {
+            self.disown(completion.0);
+            Some(completion)
+        } else {
+            self.parked.push_back(completion);
+            None
+        }
+    }
+
+    /// The next finished ticket of `me`'s. `timeout` of `None` waits for as
+    /// long as anything of `me`'s is pending; `Some(0)` does not wait at all.
+    pub fn poll(&mut self, timeout: Option<Duration>, me: u32) -> Option<Completion> {
         let give_up = timeout.map(|t| Instant::now() + t);
         loop {
             if self.interrupted() {
                 return None;
             }
-            if let Some((ticket, _, event)) = self.ready.pop_front() {
+            // Something that finished while another was polling?
+            if let Some(i) = self.parked.iter().position(|(ticket, _)| self.owner.get(ticket) == Some(&me)) {
+                let completion = self.parked.remove(i).unwrap();
+                self.disown(completion.0);
+                return Some(completion);
+            }
+            // An event set aside for one of its requests? Another owner's
+            // stays where it is: if that request is cancelled, the event
+            // goes back to its stream, and no key is lost.
+            if let Some(i) = self.ready.iter().position(|(ticket, _, _)| self.owner.get(ticket) == Some(&me)) {
+                let (ticket, _, event) = self.ready.remove(i).unwrap();
                 self.live.remove(&ticket);
+                self.disown(ticket);
                 return Some((ticket, Ok(event)));
             }
             // A timer that is due?
             let mut next_timer = None;
+            let mut due = None;
             while let Some(&Reverse((at, ticket))) = self.timers.peek() {
                 if !self.live.contains(&ticket) {
                     self.timers.pop(); // cancelled
                 } else if at <= Instant::now() {
                     self.timers.pop();
                     self.live.remove(&ticket);
-                    return Some((ticket, Ok(Done::Unit)));
+                    due = Some(ticket);
+                    break;
                 } else {
                     next_timer = Some(at);
                     break;
                 }
             }
+            if let Some(ticket) = due {
+                match self.hand_over(me, (ticket, Ok(Done::Unit))) {
+                    Some(mine) => return Some(mine),
+                    None => continue,
+                }
+            }
             // Work that has finished?
             if let Ok(completion) = self.done_rx.try_recv() {
-                if let Some(c) = self.accept(completion) {
+                if let Some(c) = self.accept(completion).and_then(|c| self.hand_over(me, c)) {
                     return Some(c);
                 }
                 continue;
             }
-            if self.live.is_empty() {
+            if self.pending_for(me) == 0 {
                 return None;
             }
             // Wait for whichever comes first: a worker, a timer, the caller's limit.
@@ -233,7 +344,7 @@ impl Io {
             };
             match arrived {
                 Ok(completion) => {
-                    if let Some(c) = self.accept(completion) {
+                    if let Some(c) = self.accept(completion).and_then(|c| self.hand_over(me, c)) {
                         return Some(c);
                     }
                 }
@@ -256,10 +367,12 @@ impl Io {
             }
             Message::Event(stream, event) => {
                 let s = &mut self.streams[stream];
-                // the first process still waiting gets it
+                // the first request still waiting gets it, when its owner
+                // next polls
                 while let Some(ticket) = s.waiting.pop_front() {
-                    if self.live.remove(&ticket) {
-                        return Some((ticket, Ok(event)));
+                    if self.live.contains(&ticket) {
+                        self.ready.push_back((ticket, stream, event));
+                        return None;
                     }
                 }
                 if s.unread.len() == MAX_UNREAD {

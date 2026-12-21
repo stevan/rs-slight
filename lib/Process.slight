@@ -66,8 +66,10 @@
 ;; this a parent holds the result of every child it never joins for as long
 ;; as it lives. A detached process can still be sent to, killed, and joined
 ;; while it runs. On a process that is not the caller's child it does
-;; nothing. Gives pid.
-(defun proc/detach (pid) (perform (list :proc/detach pid)))
+;; nothing. Gives pid. Anything but a pid is (error not-a-pid value).
+(defun proc/detach (pid)
+    (let answer (perform (list :proc/detach pid)))
+    (if (num? answer) answer (perform (cadr answer))))
 
 ;; (proc/self) is the pid of the process that calls it.
 (defun proc/self () (perform '(proc/self)))
@@ -278,7 +280,10 @@
 ;; for its parent to join, as one that ended any other way does. A parent
 ;; that kills its own child knows how it ended, so nothing is kept, and
 ;; joining it afterwards raises (error no-process pid). Gives pid.
-(defun proc/kill (pid) (perform (list :proc/kill pid)))
+;; Anything but a pid is (error not-a-pid value).
+(defun proc/kill (pid)
+    (let answer (perform (list :proc/kill pid)))
+    (if (num? answer) answer (perform (cadr answer))))
 
 ;; (proc/io request) performs an I/O request and waits for its result
 ;; without stopping other processes. Raises (error io message) on failure.
@@ -304,7 +309,9 @@
 (defun io/read-line () (proc/io '(read-line)))
 
 ;; (proc/join pid) waits for a process to finish and gives its value. If it
-;; failed or was killed, the same error is raised in the caller.
+;; failed or was killed, the same error is raised in the caller. Anything
+;; but a pid is (error not-a-pid value), and the caller's own pid is
+;; (error join-self pid): that wait would never end.
 (defun proc/join (pid)
     (let result (perform (list :proc/join pid)))
     (if (eq? (car result) :ok)
@@ -319,7 +326,8 @@
 ;;   parent     pid of the process that spawned it
 ;;   joiners    list of (pid . continuation) waiting in (join) on this one
 ;;   zombies    dict of finished children nobody has joined: pid -> result
-;;   ticket     the I/O ticket, while the process waits for one
+;;   ticket     what the process is waiting for: an I/O ticket, a number;
+;;              or (join pid), the process it is joining; or ()
 ;;   detached   #true if its parent will not ask for its result
 ;;
 ;; A pid is alive exactly while it has a record. Mailboxes are not here:
@@ -372,6 +380,23 @@
             (sched/wake s (car (car joiners)) (cdr (car joiners)) result))
         (proc/wake (cdr joiners) result s procs)))
 
+;; A process that was waiting in (proc/join) and has been killed is no
+;; longer a joiner. Left in the list, it and the whole of its continuation
+;; would be kept for as long as the process it was joining lived: a server
+;; that clients join and are killed waiting for would hold every one of
+;; them. `to` is the process it was joining, from its ticket field.
+(defun- proc/unjoin (pid to procs)
+    (let trec (dict/get procs to ()))
+    (if (nil? trec)
+        procs
+        (dict/put procs to
+            (proc/with-joiners trec
+                (filter (lambda (joiner) (!= (car joiner) pid)) (proc/rec-joiners trec))))))
+
+;; The effects handled in this file. One of these that fits no clause of
+;; proc/effect was put together wrongly, and is not passed on to anybody.
+(define- proc/cold '(proc/exit proc/spawn proc/detach proc/parent proc/join proc/kill proc/io))
+
 ;; A process that dies of an error nobody is waiting to hear about says so.
 ;; Waiting means joining it, alone or among several. A plain monitor does
 ;; not count: it is handed the error as data, and may make nothing of it.
@@ -418,9 +443,9 @@
             (if (and (nil? io) (== (sched/timers s) 0))
                 (proc/done s procs main)
                 ;; the only time the machine is idle
-                (proc/deliver (io/poll ()) #true s procs next main io)))
+                (proc/deliver (sched/poll s ()) #true s procs next main io)))
         ((eq? event :poll)
-            (proc/deliver (io/poll 0) #false s procs next main io))
+            (proc/deliver (sched/poll s 0) #false s procs next main io))
         (#true
             (proc/effect (car event) (cadr event) (caddr event) s procs next main io))))
 
@@ -467,69 +492,82 @@
                 (+ next 1) main io))
 
         ((:proc/detach to)
-            (let trec (dict/get procs to ()))
-            (sched/resume s pid k to)
-            (proc/loop s
-                (cond
-                    ;; a running child of ours: mark it
-                    ((and (not (nil? trec)) (== (proc/rec-parent trec) pid))
-                        (dict/put procs to (proc/with-detached trec)))
-                    ;; a finished one: let its result go
-                    ((dict/has? (proc/rec-zombies rec) to)
-                        (dict/put procs pid
-                            (proc/with-zombies rec (dict/del (proc/rec-zombies rec) to))))
-                    (#true procs))
-                next main io))
+            (if (not (sched/pid? to))
+                (proc/refuse pid k :not-a-pid to s procs next main io)
+                (do
+                    (let trec (dict/get procs to ()))
+                    (sched/resume s pid k to)
+                    (proc/loop s
+                        (cond
+                            ;; a running child of ours: mark it
+                            ((and (not (nil? trec)) (== (proc/rec-parent trec) pid))
+                                (dict/put procs to (proc/with-detached trec)))
+                            ;; a finished one: let its result go
+                            ((dict/has? (proc/rec-zombies rec) to)
+                                (dict/put procs pid
+                                    (proc/with-zombies rec (dict/del (proc/rec-zombies rec) to))))
+                            (#true procs))
+                        next main io))))
 
         ((:proc/parent)
             (sched/resume s pid k (proc/rec-parent rec))
             (proc/loop s procs next main io))
 
         ((:proc/join to)
-            (let trec (dict/get procs to ()))
-            (let held (dict/get (proc/rec-zombies rec) to ()))
             (cond
-                ;; still running: wait with the other joiners
-                ((not (nil? trec))
+                ((not (sched/pid? to))
+                    (proc/refuse pid k :not-a-pid to s procs next main io))
+                ;; a wait that could never end
+                ((== to pid)
+                    (proc/refuse pid k :join-self to s procs next main io))
+                ;; still running: wait with the other joiners, and note
+                ;; whom, in case this one is killed while it waits
+                ((dict/has? procs to)
+                    (let trec (dict/get procs to ()))
                     (proc/loop s
-                        (dict/put procs to
-                            (proc/with-joiners trec (cons (cons pid k) (proc/rec-joiners trec))))
+                        (dict/put
+                            (dict/put procs to
+                                (proc/with-joiners trec (cons (cons pid k) (proc/rec-joiners trec))))
+                            pid (proc/with-ticket rec (list :join to)))
                         next main io))
                 ;; a finished child of ours: collect its result
-                ((not (nil? held))
-                    (sched/wake s pid k held)
+                ((dict/has? (proc/rec-zombies rec) to)
+                    (sched/wake s pid k (dict/get (proc/rec-zombies rec) to ()))
                     (proc/loop s
                         (dict/put procs pid
                             (proc/with-zombies rec (dict/del (proc/rec-zombies rec) to)))
                         next main io))
                 (#true
-                    (sched/resume s pid k (list :error (list :error :no-process to)))
-                    (proc/loop s procs next main io))))
+                    (proc/refuse pid k :no-process to s procs next main io))))
 
         ((:proc/kill to)
-            (let trec (dict/get procs to ()))
-            (if (nil? trec)
-                (do (sched/wake s pid k to)
+            (cond
+                ((not (sched/pid? to))
+                    (proc/refuse pid k :not-a-pid to s procs next main io))
+                ((not (dict/has? procs to))
+                    (sched/wake s pid k to)
                     (proc/loop s procs next main io))
-                (do
-                    (let result (list :error (list :error :killed to)))
+                (#true
+                    (let trec    (dict/get procs to ()))
+                    (let waiting (proc/rec-ticket trec))
+                    (let result  (list :error (list :error :killed to)))
                     ;; a parent that kills its child knows how it ended, and
                     ;; is not left holding that
                     (let procs  (if (== (proc/rec-parent trec) pid)
                                     (dict/put procs to (proc/with-detached trec))
                                     procs))
+                    ;; if it was waiting to join, it is not any more
+                    (let procs  (if (cons? waiting) (proc/unjoin to (cadr waiting) procs) procs))
                     (let procs  (proc/reap to result s procs))
                     (let main   (if (== to 1) result main))
                     ;; if it was waiting for I/O, nobody wants the answer now
-                    (let io     (if (nil? (proc/rec-ticket trec))
-                                    io
-                                    (dict/del io (io/cancel (proc/rec-ticket trec)))))
+                    (let io     (if (num? waiting) (dict/del io (io/cancel waiting)) io))
                     (when (!= to pid)
                         (sched/wake s pid k to))
                     (proc/loop s procs next main io))))
 
         ((:proc/io request)
-            (let ticket (io/submit request))
+            (let ticket (sched/submit s request))
             (if (num? ticket)
                 (proc/loop s
                     (dict/put procs pid (proc/with-ticket rec ticket))
@@ -541,13 +579,34 @@
 
         ;; an error nothing inside the process handled: the process dies
         ((:error ..._)
-            (proc/report pid eff k rec s)
-            (proc/exit pid (list :error eff) s procs next main io))
+            (proc/fail pid eff k rec s procs next main io))
 
-        ;; not ours: pass it to whatever handler is outside (run ...)
         (_
-            (sched/resume s pid k (perform eff))
-            (proc/loop s procs next main io))))
+            (cond
+                ;; one of ours, put together wrongly
+                ((and (cons? eff) (member? (car eff) proc/cold))
+                    (proc/fail pid (list :error :bad-effect eff) k rec s procs next main io))
+                ;; not ours: pass it to whatever handler is outside (run ...)
+                ((ctl/handled?)
+                    (sched/resume s pid k (perform eff))
+                    (proc/loop s procs next main io))
+                ;; and with nothing outside, performing it here would end
+                ;; the program. It is the mistake of one process.
+                (#true
+                    (proc/fail pid (list :error :unhandled eff) k rec s procs next main io))))))
+
+;; The process failed: say so if nobody is waiting to hear, and end it.
+(defun- proc/fail (pid payload k rec s procs next main io)
+    (proc/report pid payload k rec s)
+    (proc/exit pid (list :error payload) s procs next main io))
+
+;; What a process asked for makes no sense. Answer with an error for it to
+;; raise where it asked, as proc/join does with one, so that a try around
+;; the call catches it. Raising it here instead would end proc/run, and
+;; every process with it.
+(defun- proc/refuse (pid k kind what s procs next main io)
+    (sched/resume s pid k (list :error (list :error kind what)))
+    (proc/loop s procs next main io))
 
 ;; Nothing left to run. Processes still waiting when the main one has
 ;; finished are dropped; if the main one is among them, that is a deadlock.

@@ -171,3 +171,28 @@ fn utc_strings() {
     assert_eq!(slight::io::utc_string(951_782_400), "Tue, 29 Feb 2000 00:00:00 GMT");
     assert_eq!(slight::io::utc_string(1797683696), "Sat, 19 Dec 2026 12:34:56 GMT");
 }
+
+#[test]
+fn any_number_is_a_length_of_time() {
+    // An endless sleep, and one longer than the clock can count, each
+    // ended the program: one could not be made into a length of time and
+    // the other could not be added to the time now.
+    let start = Instant::now();
+    let out = eval(
+        "(proc/run (lambda ()
+            (let endless (fork (io/sleep (/ 1 0))))
+            (let ages    (fork (io/sleep (math/pow 10 22))))
+            (proc/yield)
+            (proc/kill endless)
+            (proc/kill ages)
+            (let timer (proc/after (/ 1 0) (proc/self) :never))
+            (list (proc/cancel timer)
+                  (io/poll (/ 1 0))
+                  (try (lambda () (io/sleep (- (/ 1 0) (/ 1 0)))) cadr)
+                  (try (lambda () (io/sleep -1)) cadr)
+                  (io/pending))))",
+    );
+    assert_eq!(out, "(#t () bad-io-request bad-io-request 0)");
+    assert!(start.elapsed().as_millis() < 5000, "something waited");
+}
+

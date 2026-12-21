@@ -68,7 +68,7 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        let result = vm.eval_named(file, &source);
+        let result = vm.eval_file(file, &source);
         tty::shutdown(&mut vm);
         if let Err(message) = result {
             eprintln!("{file}: {message}");
@@ -101,11 +101,12 @@ fn main() {
         vm.collect();
         let heap = &vm.heap;
         eprintln!(
-            "collector: {} runs, {:.2} s, {} cells marked in all, peak live {} cells",
+            "collector: {} runs, {:.2} s, {} cells marked in all, peak live {} cells, reserve {} cells",
             collections,
             collect_time.as_secs_f64(),
             marked,
             heap.peak_live,
+            vm.reserve,
         );
         eprintln!(
             "steps {}  collections {}  heap {} cells + {} text bytes ({} KB)  live {} cells  debug tables {} bytes",

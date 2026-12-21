@@ -91,8 +91,19 @@ pub const ANONYMOUS: u32 = u32::MAX;
 
 type Res = Result<Word, String>;
 
+/// How deeply code may be nested: forms inside forms, and patterns inside
+/// patterns. Each level is several calls deep in the resolver, on the
+/// stack of whatever thread the machine is running on, and a program can
+/// make code out of data nested as deeply as it likes. Measured on a 1 MB
+/// stack, the worst kind of form (a lambda in a lambda, or a let in a do)
+/// overflowed at about 780 levels in an optimized build and 80 in a debug
+/// one, where every call takes ten times the room. Real code nests twenty
+/// or thirty deep. Quoted data is not code, and has no limit.
+pub const MAX_DEPTH: u32 = if cfg!(debug_assertions) { 64 } else { 400 };
+
 impl Vm {
     pub fn resolve_top(&mut self, datum: Word) -> Res {
+        self.depth = 0;
         self.heap.perm = true;
         self.groups.clear();
         self.later.clear();
@@ -129,10 +140,18 @@ impl Vm {
     }
 
     fn resolve(&mut self, d: Word, scope: &mut Vec<u32>, top: bool) -> Res {
+        // Code inside code is resolved by calls inside calls, on the stack
+        // of the machine this runs on, which has an end. Data can be made
+        // into code by a program, and nested as deeply as it likes.
+        if self.depth == MAX_DEPTH {
+            return Err(format!("code is nested more than {MAX_DEPTH} deep"));
+        }
+        self.depth += 1;
         let outer = self.cur_line;
         self.cur_line = self.line_of(d);
         let r = self.resolve_form(d, scope, top);
         self.cur_line = outer;
+        self.depth -= 1;
         r
     }
 
@@ -542,6 +561,16 @@ impl Vm {
     /// A pattern as the machine wants it, and the names it binds, in the
     /// order the machine will bind them: left to right.
     fn pattern(&mut self, p: Word, names: &mut Vec<u32>, scope: &[u32]) -> Res {
+        if self.depth == MAX_DEPTH {
+            return Err(format!("code is nested more than {MAX_DEPTH} deep"));
+        }
+        self.depth += 1;
+        let r = self.pattern_in(p, names, scope);
+        self.depth -= 1;
+        r
+    }
+
+    fn pattern_in(&mut self, p: Word, names: &mut Vec<u32>, scope: &[u32]) -> Res {
         let sp = self.special;
         let mut name = |vm: &Vm, s: u32| {
             if s == sp.underscore {
@@ -890,22 +919,55 @@ impl Vm {
         }
     }
 
-    /// Deep-copy quoted data and literals into permanent cells.
+    /// Deep-copy quoted data and literals into permanent cells. Lists
+    /// inside lists are kept in `open` and not in calls of this function:
+    /// quoted data may be nested as deeply as a program cares to build it.
     fn copy(&mut self, d: Word) -> Res {
+        // each list being copied: its items, and how many are done
+        let mut open: Vec<(Vec<Word>, usize)> = Vec::new();
+        let mut next = d;
+        loop {
+            let mut copied = if self.heap.is(next, PAIR) {
+                open.push((self.items(next)?, 0));
+                None
+            } else {
+                Some(self.copy_atom(next))
+            };
+            loop {
+                let Some((items, done)) = open.last_mut() else {
+                    return Ok(copied.expect("a value that is not a list is copied at once"));
+                };
+                if let Some(value) = copied.take() {
+                    items[*done] = value;
+                    *done += 1;
+                }
+                if *done < items.len() {
+                    next = items[*done];
+                    break;
+                }
+                let (items, _) = open.pop().unwrap();
+                copied = Some(self.code(&items));
+            }
+        }
+    }
+
+    /// Copy what is not a list.
+    fn copy_atom(&mut self, d: Word) -> Word {
         if self.heap.is(d, STR) {
             let text = self.heap.str(d).to_string();
-            return Ok(self.heap.alloc_str(&text));
+            return self.heap.alloc_str(&text);
         }
         if self.heap.is(d, FLOAT) {
-            return Ok(self.heap.alloc_float(self.heap.float(d)));
+            return self.heap.alloc_float(self.heap.float(d));
         }
-        if !self.heap.is(d, PAIR) {
-            return Ok(d);
+        // A dictionary, a closure, a continuation or an address, in
+        // data given to code/eval. It has no written form to copy, so
+        // the code refers to the value itself. The collector does not
+        // look inside code, and would free it: the machine holds it
+        // from now on.
+        if d.is_cell() && !self.heap.is_perm(d) {
+            self.held.insert(d.index() as u32);
         }
-        let mut items = self.items(d)?;
-        for it in items.iter_mut() {
-            *it = self.copy(*it)?;
-        }
-        Ok(self.code(&items))
+        d
     }
 }

@@ -167,14 +167,45 @@ fn mistakes_are_errors_a_program_can_catch() {
                  (attempt '(table (rows (1 2))))
                  (attempt '(block (style (sparkly))))
                  (attempt "block")
-                 (attempt '(block title)))"#,
+                 (attempt '(block title))
+                 (attempt '(table (rows ((1 2))) (widths ((percent 101)))))
+                 (try (lambda () (tty/layout :cols 0 0 20 5 '((percent 101)))) cadr)
+                 (length (tty/layout :cols 0 0 20 5 '((percent 100)))))"#,
     );
+    // More than all of the width used to reach an assertion in the table
+    // widget, which ended the program: nothing could catch it.
     assert_eq!(
         out,
         "(unknown-widget unknown-widget-option bad-border-type widget-option-wants-a-list \
          unknown-widget-option widget-option-wants-a-number table-row-is-not-a-list bad-style \
-         bad-widget bad-widget-option)"
+         bad-widget bad-widget-option bad-size bad-size 1)"
     );
+}
+
+#[test]
+fn positions_far_off_the_screen_are_only_off_the_screen() {
+    // At the far end of the range, adding an origin to a position
+    // overflowed: a panic, in a build that checks.
+    let mut vm = machine(6, 2);
+    let far = "9000000000000000000";
+    let lines = screen(
+        &mut vm,
+        &format!(
+            "(do (tty/put 0 0 \"kept\")
+                 (tty/view {far} {far} {far} {far})
+                 (tty/put {far} {far} \"x\")
+                 (tty/put -{far} -{far} \"x\")
+                 (tty/clear {far} {far} {far} {far})
+                 (tty/cursor {far} {far})
+                 (tty/widget {far} {far} 3 1 '(paragraph (text \"x\")))
+                 (tty/view -{far} -{far} {far} {far})
+                 (tty/put {far} {far} \"x\")
+                 (tty/clear -{far} -{far} {far} {far})
+                 (tty/widget -{far} -{far} 3 1 '(paragraph (text \"x\")))
+                 (tty/view))"
+        ),
+    );
+    assert_eq!(lines, ["kept", ""]);
 }
 
 #[test]

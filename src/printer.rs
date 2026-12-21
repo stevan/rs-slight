@@ -21,7 +21,53 @@ impl Vm {
         }
     }
 
+    /// Writes a value. A list is written in a loop along its length. When
+    /// an item is itself a list, where to carry on afterwards is put on a
+    /// list of its own and not in a call of this function, so that how
+    /// deeply lists are nested is not limited by the stack of the machine
+    /// this runs on. A flat list puts nothing there.
     fn show_into(&self, w: Word, out: &mut String) {
+        if !self.heap.is(w, PAIR) {
+            return self.show_atom(w, out);
+        }
+        // the rest of each list we are inside, outermost first
+        let mut outer: Vec<Word> = Vec::new();
+        let mut p = w;
+        out.push('(');
+        loop {
+            // p is a pair, and its first item is the next thing to write
+            let first = self.heap.get(p, 0);
+            let mut rest = self.heap.get(p, 1);
+            if self.heap.is(first, PAIR) {
+                outer.push(rest);
+                out.push('(');
+                p = first;
+                continue;
+            }
+            self.show_atom(first, out);
+            // then whatever follows it: more of this list, or its end,
+            // which may be the end of several
+            loop {
+                if self.heap.is(rest, PAIR) {
+                    out.push(' ');
+                    p = rest;
+                    break;
+                }
+                if rest != Word::NIL {
+                    out.push_str(" . ");
+                    self.show_atom(rest, out);
+                }
+                out.push(')');
+                match outer.pop() {
+                    Some(after) => rest = after,
+                    None => return,
+                }
+            }
+        }
+    }
+
+    /// Anything but a pair.
+    fn show_atom(&self, w: Word, out: &mut String) {
         if w.is_int() {
             out.push_str(&w.as_int().to_string());
         } else if w == Word::NIL {
@@ -51,24 +97,6 @@ impl Vm {
             out.push_str("#<unbound>");
         } else {
             match self.heap.kind(w) {
-                PAIR => {
-                    out.push('(');
-                    let mut p = w;
-                    loop {
-                        self.show_into(self.heap.get(p, 0), out);
-                        p = self.heap.get(p, 1);
-                        if p == Word::NIL {
-                            break;
-                        }
-                        if !self.heap.is(p, PAIR) {
-                            out.push_str(" . ");
-                            self.show_into(p, out);
-                            break;
-                        }
-                        out.push(' ');
-                    }
-                    out.push(')');
-                }
                 FLOAT => out.push_str(&self.heap.float(w).to_string()),
                 STR => {
                     out.push('"');

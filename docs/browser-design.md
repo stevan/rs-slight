@@ -152,17 +152,38 @@ always appears above what it gave.
 Enter on the Source pane puts an `edit/` component there, holding
 `(sys/source-text name)`. Ctrl-s accepts:
 
-1. `(sys/edit-source name text)` checks that the text begins with a
-   definition of the same name, then splices it over the old definition
-   and comment in the remembered file text. Definitions further down the
-   file have their spans moved, and so do the line numbers recorded for
-   their code, so traces stay right.
+1. `(sys/edit-source name text)` checks that the text is one definition
+   of the same name, with nothing after it but comments, then splices it
+   over the old definition and comment in the remembered file text.
+   Definitions further down the file have their spans moved, and so do the
+   line numbers recorded for their code, so traces stay right.
 2. `(code/reload name)` evaluates the definition again from that text.
    Because calls go through the global table, every caller uses the new
    definition from its next call.
-3. The file is written back with `io/spew`, if its name is a file that can
-   be read. Built-in libraries and typed-in definitions are not files, and
-   are changed only in the running system.
+3. The file is written back with `io/spew`, if `(sys/source-file name)`
+   gives a path: the definition was read from a file on disk. Built-in
+   libraries and typed-in definitions were not, and are changed only in
+   the running system.
+
+If step 1 or 2 fails, nothing is changed and the editor stays open. Text
+can pass step 1 and fail step 2: `(define x (car 5))` reads, and defines
+the right name. By then the remembered text has been changed, though the
+definition running has not, so `(sys/undo-edit name)` puts the old text
+back, with the spans and line numbers that moved. Without that the Source
+pane showed the text that failed, and the next edit accepted anywhere in
+the file wrote it to disk.
+
+Three mistakes were made here, and each has a test now:
+
+- The file was written if a file of its name could be read. `Prelude` is
+  the name of a library built into the program; with a file called
+  `Prelude` in the working directory, accepting an edit to `list/append`
+  wrote the library's source over it. Where a definition came from is a
+  fact the machine keeps (`Vm::eval_file` against `Vm::eval_named`), not
+  something to guess from the name.
+- Text after the definition went into the file without ever being read.
+- A failed write was reported as "is not a file", whatever the reason.
+  The error is shown now.
 
 The old code is never reclaimed: code is permanent in this interpreter.
 
