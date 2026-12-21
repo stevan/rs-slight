@@ -104,6 +104,11 @@ pub struct Vm {
     /// The texts that definitions came from, and where in them each global
     /// was defined: name -> (file, start, end), in bytes.
     pub(crate) files: Vec<(String, String)>,
+    /// Which of `files` were read from disk, and so can be written back.
+    /// A library built into the program has a name and no file, whatever
+    /// happens to be called that in the working directory.
+    pub(crate) on_disk: std::collections::HashSet<u32>,
+    pub(crate) edit_undo: Option<crate::debug::EditUndo>,
     pub(crate) defs: HashMap<u32, (u32, u32, u32)>,
     pub(crate) cur_form: Option<(u32, u32, u32)>,
     pub(crate) def_recorded: bool,
@@ -176,6 +181,8 @@ impl Vm {
             private: Default::default(),
             held: Default::default(),
             files: Vec::new(),
+            on_disk: Default::default(),
+            edit_undo: None,
             defs: HashMap::new(),
             cur_form: None,
             def_recorded: false,
@@ -513,6 +520,13 @@ impl Vm {
 
     pub fn eval_str(&mut self, src: &str) -> Result<Word, String> {
         self.eval_named("<input>", src)
+    }
+
+    /// As `eval_named`, for text read from the file at `path`. What it
+    /// defines can be written back there: see `sys/source-file`.
+    pub fn eval_file(&mut self, path: &str, src: &str) -> Result<Word, String> {
+        self.on_disk.insert(self.files.len() as u32);
+        self.eval_named(path, src)
     }
 
     /// Read, resolve and run each form in turn. Returns the last value, which

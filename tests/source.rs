@@ -151,3 +151,129 @@ fn dict_with_changes_several_keys() {
         "(3 2 (a b))"
     );
 }
+
+const VALUES: &str = "\
+;; the first
+(define first 1)
+
+(defun second ()
+    (car first))
+
+(defun third () (+ 1 (second)))
+";
+
+/// What is remembered of VALUES: each definition's text and line, the
+/// whole text of the file (from an edit that changes nothing), and the
+/// lines a trace gives for an error two calls down.
+fn remembered(vm: &mut Vm) -> (String, String, String) {
+    let places = show(
+        vm,
+        "(list (sys/source-text :first) (sys/source :second) (sys/source :third) first)",
+    );
+    let file = show(vm, r#"(cadr (sys/edit-source :third "(defun third () (+ 1 (second)))"))"#);
+    let trace = vm.eval_named("t", "(third)").unwrap_err();
+    (places, file, trace)
+}
+
+#[test]
+fn an_edit_that_fails_to_evaluate_can_be_put_back() {
+    let mut vm = Vm::with_prelude();
+    vm.out = Box::new(std::io::sink());
+    vm.eval_named("g.slight", VALUES).unwrap();
+    let before = remembered(&mut vm);
+    assert!(before.2.contains("in second (g.slight:5)") && before.2.contains("in third (g.slight:7)"), "{}", before.2);
+
+    // Text that reads, and is a definition of the right name, but fails
+    // when it is evaluated. It is taller than what it replaces, so
+    // everything below it has moved.
+    show(&mut vm, r#"(sys/edit-source :first ";; the first\n;; made taller\n;; and wrong\n(define first\n    (car 5))")"#);
+    assert_eq!(show(&mut vm, "(try (lambda () (code/reload :first)) cadr)"), "not-a-pair");
+    assert_eq!(show(&mut vm, "(cadr (sys/source :third))"), "10");
+    // The old definition is still the one running. Its text comes back,
+    // and everything below is where it was.
+    assert_eq!(show(&mut vm, "(sys/undo-edit :first)"), "#t");
+    assert_eq!(remembered(&mut vm), before);
+
+    // Text that is refused before anything runs, and is shorter than what
+    // it replaces: the lines of the old definition itself must not move.
+    show(&mut vm, r#"(sys/edit-source :second "(defun second () (if))")"#);
+    assert_eq!(show(&mut vm, "(try (lambda () (code/reload :second)) cadr)"), "syntax");
+    assert_eq!(show(&mut vm, "(sys/undo-edit :second)"), "#t");
+    assert_eq!(remembered(&mut vm), before);
+
+    // There is one edit to put back, once, and only under its own name.
+    assert_eq!(show(&mut vm, "(sys/undo-edit :second)"), "#f");
+    show(&mut vm, r#"(sys/edit-source :first "(define first 2)")"#);
+    assert_eq!(show(&mut vm, "(sys/undo-edit :second)"), "#f");
+    // An edit that is refused puts nothing back of the one before it,
+    // which was accepted.
+    show(&mut vm, "(code/reload :first)");
+    assert_eq!(show(&mut vm, r#"(try (lambda () (sys/edit-source :first "(define first")) cadr)"#), "syntax");
+    assert_eq!(show(&mut vm, "(sys/undo-edit :first)"), "#f");
+    assert_eq!(show(&mut vm, "(list first (sys/source-text :first))"), r#"(2 "(define first 2)")"#);
+}
+
+#[test]
+fn text_after_the_definition_is_refused() {
+    // Only the first form would be evaluated, and the rest would go into
+    // the file unread.
+    let mut vm = machine();
+    let attempts = show(
+        &mut vm,
+        r#"(defun attempt (name text) (try (lambda () (sys/edit-source name text)) cdr))
+           (list (attempt :b "(defun b () 1) (defun other () 2)")
+                 (attempt :b "(defun b () 1)\n((( \"x")
+                 (attempt :b "(defun b () 1)\n\n)"))"#,
+    );
+    assert_eq!(
+        attempts,
+        r#"((text-after-definition "(defun other () 2)") (text-after-definition "((( \"x") (text-after-definition ")"))"#
+    );
+    assert_eq!(show(&mut vm, "(sys/source-text :b)"), r#"";;; two, oddly commented\n(defun b () (+ (a) 1))""#);
+    // a comment after it is not code
+    assert_eq!(show(&mut vm, r#"(car (sys/edit-source :b "(defun b () 1) ; as it was\n; and more"))"#), r#""f.slight""#);
+    assert_eq!(show(&mut vm, "(sys/source-text :c)"), r#""(defun c () (* (b) 10))""#);
+}
+
+#[test]
+fn a_definition_that_shares_its_form_is_not_replaced() {
+    // Both names have the whole (do ...) as their text. Replacing it for
+    // one left the other pointing at text that had gone: sys/users, which
+    // reads every definition, then ran off the end of the file.
+    let mut vm = Vm::with_prelude();
+    vm.out = Box::new(std::io::sink());
+    vm.eval_named("h.slight", "(do (define p 1) (define a-much-longer-name 2))\n(defun r () (+ p a-much-longer-name))\n").unwrap();
+    assert_eq!(
+        show(&mut vm, r#"(try (lambda () (sys/edit-source :p "(define p 5)")) cdr)"#),
+        "(shares-its-form p)"
+    );
+    assert_eq!(show(&mut vm, "(sys/users :p)"), "(a-much-longer-name r)");
+    assert_eq!(
+        show(&mut vm, "(sys/source-text :a-much-longer-name)"),
+        r#""(do (define p 1) (define a-much-longer-name 2))""#
+    );
+    // one that has a form to itself, in the same file, is edited as usual
+    show(&mut vm, r#"(sys/edit-source :r "(defun r () (* p a-much-longer-name))")"#);
+    show(&mut vm, "(code/reload :r)");
+    assert_eq!(show(&mut vm, "(r)"), "2");
+}
+
+#[test]
+fn only_what_was_read_from_a_file_has_a_path() {
+    // A library built into the program has a name, and so does text given
+    // to code/load. Neither is a file, whatever is called that on disk.
+    let mut vm = Vm::with_prelude();
+    vm.out = Box::new(std::io::sink());
+    vm.eval_file("some/where/program.slight", "(defun from-a-file () 1)").unwrap();
+    vm.eval_named("Library", "(defun from-a-library () 1)").unwrap();
+    assert_eq!(
+        show(
+            &mut vm,
+            r#"(code/load "typed" "(defun typed-in () 1)")
+               (list (sys/source-file :from-a-file) (sys/source-file :from-a-library) (sys/source-file :typed-in)
+                     (sys/source-file :list/map) (sys/source-file :list/car) (sys/source-file :never-defined))"#
+        ),
+        r#"("some/where/program.slight" () () () () ())"#
+    );
+}
+

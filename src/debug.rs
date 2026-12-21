@@ -27,6 +27,23 @@ pub const NO_FILE: u32 = u32::MAX;
 /// A trace longer than this is cut, keeping the innermost entries.
 const MAX_LINES: usize = 24;
 
+/// What the last sys/edit-source changed, kept so that sys/undo-edit can
+/// put it back exactly if the new text then fails to evaluate. There is
+/// one at most: the next sys/edit-source replaces it.
+pub(crate) struct EditUndo {
+    pub(crate) name: u32,
+    pub(crate) file: u32,
+    /// Where the new text starts in the file, and how long it is.
+    pub(crate) top: usize,
+    pub(crate) len: usize,
+    /// The text it replaced.
+    pub(crate) old: String,
+    /// Where every definition in the file was.
+    pub(crate) spans: Vec<(u32, (u32, u32, u32))>,
+    /// The line table as it was. Only what is added afterwards is new.
+    pub(crate) lines: Vec<(u32, u32)>,
+}
+
 impl Vm {
     pub(crate) fn begin_source(&mut self, name: &str, file: u32) {
         if self.sources.last().is_none_or(|(_, last, f)| last != name || *f != file) {
@@ -302,5 +319,6 @@ impl Vm {
         self.lines.len() * 8
             + self.functions.len() * 12
             + self.sources.iter().map(|(_, name, _)| 8 + name.len()).sum::<usize>()
+            + self.edit_undo.as_ref().map_or(0, |undo| undo.old.len() + undo.spans.len() * 16 + undo.lines.len() * 8)
     }
 }

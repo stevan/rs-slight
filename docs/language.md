@@ -1424,6 +1424,7 @@ functions below, which any program can use.
 | `(sys/value name)` | the value of a global |
 | `(sys/source name)` | `(file line text)` of its definition, or `()` |
 | `(sys/source-text name)` | the definition with the comment above it, as written |
+| `(sys/source-file name)` | the path of the file on disk its definition was read from, or `()`: a built-in library and text given to `code/load` are not files |
 | `(sys/doc name)` | its documentation, or `()` |
 | `(sys/alias name)` | what it is an alias of, or `()` |
 | `(sys/private? name)` | whether it was defined as private |
@@ -1443,12 +1444,13 @@ functions below, which any program can use.
 `(str/to-sym "name")` makes a symbol from a string, and `(concat :name)`
 the reverse.
 
-Two more are what the browser's editor is made of:
+Three more are what the browser's editor is made of:
 
 | Call | |
 |---|---|
 | `(sys/edit-source name text)` | put new text in place of a definition and its comment, in the remembered text of its file. Gives `(file contents)`. Evaluates nothing and writes nothing |
 | `(code/reload name)` | evaluate a definition again from its remembered text |
+| `(sys/undo-edit name)` | put back what the last `sys/edit-source` changed, if it was this definition. Gives `#true`, or `#false` if there was nothing to put back |
 
 ```lisp
 ;; (half n) is n over two.
@@ -1464,6 +1466,24 @@ Two more are what the browser's editor is made of:
 
 `quarter` was not touched; it calls `half` through the global table, so it
 found the new one.
+
+The text given to `sys/edit-source` must be one definition of the same
+name. Anything after it but a comment is refused, because only the first
+form would ever be evaluated. So is a definition that shares its top-level
+form with another, as both do in `(do (define a 1) (define b 2))`: its
+text is the whole form.
+
+New text can read perfectly well and still fail when `code/reload`
+evaluates it. The old definition is then still the one running, and
+`sys/undo-edit` makes its text the remembered one again.
+
+```lisp
+(define rate 2)
+(sys/edit-source :rate "(define rate (car 5))")
+(try (lambda () (code/reload :rate)) cadr)     ; => not-a-pair
+(sys/undo-edit :rate)                          ; => #t
+(list rate (sys/source-text :rate))            ; => (2 "(define rate 2)")
+```
 
 ## When something goes wrong
 

@@ -141,7 +141,9 @@ builtins! {
     SysAlias "sys/alias" 1, "(sys/alias name)", "The name this one is an alias of, or ().";
     SysPrivate "sys/private?" 1, "(sys/private? name)", "Whether the name was defined with defun- or define-.";
     SysSourceText "sys/source-text" 1, "(sys/source-text name)", "The definition of a global exactly as it is in its file, together with the comment above it; () if it has no source.";
-    SysEditSource "sys/edit-source" 2, "(sys/edit-source name text)", "Replace the definition of a global, and the comment above it, with new text in the remembered copy of its file. The text must begin with a definition of the same name. Nothing is evaluated and nothing is written to disk: follow with (code/reload name) and io/spew. Gives (file text), the file's name and its whole new contents.";
+    SysEditSource "sys/edit-source" 2, "(sys/edit-source name text)", "Replace the definition of a global, and the comment above it, with new text in the remembered copy of its file. The text must be one definition of the same name, with nothing after it but comments, and the definition must have a top-level form to itself. Nothing is evaluated and nothing is written to disk: follow with (code/reload name), with (sys/undo-edit name) if that fails, and io/spew. Gives (file text), the file's name and its whole new contents.";
+    SysUndoEdit "sys/undo-edit" 1, "(sys/undo-edit name)", "Put back what the last sys/edit-source changed, if it was this global's definition: its text, and where everything after it is. For when code/reload then fails: the old definition is still the one running, and this makes its text the remembered one again. Gives #true, or #false if there was nothing to put back.";
+    SysSourceFile "sys/source-file" 1, "(sys/source-file name)", "The path of the file on disk that the definition of a global was read from. () if it has no source, or its source is not a file: a library built into the program, or text given to code/load.";
     SysUsers "sys/users" 1, "(sys/users name)", "The globals whose definitions mention this one, under any of its names, as a sorted list of symbols. Found by reading their source, so a local variable of the same name counts too.";
 
     // err/
@@ -586,7 +588,25 @@ impl Vm {
                 let names: Vec<Word> = names.into_iter().map(Word::sym).collect();
                 self.list(PAIR, &names)
             }
+            B::SysUndoEdit => {
+                let Some(name) = x.as_imm(SUB_SYM) else {
+                    return self.raise("not-a-symbol", x);
+                };
+                match self.edit_undo.take_if(|undo| undo.name == name) {
+                    None => Word::bool(false),
+                    Some(undo) => {
+                        self.files[undo.file as usize].1.replace_range(undo.top..undo.top + undo.len, &undo.old);
+                        for (other, span) in undo.spans {
+                            self.defs.insert(other, span);
+                        }
+                        self.lines[..undo.lines.len()].copy_from_slice(&undo.lines);
+                        Word::bool(true)
+                    }
+                }
+            }
             B::SysEditSource => {
+                // Whatever the last edit was, it stands from here on.
+                self.edit_undo = None;
                 let Some(name) = x.as_imm(SUB_SYM) else {
                     return self.raise("not-a-symbol", x);
                 };
@@ -601,6 +621,7 @@ impl Vm {
                 let datum = reader.next(self);
                 self.datum_lines.clear();
                 let form_end = reader.offset();
+                let after = reader.next_start();
                 let datum = match datum {
                     Ok(Some(datum)) => datum,
                     Ok(None) => return self.raise("not-a-definition", x),
@@ -617,6 +638,32 @@ impl Vm {
                 if !defines || parts.get(1).and_then(|w| w.as_imm(SUB_SYM)) != Some(name) {
                     return self.raise("not-a-definition-of", x);
                 }
+                // Only the first form would be evaluated. Anything after it
+                // would go into the file unread.
+                if after < text.len() {
+                    let rest = text[after..].lines().next().unwrap_or("");
+                    let rest = self.heap.alloc_str(rest);
+                    return self.raise("text-after-definition", rest);
+                }
+                // Definitions made by one top-level form, as in
+                // (do (define a 1) (define b 2)), each have the whole form
+                // as their text. Replacing it for one would leave the
+                // others pointing into text that has gone.
+                let shared = self.defs.iter().any(|(&other, span)| {
+                    other != name && span.0 == file && (span.1 as usize) < end && (span.2 as usize) > top
+                });
+                if shared {
+                    return self.raise("shares-its-form", x);
+                }
+                self.edit_undo = Some(crate::debug::EditUndo {
+                    name,
+                    file,
+                    top,
+                    len: text.len(),
+                    old: self.files[file as usize].1[top..end].to_string(),
+                    spans: self.defs.iter().filter(|(_, span)| span.0 == file).map(|(&other, &span)| (other, span)).collect(),
+                    lines: self.lines.clone(),
+                });
                 // Splice it into the file's text, and move everything after it.
                 let old = &self.files[file as usize].1;
                 let last_line = old[..end].matches('\n').count() as u32 + 1;
@@ -667,7 +714,14 @@ impl Vm {
                     }
                 }
             }
-            B::SysValue | B::SysSource | B::SysSourceText | B::SysDoc | B::SysAlias | B::SysPrivate | B::SysUsers => {
+            B::SysValue
+            | B::SysSource
+            | B::SysSourceText
+            | B::SysSourceFile
+            | B::SysDoc
+            | B::SysAlias
+            | B::SysPrivate
+            | B::SysUsers => {
                 let Some(name) = x.as_imm(SUB_SYM) else {
                     return self.raise("not-a-symbol", x);
                 };
@@ -684,6 +738,13 @@ impl Vm {
                             let text = self.files[file as usize].1[top..end].to_string();
                             self.heap.alloc_str(&text)
                         }
+                    },
+                    B::SysSourceFile => match self.defs.get(&name) {
+                        Some(&(file, _, _)) if self.on_disk.contains(&file) => {
+                            let path = self.files[file as usize].0.clone();
+                            self.heap.alloc_str(&path)
+                        }
+                        _ => Word::NIL,
                     },
                     B::SysUsers => {
                         let users: Vec<Word> = self.users(name).into_iter().map(Word::sym).collect();

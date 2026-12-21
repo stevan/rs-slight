@@ -68,7 +68,7 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        let result = vm.eval_named(file, &source);
+        let result = vm.eval_file(file, &source);
         tty::shutdown(&mut vm);
         if let Err(message) = result {
             eprintln!("{file}: {message}");

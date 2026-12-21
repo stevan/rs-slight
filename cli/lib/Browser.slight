@@ -292,19 +292,26 @@
             (browser/say st (str/concat (browser/real name) " is built into the interpreter: there is no source to edit")))
         (#true (dict/put st :editing (edit/new (browser/source name))))))
 
-;; Write a file back, if it is one. The libraries built into the program,
-;; and anything typed at the input line, have names that are not files.
-(defun- browser/save (file text)
-    (try
-        (lambda ()
-            (io/slurp file)
-            (io/spew file text)
-            (str/concat "saved to " (browser/file-name file)))
-        (lambda (e) (str/concat "not saved: " file " is not a file"))))
+;; Write the file a definition came from, if it came from one. The
+;; libraries built into the program, and anything typed at the input line,
+;; did not: `file` is then only a name, and a file that happens to be
+;; called the same is somebody else's.
+(defun- browser/save (name file text)
+    (let path (sys/source-file name))
+    (if (nil? path)
+        (str/concat "not saved: " file " is not a file")
+        (try
+            (lambda ()
+                (io/spew path text)
+                (str/concat "saved to " (browser/file-name path)))
+            (lambda (e) (str/concat "not saved: " (str/repr (cdr e)))))))
 
 ;; ctrl-s while editing: put the new text in place of the old in its file,
-;; evaluate it, and write the file. If the text is not a definition of the
-;; same name, or will not read, nothing is changed and the editor stays.
+;; evaluate it, and write the file. If the text is not one definition of
+;; the same name, will not read, or fails when it is evaluated, nothing is
+;; changed and the editor stays. The old definition is still the one
+;; running, so its text is put back: otherwise the Source pane would show
+;; the text that failed, and the next save would write it.
 (defun- browser/accept (st)
     (let name (browser/real (browser/chosen st)))
     (let text (edit/text (dict/get st :editing ())))
@@ -313,14 +320,14 @@
                  (let changed (sys/edit-source name text))
                  (code/reload name)
                  changed)
-             (lambda (e) e)))
+             (lambda (e) (sys/undo-edit name) e)))
     (match outcome
         ((:error ...what)
             (browser/say st (str/concat "! not accepted: " (str/repr what))))
         ((file text)
             (browser/reindex
                 (dict/put
-                    (browser/say st (str/concat "accepted " name ", " (browser/save file text)))
+                    (browser/say st (str/concat "accepted " name ", " (browser/save name file text)))
                     :editing ())))))
 
 ;; A key while the editor has them.

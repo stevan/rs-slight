@@ -37,13 +37,23 @@ fn run_browser(cols: u16, rows: u16, keys: &[&str], quit: bool) -> Vec<String> {
 }
 
 /// `file` is the name PROGRAM is loaded under. If it is a path to a real
-/// file, the browser can save to it.
+/// file, the program is read from it, and the browser can save to it.
 fn run_browser_on(file: &str, cols: u16, rows: u16, keys: &[&str], quit: bool) -> Vec<String> {
+    run_browser_from(file, std::path::Path::new(file).exists(), cols, rows, keys, quit)
+}
+
+/// With `from_disk`, the program is read from `file`, as the command does
+/// with a file it is given. Without, PROGRAM is loaded under that name, as
+/// a library built into the program is.
+fn run_browser_from(file: &str, from_disk: bool, cols: u16, rows: u16, keys: &[&str], quit: bool) -> Vec<String> {
     let mut vm = Vm::with_prelude();
     vm.out = Box::new(std::io::sink());
     tty::install(&mut vm, Mode::Test(cols, rows));
-    let program = std::fs::read_to_string(file).unwrap_or_else(|_| PROGRAM.to_string());
-    vm.eval_named(file, &program).unwrap();
+    if from_disk {
+        vm.eval_file(file, &std::fs::read_to_string(file).unwrap()).unwrap();
+    } else {
+        vm.eval_named(file, PROGRAM).unwrap();
+    }
     let keyboard = tty::events(&mut vm);
     for key in keys {
         match (key.strip_prefix(' '), key.strip_prefix("ctrl-")) {
@@ -543,7 +553,52 @@ fn text_that_will_not_do_is_refused_and_the_editor_stays() {
     assert_eq!(transcript(&screen), ["! not accepted: (not-a-definition-of area)"]);
     assert!(text(&screen).contains("┌editing area"), "{screen:#?}");
 
+    // something more after the definition, which would go into the file
+    // without ever being read
+    let mut keys = editing("shape/unit");
+    keys.extend(["end", " (define other 2)", "ctrl-s"]);
+    let screen = run_browser_on(&file, 100, 40, &keys, true);
+    assert_eq!(transcript(&screen), ["! not accepted: (text-after-definition \"(define other 2)\")"]);
+    assert!(text(&screen).contains("┌editing shape/unit"), "{screen:#?}");
+
     assert_eq!(std::fs::read_to_string(&file).unwrap(), PROGRAM);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn an_edit_that_fails_when_evaluated_changes_nothing() {
+    // (define shape/unit (car 5)) reads, and defines the right name, but
+    // cannot be evaluated. The old definition is still the one running, so
+    // its text must still be the one remembered: the editor opened again
+    // shows it, and a later save writes it.
+    let file = program_file("rejected");
+    let mut keys = editing("shape/unit");
+    keys.extend(["end", "backspace", "backspace", " (car 5))", "ctrl-s"]);
+    // give up, open the editor again, and make a change that will do
+    keys.extend(["escape", "enter", "end", "backspace", "backspace", " 7)", "ctrl-s"]);
+    let screen = run_browser_on(&file, 100, 40, &keys, true);
+    let lines = transcript(&screen);
+    assert_eq!(lines[0], "! not accepted: (not-a-pair 5)");
+    assert!(lines[1].starts_with("accepted shape/unit, saved to slight-browser-"), "{lines:?}");
+    assert_eq!(source(&screen), ["(define shape/unit 7)"]);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(saved, PROGRAM.replace("(define shape/unit 1)", "(define shape/unit 7)"));
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn a_library_is_not_saved_over_a_file_of_its_name() {
+    // PROGRAM loaded under a name, as Prelude is, while a file of that
+    // name exists and belongs to somebody else. Whether to save used to be
+    // decided by whether such a file could be read.
+    let file = program_file("library");
+    std::fs::write(&file, "somebody's notes\n").unwrap();
+    let mut keys = editing("shape/unit");
+    keys.extend(["end", "backspace", "backspace", " 7)", "ctrl-s"]);
+    let screen = run_browser_from(&file, false, 100, 40, &keys, true);
+    let lines = transcript(&screen);
+    assert!(lines[0].starts_with("accepted shape/unit, not saved: "), "{lines:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "somebody's notes\n");
     std::fs::remove_file(file).unwrap();
 }
 
