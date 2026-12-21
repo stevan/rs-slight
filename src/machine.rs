@@ -25,8 +25,9 @@ use crate::reader::Reader;
 use crate::resolver::*;
 use crate::word::*;
 
-/// Free cells kept in hand at the start of every step. A step that needs
-/// more than this simply grows the heap.
+/// Free cells kept in hand at the start of every step, to begin with. A
+/// step that needs more grows the heap, and the reserve is raised to what
+/// that step needed: see `Vm::reserve`.
 const RESERVE: usize = 32;
 
 pub const PRELUDE: &str = include_str!("../lib/Prelude.slight");
@@ -111,6 +112,11 @@ pub struct Vm {
 
     /// Collect before every step. Slow; flushes out rooting mistakes.
     pub gc_stress: bool,
+    /// Free cells kept in hand at the start of every step: the most any one
+    /// step has been seen to need. A step that needs more than is free
+    /// makes the heap grow, and cells once added are never given back, so
+    /// each size of step may do that only once.
+    pub reserve: usize,
     pub steps: u64,
     /// When set, counts machine steps by the function whose code is being
     /// evaluated. Slow; for finding out where a program spends its steps.
@@ -155,7 +161,7 @@ pub struct Vm {
 impl Vm {
     pub fn new() -> Vm {
         let mut vm = Vm {
-            heap: Heap::new(1024),
+            heap: Heap::new(6144),
             symbols: Vec::new(),
             symbol_ids: HashMap::new(),
             globals: Vec::new(),
@@ -212,6 +218,7 @@ impl Vm {
             k: Word::NIL,
             m: Word::NIL,
             gc_stress: false,
+            reserve: RESERVE,
             steps: 0,
             profile: None,
             out: Box::new(std::io::stdout()),
@@ -539,12 +546,27 @@ impl Vm {
         self.cancel_timers(None);
         self.scheds.clear(); // none outlives the form that made it
         self.eval(code, Word::NIL);
+        // If the free list ran out while this form was being read, that
+        // was the reader and not a step: collect, and leave the reserve.
+        if self.heap.overdraft() > 0 {
+            self.collect();
+        }
+        let mut free_before = self.heap.free_count();
         loop {
             // The only place collection happens: between steps, when every
             // live reference is in a register or the global table.
-            if self.gc_stress || self.heap.free_count() < RESERVE || self.heap.text_pressure() {
+            if self.gc_stress || self.heap.free_count() < self.reserve || self.heap.collection_due() {
+                // If the last step ran the free list out, the heap grew to
+                // let it finish. Keep in hand from now on what that step
+                // had and what it was given, so that a step of its size
+                // never grows the heap again.
+                let overdraft = self.heap.overdraft();
+                if overdraft > 0 {
+                    self.reserve = self.reserve.max(free_before + overdraft);
+                }
                 self.collect();
             }
+            free_before = self.heap.free_count();
             self.steps += 1;
             if self.steps & 0xfff == 0 && self.io.interrupted() {
                 self.fault_site = Word::NIL;
@@ -603,10 +625,13 @@ impl Vm {
             }
         }
         // If a collection frees little, the next one is close behind. Grow
-        // so the collector's work stays proportional to allocation.
+        // so the collector's work stays proportional to allocation, and so
+        // that there is always more free than the reserve: otherwise every
+        // step would collect.
         let capacity = self.heap.dynamic_capacity();
-        if !self.gc_stress && self.heap.free_count() < capacity / 4 {
-            self.heap.grow(capacity / 2);
+        let (free, wanted) = (self.heap.free_count(), (capacity / 4).max(self.reserve * 2));
+        if !self.gc_stress && free < wanted {
+            self.heap.grow((capacity / 2).max(wanted - free));
         }
     }
 

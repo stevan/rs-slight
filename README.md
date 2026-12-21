@@ -545,6 +545,7 @@ Release build on x86-64 Linux, one run each:
 | `fib 25` (5.6M steps) | 0.06 s; the heap does not grow beyond the libraries |
 | 100,000 parked continuations | 10 cells (90 bytes) each |
 | 1,000,000-iteration tail loop | the heap is no larger than after 1,000 iterations (asserted in the tests) |
+| 16,000 turns of a loop that allocates a different amount each time, with the same data live throughout | the heap is within 512 cells of an idle machine's (asserted in the tests) |
 | `proc/ask`, against a send and a `proc/recv` to the same process | 275 machine steps against 131 |
 | `proc/ask-within` | 346 machine steps |
 | A spawn, a join and an exit | 704 machine steps |

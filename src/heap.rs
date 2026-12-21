@@ -45,6 +45,12 @@ pub struct Heap {
     meta: Vec<u8>,
     free_head: u32,
     free_count: usize,
+    /// Cells added since the last collection because the free list ran out
+    /// in the middle of a step.
+    overdraft: usize,
+    /// A collection is owed at the next step although cells are not short:
+    /// the free list ran out, or a burst of text was allocated.
+    due: bool,
     work: Vec<u32>,
     text: Vec<u8>,
     text_live: usize,
@@ -74,6 +80,8 @@ impl Heap {
             meta: Vec::new(),
             free_head: NONE,
             free_count: 0,
+            overdraft: 0,
+            due: false,
             work: Vec::new(),
             text: Vec::new(),
             text_live: 0,
@@ -99,6 +107,11 @@ impl Heap {
     pub fn free_count(&self) -> usize {
         self.free_count
     }
+    /// Cells added since the last collection because the free list ran out
+    /// mid-step.
+    pub fn overdraft(&self) -> usize {
+        self.overdraft
+    }
     /// Cells available to the collector: everything but code.
     pub fn dynamic_capacity(&self) -> usize {
         self.cells.len() - self.perm_cells
@@ -115,10 +128,12 @@ impl Heap {
         self.text.len()
     }
 
-    /// True when enough text has been allocated since the last collection
-    /// that it is worth collecting even though cells are not short.
-    pub fn text_pressure(&self) -> bool {
-        self.text_new > self.text_live.max(64 * 1024)
+    /// True when it is worth collecting even though cells are not short:
+    /// the free list ran out in the middle of a step and the heap grew to
+    /// let it finish, or more text has been allocated since the last
+    /// collection than was live then (and at least 64 KB).
+    pub fn collection_due(&self) -> bool {
+        self.due
     }
 
     pub fn alloc_str(&mut self, s: &str) -> Word {
@@ -128,6 +143,9 @@ impl Heap {
         self.text.extend_from_slice(&(cell.index() as u32).to_le_bytes());
         self.text.extend_from_slice(s.as_bytes());
         self.text_new += 4 + s.len();
+        if self.text_new > self.text_live.max(64 * 1024) {
+            self.due = true;
+        }
         cell
     }
 
@@ -162,7 +180,13 @@ impl Heap {
         self.free_count += n;
     }
 
-    /// Never collects. If the free list is empty the heap grows.
+    /// Never collects. If the free list is empty the heap grows by what the
+    /// step turns out to need, not by a share of its size: 256 cells, then
+    /// as many again as it has already added, so a step that needs n more
+    /// cells adds fewer than 2n + 256. The machine sees the overdraft at the
+    /// next step and collects. Growing by a share of the heap here, with no
+    /// collection to follow, let a program with a few hundred live cells
+    /// reach hundreds of megabytes.
     pub fn alloc(&mut self, kind: u8, a: Word, b: Word) -> Word {
         if self.perm {
             if self.perm_next == self.perm_end {
@@ -185,7 +209,10 @@ impl Heap {
             return Word::cell(i as u32);
         }
         if self.free_head == NONE {
-            self.grow((self.cells.len() / 2).max(256));
+            let n = self.overdraft.max(256);
+            self.grow(n);
+            self.overdraft += n;
+            self.due = true;
         }
         let i = self.free_head as usize;
         self.free_head = self.cells[i][1].0;
@@ -234,6 +261,8 @@ impl Heap {
 
         self.free_head = NONE;
         self.free_count = 0;
+        self.overdraft = 0;
+        self.due = false;
         // Highest cell first, so that the free list hands out low cells
         // first. Code is never freed, so its blocks are stepped over whole:
         // a sweep costs by the cells that can be collected, not by how much
