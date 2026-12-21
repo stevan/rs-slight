@@ -299,7 +299,7 @@ fn about_lists_what_uses_a_name() {
     assert_eq!(show(&mut vm, "(sys/users :area)"), "(shape/square)");
     assert_eq!(show(&mut vm, "(sys/users :shape/square)"), "()");
     // through an alias, and not counting the alias itself
-    assert_eq!(show(&mut vm, "(member? :list/map (sys/users :list/foldr))"), "#t");
+    assert_eq!(show(&mut vm, "(member? :list/append (sys/users :list/foldr))"), "#t");
     assert_eq!(show(&mut vm, "(member? :foldr (sys/users :list/foldr))"), "#f");
     // a mention in a string or a comment is not a use
     vm.eval_named("more.slight", "(defun talks () \"area\") ; area\n(defun uses () (area 1 2))").unwrap();
