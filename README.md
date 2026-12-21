@@ -138,13 +138,14 @@ function chooses a method by the classes of its arguments, more than one
 of them if it likes, and a method can call the next most specific.
 
 ```lisp
-(define shape/any    (rec/define :shape/any () '(name)))
-(define shape/circle (rec/define :shape/circle :shape/any '(r)))
-(define shape/rect   (rec/define :shape/rect :shape/any '(w h)))
+(defrecord shape/any () (name))
+(defrecord shape/circle (shape/any) (r))
+(defrecord shape/rect (shape/any) (w h))
 
-(define shape/area (gen/define :shape/area 1))
-(gen/add shape/area '(shape/circle) (lambda (next c) (* 3 (* (rec/get c :r) (rec/get c :r)))))
-(gen/add shape/area '(shape/rect)   (lambda (next b) (* (rec/get b :w) (rec/get b :h))))
+;; (shape/area s) is how much room a shape takes up.
+(defgeneric shape/area (s))
+(defmethod shape/area ((c shape/circle)) (* 3 (* (rec/get c :r) (rec/get c :r))))
+(defmethod shape/area ((b shape/rect))   (* (rec/get b :w) (rec/get b :h)))
 
 (shape/area (shape/rect "box" 2 3))          ; 6
 (rec/with (shape/rect "box" 2 3) :w 10)      ; #<shape/rect "box" 10 3>
@@ -595,9 +596,7 @@ written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 ## Not here yet
 
 - Macros.
-- `defrecord`, `defgeneric` and `defmethod`: classes, generic functions
-  and methods are made by calling functions for now. Methods in the
-  browser, and records in `match`. See
+- The source of methods in the browser, and records in `match`. See
   [docs/records-design.md](docs/records-design.md).
 - Reclaiming code. What `code/eval` compiles is permanent, like all code, so a
   program that evaluates fresh text forever grows.

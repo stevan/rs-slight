@@ -11,8 +11,14 @@ For how to use them, see
 ## The picture
 
 ```
-   (define shape/circle (rec/define :shape/circle :shape/any '(r)))
-   (define shape/area   (gen/define :shape/area 1))
+   (defrecord shape/circle (shape/any) (r))
+   (defgeneric shape/area (s))
+   (defmethod shape/area ((c shape/circle)) ...)
+
+            │  the resolver rewrites each into a call
+            ▼
+   (define shape/circle (rec/define 'shape/circle 'shape/any '(r)))
+   (define shape/area   (gen/define 'shape/area 1))
    (gen/add shape/area '(shape/circle) (lambda (next c) ...))
 
             │                                    │
@@ -28,9 +34,9 @@ For how to use them, see
    one cell: (version . values)
 ```
 
-Two tables in the machine, two new kinds of value that can be called, and
-one new kind of cell. Nothing in the resolver and no new syntax: for now
-classes, generic functions and methods are made by calling functions.
+Two tables in the machine, two new kinds of value that can be called, one
+new kind of cell, and three forms in the resolver that are written with
+the functions underneath.
 
 ## What this is not
 
@@ -198,6 +204,52 @@ The arguments are given again in the call. CLOS's `call-next-method` can
 pass them on unseen, which here would need either a hidden closure for
 each call or a look up the stack.
 
+## The three forms
+
+There are no macros, so the forms are ones the resolver knows, as it
+knows `fork`. Each is rewritten into code that calls a function a program
+could call itself, and the resolver makes that code directly: nothing is
+built as data and resolved again.
+
+| Form | Becomes |
+|---|---|
+| `(defrecord name (parent) (slot ...))` | `(define name (rec/define 'name 'parent '(slot ...)))` |
+| `(defgeneric name (p q))` | `(define name (gen/define 'name 2))` |
+| `(defmethod name ((p class) q) body ...)` | `(gen/add name '(class any) (lambda (next p q) body ...))` |
+| `(next-method a b)`, in a method | `(gen/next next a b)` |
+
+**`defrecord` and `defgeneric` are definitions.** They end in the same
+code as `define`, so the name's text and the comment above it are
+remembered as for any definition, the browser shows them, and
+`sys/edit-source` accepts them. Like `alias` they are for the top level:
+what they define is in the machine's tables as well as in a variable, and
+a local variable for it would say something that is not so.
+
+**A generic function chooses by the parameters it is defined with**, up
+to four, not counting a rest parameter. A method must have as many. One
+that gives a parameter no class is for `any` there, so a generic function
+that takes three arguments and cares about the first has methods written
+`((w widget) rect focused)`. The classes of the other two are in the
+cache's key all the same, which costs an entry for each combination that
+occurs and nothing at the call.
+
+**`defmethod` is not a definition.** It is a call that adds to something
+already defined, and it is an error if the generic function is not. It
+could have made the generic function when there was none, as CLOS does.
+But a name has one definition as far as the source tables know, and the
+last method evaluated would have become it.
+
+**The next methods are a parameter with a name nobody can write.** The
+lambda a method becomes has one parameter before the method's own, named
+with a symbol that has spaces in it. `next-method` is a form only where
+that parameter is in scope, and refers to it as to any variable: so it
+works in a function made inside a method, and a method inside a method
+gets its own. Where a program has a variable called `next-method`, that
+is what the name means.
+
+**A method's function is named for its generic function**, so a trace
+through a method reads `in shape/area`.
+
 ## What it costs
 
 | | |
@@ -215,16 +267,17 @@ of this arrangement and not a law.
 
 ## Left out, and what each would take
 
-- **`defrecord`, `defgeneric` and `defmethod`.** There are no macros, so
-  these would be forms the resolver knows, as it knows `fork`: each is a
-  rewriting into the calls above. About 150 lines. A method's first
-  parameter, the next methods, would then be hidden behind a `next` form.
 - **Methods in the source tables.** A name has one definition as far as
   `sys/source`, `sys/edit-source`, `sys/users` and the browser know, and
   a generic function has one for each method. At present a class and a
-  generic function made with `define` have their definition and its
-  comment like anything else, and a method, added by a call, has none.
-  This is the larger piece of work.
+  generic function have their definition and its comment like anything
+  else, and a method, added by a call, has none: the browser says which
+  classes a generic function has methods for, and cannot show or edit
+  them. This is the larger piece of work.
+- **Checking a method against its generic function when it is read.**
+  A method with the wrong number of parameters is found when it is
+  added (`wrong-number-of-classes`), or, if the two differ only beyond
+  the parameters chosen by, when it is called.
 - **Records in `match`.** A pattern such as `(shape/rect _ w h)` would be
   the class and a pattern for the list of values. The values being a
   list is what makes it small.
@@ -248,5 +301,6 @@ of this arrangement and not a law.
 `rec_define`, `construct`, then `generic_call` and `applicable`. The
 places the rest of the machine knows about records are few: `apply` and
 `takes_a_list` in `src/machine.rs`, `lists_in` in `src/builtins.rs` for
-equality, and `open` in `src/printer.rs`. `tests/slight/records.slight`
+equality, `open` in `src/printer.rs`, and `resolve_defrecord`,
+`resolve_defgeneric` and `resolve_defmethod` in `src/resolver.rs`. `tests/slight/records.slight`
 shows everything in use.

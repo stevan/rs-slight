@@ -396,24 +396,22 @@ it. Left open:
 
 ## Records and generic functions: what is done and what is next
 
-The core is in (`src/records.rs`, `docs/records-design.md`): records with
-one parent, generic functions that choose by up to four arguments, and
-the next method. Everything is made by calling functions (`rec/define`,
-`gen/define`, `gen/add`). The owner chose immutable records with
-multimethods over objects with state, and single inheritance.
+Done (`src/records.rs`, `docs/records-design.md`): records with one
+parent, generic functions that choose by up to four arguments, the next
+method, and the forms `defrecord`, `defgeneric`, `defmethod` and
+`next-method`, which the resolver rewrites into calls of `rec/define`,
+`gen/define`, `gen/add` and `gen/next`. The owner chose immutable records
+with multimethods over objects with state, and single inheritance.
 
 What was planned to follow, in this order:
 
-1. **The three defining forms** (`defrecord`, `defgeneric`, `defmethod`)
-   in the resolver, as `fork` is: each a rewriting into the calls that
-   exist. The comment above a `defgeneric` is the documentation. A
-   method's first parameter, the next methods, wants hiding behind a
-   `next` form.
-2. **Methods in the source tables and the browser.** `defs` maps a name
+1. **Methods in the source tables and the browser.** `defs` maps a name
    to one span of text, and `sys/source`, `sys/edit-source`, `sys/users`,
    `code/reload` and the browser all rely on that. A generic function has
-   a definition for each method. This is the larger piece.
-3. **Records in `match`**, which is small because a record's values are
+   a definition for each method. This is the larger piece. Today the
+   browser says which classes a generic function has methods for and
+   cannot show them.
+2. **Records in `match`**, which is small because a record's values are
    a list.
 
 Not planned: more than one parent, methods for one particular value,

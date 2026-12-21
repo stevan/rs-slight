@@ -475,6 +475,26 @@ fn a_run_inside_an_evaluation_leaves_the_keys_alone() {
     );
 }
 
+#[test]
+fn a_class_and_a_generic_function_say_what_they_are() {
+    let mut vm = Vm::with_prelude();
+    tty::install(&mut vm, Mode::Test(10, 10));
+    vm.eval_named(
+        "pets.slight",
+        "(defrecord pet/any () (name))
+         (defrecord pet/dog (pet/any) (tricks))
+         (defgeneric pet/speak (p))
+         (defmethod pet/speak ((p pet/dog)) :woof)
+         (defmethod pet/speak (p) :nothing)",
+    )
+    .unwrap();
+    let kinds = vm.eval_str("(list (browser/kind :pet/dog) (browser/kind :pet/speak))").unwrap();
+    assert_eq!(
+        vm.show(kinds),
+        r#"("a class of records: pet/dog < pet/any < record < any" "a generic function, with methods for (pet/dog), (any)")"#
+    );
+}
+
 // -- editing ------------------------------------------------------------------
 
 /// A copy of PROGRAM in a real file, so that the browser can save to it.

@@ -632,13 +632,14 @@ list is simpler for a handful of entries.
 A record is a value with named slots, made from a class. Like everything
 else it is never changed: `rec/with` gives another record.
 
-`(rec/define name parent slots)` makes a class, and the class is a function
-that makes records: call it with a value for each slot, in order.
+`(defrecord name (parent) (slot ...))` defines a class, and the class is a
+function that makes records: call it with a value for each slot, in order.
+A class with no parent is written with `()` where the parent goes.
 
 ```lisp
-(define shape/any    (rec/define :shape/any () '(name)))
-(define shape/circle (rec/define :shape/circle :shape/any '(r)))
-(define shape/rect   (rec/define :shape/rect :shape/any '(w h)))
+(defrecord shape/any () (name))
+(defrecord shape/circle (shape/any) (r))
+(defrecord shape/rect (shape/any) (w h))
 (define b (shape/rect "box" 2 3))
 b                                    ; => #<shape/rect "box" 2 3>
 (rec/get b :h)                       ; => 3
@@ -654,8 +655,8 @@ Every value has a class, records or not, and `type/is?` asks whether a
 value is of a class or of one that inherits from it.
 
 ```lisp
-(define shape/any  (rec/define :shape/any () '(name)))
-(define shape/rect (rec/define :shape/rect :shape/any '(w h)))
+(defrecord shape/any () (name))
+(defrecord shape/rect (shape/any) (w h))
 (define b (shape/rect "box" 2 3))
 (type/class b)                       ; => shape/rect
 (rec/ancestors b)                    ; => (shape/rect shape/any record any)
@@ -669,55 +670,59 @@ The classes of other values are the names `type/of` gives, with three
 over them: `list` over `cons` and `nil`; `function` over `lambda`,
 `builtin`, `generic` and `class`; and `any` over everything.
 
-A generic function is one name for several functions, its methods.
-`(gen/define name n)` makes one that chooses by the classes of its first
-`n` arguments, and `(gen/add generic classes function)` gives it a method
-for arguments of those classes.
+A generic function is one name for several functions, its methods, and
+chooses among them by the classes of its arguments.
+`(defgeneric name (parameter ...))` defines one, and the comment above it
+is its documentation. `(defmethod name ((parameter class) ...) body ...)`
+gives it a method for arguments of those classes.
 
 ```lisp
-(define shape/any    (rec/define :shape/any () '(name)))
-(define shape/circle (rec/define :shape/circle :shape/any '(r)))
-(define shape/rect   (rec/define :shape/rect :shape/any '(w h)))
+(defrecord shape/any () (name))
+(defrecord shape/circle (shape/any) (r))
+(defrecord shape/rect (shape/any) (w h))
 
-(define shape/area (gen/define :shape/area 1))
-(gen/add shape/area '(shape/circle) (lambda (next c) (* 3 (* (rec/get c :r) (rec/get c :r)))))
-(gen/add shape/area '(shape/rect)   (lambda (next b) (* (rec/get b :w) (rec/get b :h))))
+;; (shape/area s) is how much room a shape takes up.
+(defgeneric shape/area (s))
+(defmethod shape/area ((c shape/circle)) (* 3 (* (rec/get c :r) (rec/get c :r))))
+(defmethod shape/area ((b shape/rect))   (* (rec/get b :w) (rec/get b :h)))
 
 (shape/area (shape/rect "box" 2 3))  ; => 6
 (map shape/area (list (shape/circle "dot" 2) (shape/rect "box" 2 3)))   ; => (12 6)
 (try (lambda () (shape/area 5)) cdr) ; => (no-method (shape/area num))
+(sys/doc :shape/area)                ; => "(shape/area s) is how much room a shape takes up."
 ```
 
-A method's first parameter is not one of the arguments. It is the methods
-after this one, for `(gen/next next argument ...)`, which calls the next
-most specific. The most specific method is the one whose class is nearest
-the argument's own.
+A parameter written as a name alone is of the class `any`. Of the methods
+that apply, the one called is the most specific: the one whose class is
+nearest the argument's own. In its body `(next-method argument ...)` calls
+the next most specific, and the arguments are given again.
 
 ```lisp
-(define shape/any    (rec/define :shape/any () '(name)))
-(define shape/rect   (rec/define :shape/rect :shape/any '(w h)))
-(define shape/square (rec/define :shape/square :shape/rect '()))
+(defrecord shape/any () (name))
+(defrecord shape/rect (shape/any) (w h))
+(defrecord shape/square (shape/rect) ())
 
-(define describe (gen/define :describe 1))
-(gen/add describe '(any)          (lambda (next x) (list :a-thing)))
-(gen/add describe '(shape/any)    (lambda (next s) (cons (rec/get s :name) (gen/next next s))))
-(gen/add describe '(shape/square) (lambda (next s) (cons :square (gen/next next s))))
+(defgeneric describe (x))
+(defmethod describe (x)                (list :a-thing))
+(defmethod describe ((s shape/any))    (cons (rec/get s :name) (next-method s)))
+(defmethod describe ((s shape/square)) (cons :square (next-method s)))
 
 (describe (shape/square "tile" 4 4)) ; => (square "tile" a-thing)
 (describe (shape/rect "box" 2 3))    ; => ("box" a-thing)
 (describe 42)                        ; => (a-thing)
 ```
 
-With more than one argument to choose by, the first decides first: a
-method nearer in its first class comes before one nearer in its second.
+A generic function chooses by every parameter it is defined with, up to
+four, not counting a rest parameter. The first decides first: a method
+nearer in its first class comes before one nearer in its second.
 
 ```lisp
-(define a (rec/define :a () '()))
-(define b (rec/define :b :a '()))
-(define meet (gen/define :meet 2))
-(gen/add meet '(a a) (lambda (next x y) (list :a-a)))
-(gen/add meet '(b a) (lambda (next x y) (cons :b-a (gen/next next x y))))
-(gen/add meet '(a b) (lambda (next x y) (cons :a-b (gen/next next x y))))
+(defrecord a () ())
+(defrecord b (a) ())
+(defgeneric meet (x y))
+(defmethod meet ((x a) (y a)) (list :a-a))
+(defmethod meet ((x b) (y a)) (cons :b-a (next-method x y)))
+(defmethod meet ((x a) (y b)) (cons :a-b (next-method x y)))
 (meet (b) (b))                       ; => (b-a a-b a-a)
 (meet (a) (b))                       ; => (a-b a-a)
 ```
@@ -728,6 +733,25 @@ read by name as they were, and methods for the class apply to it still.
 Defining a generic function again keeps its methods, and a method for the
 same classes as one it has takes that one's place.
 
+The three forms are written with functions, which a program can call
+itself. `(rec/define name parent slots)` gives a class,
+`(gen/define name n)` a generic function that chooses by its first `n`
+arguments, and `(gen/add generic classes function)` adds a method. There
+the function's first parameter is the methods after it, and
+`(gen/next next argument ...)` is what `next-method` becomes.
+
+```lisp
+(define point (rec/define :point () '(x y)))
+(define total (gen/define :total 1))
+(gen/add total '(point) (lambda (next p) (+ (rec/get p :x) (rec/get p :y))))
+(gen/add total '(list)  (lambda (next xs) (if (nil? xs) 0 (+ (total (car xs)) (total (cdr xs))))))
+(total (list (point 1 2) (point 3 4)))    ; => 10
+(gen/methods total)                       ; => ((point) (list))
+```
+
+- `defrecord` and `defgeneric` are for the top level, as `alias` is.
+  `defrecord-` and `defgeneric-` make private names. A `defmethod` may be
+  anywhere, but the generic function must already be defined.
 - A record costs one cell and one for each slot; a dictionary with the
   same five keys, fifteen times as much. Use a record for a few named
   things, and a dictionary for a table.
@@ -735,6 +759,8 @@ same classes as one it has takes that one's place.
 - A record is not a dictionary key.
 - `match` does not take records apart yet. `rec/get`, or `rec/values`
   and a pattern for the list, does.
+- The browser shows a class and a generic function with their comment
+  and source, but not the methods' source yet.
 - [records-design.md](records-design.md) says how this is built.
 
 ## Errors

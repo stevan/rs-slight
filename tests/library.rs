@@ -416,11 +416,14 @@ fn a_generic_call_is_no_more_steps_than_a_plain_one() {
     let steps = |call: &str, n: u32| {
         let mut vm = Vm::with_prelude();
         vm.eval_str(
-            "(define thing (rec/define :thing () '(n)))
+            "(defrecord thing () (n))
              (define t (thing 7))
              (define size (gen/define :size 1))
              (gen/add size '(thing) (lambda (next x) 1))
-             (defun plain (next x) 1)",
+             (defun plain (next x) 1)
+             (defgeneric measure (x))
+             (defmethod measure ((x thing)) 1)
+             (defun plain-one (x) 1)",
         )
         .unwrap();
         let before = vm.steps;
@@ -433,6 +436,10 @@ fn a_generic_call_is_no_more_steps_than_a_plain_one() {
     let each = |call: &str| (steps(call, 1100) - steps(call, 100)) / 1000;
     let (generic, plain) = (each("(size t)"), each("(plain () t)"));
     assert!(generic <= plain, "a generic call is {generic} steps a turn and a plain one {plain}");
+    // A method written with defmethod has the same parameters as a plain
+    // function would: the one before them costs no step.
+    let (method, plain) = (each("(measure t)"), each("(plain-one t)"));
+    assert_eq!(method, plain, "a call of a method against a call of a plain function, in steps a turn");
 }
 
 #[test]

@@ -635,7 +635,18 @@ impl Vm {
                 let sp = self.special;
                 let parts = self.as_list(datum).unwrap_or_default();
                 let defines = parts.first().and_then(|w| w.as_imm(SUB_SYM)).is_some_and(|head| {
-                    [sp.define, sp.defun, sp.define_private, sp.defun_private, sp.alias].contains(&head)
+                    [
+                        sp.define,
+                        sp.defun,
+                        sp.define_private,
+                        sp.defun_private,
+                        sp.alias,
+                        sp.defrecord,
+                        sp.defrecord_private,
+                        sp.defgeneric,
+                        sp.defgeneric_private,
+                    ]
+                    .contains(&head)
                 });
                 if !defines || parts.get(1).and_then(|w| w.as_imm(SUB_SYM)) != Some(name) {
                     return self.raise("not-a-definition-of", x);

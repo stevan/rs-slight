@@ -251,6 +251,27 @@ impl Vm {
                 if s == sp.do_ {
                     return self.resolve_seq(&items[1..], scope, top);
                 }
+                if s == sp.defrecord || s == sp.defrecord_private {
+                    return self.resolve_defrecord(d, &items, s == sp.defrecord_private, top);
+                }
+                if s == sp.defgeneric || s == sp.defgeneric_private {
+                    return self.resolve_defgeneric(d, &items, s == sp.defgeneric_private, top);
+                }
+                if s == sp.defmethod {
+                    return self.resolve_defmethod(d, &items, scope);
+                }
+                if s == sp.next_method {
+                    // (next-method argument ...), in a method: call the
+                    // next one, with the methods after that
+                    if self.local(sp.next_methods, scope).is_none() {
+                        return bad(self, "next-method is for the body of a method");
+                    }
+                    let mut arguments = vec![self.variable(sp.next_methods, scope)?];
+                    for item in &items[1..] {
+                        arguments.push(self.resolve(*item, scope, false)?);
+                    }
+                    return Ok(self.call(sp.gen_next, &arguments));
+                }
                 let private = s == sp.define_private || s == sp.defun_private;
                 let is_define = s == sp.let_ || s == sp.define || s == sp.define_private;
                 let is_defun = s == sp.defun || s == sp.defun_private;
@@ -301,14 +322,7 @@ impl Vm {
                         self.unalias(name);
                         self.resolve_lambda(None, name, items[2], &items[3..], scope)?
                     };
-                    if private {
-                        self.private.insert(name);
-                    } else {
-                        self.private.remove(&name);
-                    }
-                    self.note_definition(name);
-                    let g = Word::global(self.global_id(name));
-                    return Ok(self.code(&[Word::op(OP_DEFINE), g, value]));
+                    return Ok(self.definition_of(name, private, value));
                 }
             }
         }
@@ -317,6 +331,126 @@ impl Vm {
             call.push(self.resolve(it, scope, false)?);
         }
         Ok(self.code(&call))
+    }
+
+    /// The code that gives a global its value, with the name noted as
+    /// defined here, and as private or not.
+    fn definition_of(&mut self, name: u32, private: bool, value: Word) -> Word {
+        if private {
+            self.private.insert(name);
+        } else {
+            self.private.remove(&name);
+        }
+        self.note_definition(name);
+        let g = Word::global(self.global_id(name));
+        self.code(&[Word::op(OP_DEFINE), g, value])
+    }
+
+    /// Something quoted, as code. `datum` is already permanent, or is not
+    /// a cell at all.
+    fn quoted(&mut self, datum: Word) -> Word {
+        self.code(&[Word::op(OP_QUOTE), datum])
+    }
+
+    /// The symbols in a list, for one of the defining forms.
+    fn names(&self, list: Word, form: Word) -> Result<Vec<u32>, String> {
+        let names: Option<Vec<u32>> = self.items(list)?.iter().map(|item| item.as_imm(SUB_SYM)).collect();
+        names.ok_or_else(|| format!("a name is not a symbol: {}", self.show(form)))
+    }
+
+    /// `(defrecord name (parent) (slot ...))` as
+    /// `(define name (rec/define 'name 'parent '(slot ...)))`. With `()`
+    /// for `(parent)` the class has no parent.
+    fn resolve_defrecord(&mut self, form: Word, items: &[Word], private: bool, top: bool) -> Res {
+        let word = self.symbols[items[0].as_imm(SUB_SYM).unwrap() as usize].clone();
+        let bad = |vm: &Vm, what: &str| Err(format!("{word} {what}: {}", vm.show(form)));
+        if !top {
+            return bad(self, "is for the top level");
+        }
+        let (Some(name), 4) = (items.get(1).and_then(|n| n.as_imm(SUB_SYM)), items.len()) else {
+            return bad(self, "expects (name (parent) (slot ...))");
+        };
+        let parents = self.names(items[2], form)?;
+        let slots = self.names(items[3], form)?;
+        if parents.len() > 1 {
+            return bad(self, "allows one parent");
+        }
+        let parent = parents.first().map_or(Word::NIL, |&parent| Word::sym(parent));
+        let slots: Vec<Word> = slots.into_iter().map(Word::sym).collect();
+        let slots = self.code(&slots);
+        let arguments = [self.quoted(Word::sym(name)), self.quoted(parent), self.quoted(slots)];
+        let value = self.call(self.special.rec_define, &arguments);
+        self.unalias(name);
+        Ok(self.definition_of(name, private, value))
+    }
+
+    /// `(defgeneric name (parameter ...))` as `(define name (gen/define
+    /// 'name n))`, where n is how many parameters there are before any
+    /// rest parameter, and four at most. The parameters are otherwise only
+    /// for whoever reads the definition.
+    fn resolve_defgeneric(&mut self, form: Word, items: &[Word], private: bool, top: bool) -> Res {
+        let word = self.symbols[items[0].as_imm(SUB_SYM).unwrap() as usize].clone();
+        let bad = |vm: &Vm, what: &str| Err(format!("{word} {what}: {}", vm.show(form)));
+        if !top {
+            return bad(self, "is for the top level");
+        }
+        let (Some(name), 3) = (items.get(1).and_then(|n| n.as_imm(SUB_SYM)), items.len()) else {
+            return bad(self, "expects (name (parameter ...))");
+        };
+        let parameters = self.names(items[2], form)?;
+        let required = parameters.iter().filter(|&&p| !self.symbols[p as usize].starts_with("...")).count();
+        if required == 0 {
+            return bad(self, "needs a parameter to choose a method by");
+        }
+        let chosen = Word::int(required.min(crate::records::MAX_CHOSEN) as i32).unwrap();
+        let arguments = [self.quoted(Word::sym(name)), chosen];
+        let value = self.call(self.special.gen_define, &arguments);
+        self.unalias(name);
+        Ok(self.definition_of(name, private, value))
+    }
+
+    /// `(defmethod name ((p class) q ...) body ...)` as
+    /// `(gen/add name '(class any ...) (lambda (next p q ...) body ...))`.
+    /// A parameter written as a name alone is of the class `any`. The
+    /// first parameter of the lambda is one no program can name; the form
+    /// `(next-method ...)` in the body is what uses it.
+    fn resolve_defmethod(&mut self, form: Word, items: &[Word], scope: &mut Vec<u32>) -> Res {
+        let bad = |vm: &Vm, what: &str| Err(format!("defmethod {what}: {}", vm.show(form)));
+        let (Some(name), true) = (items.get(1).and_then(|n| n.as_imm(SUB_SYM)), items.len() >= 4) else {
+            return bad(self, "expects (name ((parameter class) ...) body ...)");
+        };
+        let sp = self.special;
+        let mut parameters = vec![Word::sym(sp.next_methods)];
+        let mut classes = Vec::new();
+        for (place, &parameter) in self.items(items[2])?.iter().enumerate() {
+            let choosing = place < crate::records::MAX_CHOSEN;
+            if let Some(plain) = parameter.as_imm(SUB_SYM) {
+                parameters.push(parameter);
+                if choosing && !self.symbols[plain as usize].starts_with("...") {
+                    classes.push(Word::sym(sp.any));
+                }
+                continue;
+            }
+            let pair = if self.heap.is(parameter, PAIR) { self.items(parameter)? } else { Vec::new() };
+            match pair.as_slice() {
+                [name, class] if name.as_imm(SUB_SYM).is_some() && class.as_imm(SUB_SYM).is_some() => {
+                    if !choosing {
+                        return bad(self, "chooses by its first four parameters at most");
+                    }
+                    parameters.push(*name);
+                    classes.push(*class);
+                }
+                _ => return bad(self, "expects each parameter as a name or (name class)"),
+            }
+        }
+        if classes.is_empty() {
+            return bad(self, "needs a parameter to be chosen by");
+        }
+        let generic = self.variable(name, scope)?;
+        let classes = self.code(&classes);
+        let classes = self.quoted(classes);
+        let function = self.resolve_lambda_of(None, name, &parameters, &items[3..], scope)?;
+        Ok(self.call(sp.gen_add, &[generic, classes, function]))
     }
 
     /// Where a name is in the scope, if a local variable is what it means
@@ -681,6 +815,19 @@ impl Vm {
         body: &[Word],
         scope: &mut Vec<u32>,
     ) -> Res {
+        let params = self.items(params)?;
+        self.resolve_lambda_of(name, label, &params, body, scope)
+    }
+
+    /// As `resolve_lambda`, with the parameters already out of their list.
+    fn resolve_lambda_of(
+        &mut self,
+        name: Option<u32>,
+        label: u32,
+        params: &[Word],
+        body: &[Word],
+        scope: &mut Vec<u32>,
+    ) -> Res {
         let first_cell = self.heap.perm_mark();
         let outer = scope.len();
         let (nfixed, flags) = self.parameters(name, params, scope)?;
@@ -694,8 +841,7 @@ impl Vm {
     /// Add a function's own name, if it has a self slot, and its parameters
     /// to the scope. Gives the count of fixed parameters and the flags, as
     /// a LAMBDA node holds them. On an error the scope is as it was.
-    fn parameters(&mut self, name: Option<u32>, params: Word, scope: &mut Vec<u32>) -> Result<(Word, Word), String> {
-        let params = self.items(params)?;
+    fn parameters(&mut self, name: Option<u32>, params: &[Word], scope: &mut Vec<u32>) -> Result<(Word, Word), String> {
         let outer = scope.len();
         if let Some(n) = name {
             scope.push(n);
@@ -739,7 +885,8 @@ impl Vm {
         let base = scope.len();
         let mut nodes = Vec::new();
         for &(_, name, params, _) in members {
-            let (nfixed, flags) = self.parameters(Some(name), params, scope)?;
+            let params = self.items(params)?;
+            let (nfixed, flags) = self.parameters(Some(name), &params, scope)?;
             scope.truncate(base);
             nodes.push((name, self.code(&[Word::op(OP_LAMBDA), nfixed, flags, Word::NIL])));
         }
@@ -749,7 +896,7 @@ impl Vm {
             let outer = self.cur_line;
             self.cur_line = self.line_of(form);
             let first_cell = self.heap.perm_mark();
-            let resolved = match self.parameters(Some(name), params, scope) {
+            let resolved = match self.items(params).and_then(|params| self.parameters(Some(name), &params, scope)) {
                 Ok(_) => self.resolve_seq(body, scope, false),
                 Err(e) => Err(e),
             };

@@ -39,6 +39,49 @@
 (gen/add kind '(function) (lambda (next x) :function))
 (gen/add kind '(record)   (lambda (next x) :record))
 
+;; The same again with the defining forms.
+
+;; A pet has a name.
+(defrecord pet/any () (name))
+(defrecord pet/dog (pet/any) (tricks))
+(defrecord pet/puppy (pet/dog) ())
+(defrecord- pet/secret () (code))
+
+;; (pet/speak p) is what a pet says.
+(defgeneric pet/speak (p))
+(defmethod pet/speak (x) (list :silence))
+(defmethod pet/speak ((p pet/any)) (cons (rec/get p :name) (next-method p)))
+(defmethod pet/speak ((p pet/puppy)) (cons :yip (next-method p)))
+
+(defgeneric pet/greet (a b))
+(defmethod pet/greet (a b)                     (list :meet))
+(defmethod pet/greet ((a pet/any) (b pet/any)) (cons :sniff (next-method a b)))
+(defmethod pet/greet ((a pet/dog) b)           (cons :wag (next-method a b)))
+(defmethod pet/greet (a (b pet/puppy))         (cons :play (next-method a b)))
+
+(defgeneric pet/alone (p))
+(defmethod pet/alone ((p pet/dog)) (next-method p))
+
+;; chosen by its two parameters, though no method cares about the second;
+;; the rest are passed on
+(defgeneric pet/teach (p trick ...more))
+(defmethod pet/teach ((p pet/dog) trick ...more)
+    (rec/with p :tricks (cons trick (append more (rec/get p :tricks)))))
+
+(defgeneric- pet/hidden (p))
+(defmethod pet/hidden (p) :found)
+
+;; a function made in a method reaches the next method when it is called
+(defgeneric pet/later (p))
+(defmethod pet/later (x) :at-last)
+(defmethod pet/later ((p pet/any)) (lambda () (next-method p)))
+
+(define rex (pet/dog "rex" ()))
+(define pip (pet/puppy "pip" ()))
+
+;; What the resolver says of a form that is wrong.
+(define refused (lambda (text) (try (lambda () (code/eval (code/parse text))) caddr)))
+
 (define attempt (lambda (thunk) (try thunk cdr)))
 
 (run-tests (list
@@ -150,4 +193,45 @@
                   (attempt (lambda () (rec/get c :colour)))))
         (list 2 5 :red '(name r) '(name colour r) 12 75 #true #true '(no-slot colour))
         "a new version of a class, and a record of the old one")
+
+    (diag "defrecord, defgeneric and defmethod")
+    (is (list rex pip) (list (pet/dog "rex" ()) (pet/puppy "pip" ())) "a class defined with defrecord makes records")
+    (is (list (rec/slots pet/puppy) (rec/ancestors pip)) '((name tricks) (pet/puppy pet/dog pet/any record any)) "with a parent")
+    (is (map pet/speak (list pip rex 5)) '((yip "pip" silence) ("rex" silence) (silence)) "methods, and next-method")
+    (is (gen/methods pet/speak) '((any) (pet/any) (pet/puppy)) "a parameter with no class is for any")
+    (is (list (pet/greet rex pip) (pet/greet pip rex) (pet/greet (pet/any "cat") pip) (pet/greet (pet/any "cat") (pet/any "fish")))
+        '((wag sniff play meet) (wag sniff meet) (sniff play meet) (sniff meet))
+        "chosen by two parameters: the first decides before the second")
+    (is (pet/teach rex :sit :stay :roll) (pet/dog "rex" '(sit stay roll)) "a rest parameter is not chosen by")
+    (is ((pet/later rex)) :at-last "next-method in a function made by a method")
+    (is (list (sys/private? :pet/secret) (sys/private? :pet/hidden) (sys/private? :pet/any) (pet/hidden 1))
+        (list #true #true #false :found)
+        "defrecord- and defgeneric- make private names")
+    (is (try (lambda () (pet/teach 5 :sit)) cdr) '(no-method (pet/teach num sym)) "no method")
+    (is (try (lambda () (pet/alone rex)) cdr) '(no-next-method ()) "next-method when there is none")
+
+    (diag "forms that are wrong")
+    (is (refused "(defrecord a (b c) ())") "defrecord allows one parent: (defrecord a (b c) ())" "two parents")
+    (is (refused "(defrecord a () (1))") "a name is not a symbol: (defrecord a () (1))" "a slot that is not a name")
+    (is (refused "(defrecord a ())") "defrecord expects (name (parent) (slot ...)): (defrecord a ())" "no slots given")
+    (is (refused "(lambda () (defrecord a () ()))") "defrecord is for the top level: (defrecord a () ())" "defrecord in a function")
+    (is (refused "(lambda () (defgeneric g (a)))") "defgeneric is for the top level: (defgeneric g (a))" "defgeneric in a function")
+    (is (refused "(defgeneric g ())") "defgeneric needs a parameter to choose a method by: (defgeneric g ())" "nothing to choose by")
+    (is (refused "(defgeneric g (...all))") "defgeneric needs a parameter to choose a method by: (defgeneric g (...all))" "only a rest parameter")
+    (is (refused "(defmethod pet/speak ((a b c)) 1)")
+        "defmethod expects each parameter as a name or (name class): (defmethod pet/speak ((a b c)) 1)"
+        "a parameter of three parts")
+    (is (refused "(defmethod pet/speak (a b c d (e pet/any)) 1)")
+        "defmethod chooses by its first four parameters at most: (defmethod pet/speak (a b c d (e pet/any)) 1)"
+        "a class for a fifth parameter")
+    (is (refused "(defmethod pet/speak (p))") "defmethod expects (name ((parameter class) ...) body ...): (defmethod pet/speak (p))" "no body")
+    (is (refused "(next-method 1)") "next-method is for the body of a method: (next-method 1)" "next-method outside a method")
+    (is (attempt (lambda () (code/eval (code/parse "(defmethod pet/speak ((a pet/any) (b pet/any)) 1)"))))
+        '(wrong-number-of-classes (pet/any pet/any))
+        "a method with more parameters than its generic function chooses by")
+    (is (attempt (lambda () (code/eval (code/parse "(defmethod pet/nothing ((a pet/any)) 1)"))))
+        '(unbound pet/nothing)
+        "a method of nothing")
+    (is (attempt (lambda () (code/eval (code/parse "(defmethod pet/speak ((a pet/typo)) 1)")))) '(no-class pet/typo) "a method for a class there is not")
+    (is (do (let next-method (lambda (x) (list :mine x))) (next-method 1)) '(mine 1) "next-method is an ordinary name where a variable has it")
 ))
