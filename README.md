@@ -548,7 +548,7 @@ Release build on x86-64 Linux, one run each:
 | 16,000 turns of a loop that allocates a different amount each time, with the same data live throughout | the heap is within 512 cells of an idle machine's (asserted in the tests) |
 | `proc/ask`, against a send and a `proc/recv` to the same process | 275 machine steps against 131 |
 | `proc/ask-within` | 346 machine steps |
-| A spawn, a join and an exit | 704 machine steps |
+| A spawn, a join and an exit | 736 machine steps |
 | A clause of a `match`, whatever its pattern | one machine step |
 | `proc/join-all`, against `proc/join` on each in turn | about 240 machine steps more for each process |
 | 1,000,000 addresses held at once | 48 bytes each, with the list that holds them |

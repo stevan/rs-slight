@@ -122,7 +122,7 @@ builtins! {
     Now "io/now" 0, "(io/now)", "Milliseconds since the start of 1970.";
     Localtime "io/localtime" 0, "(io/localtime)", "The date and time, in UTC, as a string.";
     IoSubmit "io/submit" 1, "(io/submit request)", "Start an operation and give its ticket at once. Requests: (sleep ms) (slurp path) (spew path data) (read-line) (next stream). A request that makes no sense gives (error payload) instead of a ticket. Used by the scheduler; programs call io/sleep and the like.";
-    IoPoll "io/poll" 1, "(io/poll ms)", "The next finished operation, as (ticket result), waiting at most ms milliseconds; () if there is none. With () for ms, waits as long as anything is outstanding. Gives #true when what finished was a timer set with proc/after, which has been dealt with.";
+    IoPoll "io/poll" 1, "(io/poll ms)", "The next finished operation of those started with io/submit, as (ticket result), waiting at most ms milliseconds; () if there is none. With () for ms, waits as long as any of them is outstanding. What a scheduler started is its own, and is not given here.";
     IoCancel "io/cancel" 1, "(io/cancel ticket)", "Lose interest in an operation. Gives the ticket.";
     IoPending "io/pending" 0, "(io/pending)", "How many operations are outstanding.";
 
@@ -156,6 +156,7 @@ builtins! {
     // ctl/
     Handle "ctl/handle" 2, "(ctl/handle thunk handler)", "Call thunk. If it performs, call (handler payload k) and give that as the result; k is the rest of what thunk had to do. If it never performs, give its value.";
     Perform "ctl/perform" 1, "(ctl/perform payload)", "Stop here and call the nearest handler with the payload and a continuation. Gives whatever the continuation is later resumed with.";
+    Handled "ctl/handled?" 0, "(ctl/handled?)", "Whether any handler is installed around the caller, so that an effect performed here would be given to one. With none, performing ends the program.";
     Resume "ctl/resume" 2, "(ctl/resume k value)", "Carry on from where k was captured, giving value as the result of its perform. A continuation can be resumed once.";
     Trace "ctl/trace" 1, "(ctl/trace k)", "The calls waiting in a continuation that has not been resumed, innermost first, as a list of strings.";
     Apply "ctl/apply" 2, "(ctl/apply f arguments)", "Call f with the items of a list as its arguments.";
@@ -169,6 +170,9 @@ builtins! {
     SchedResume "sched/resume" 4, "(sched/resume s pid k value)", "Queue a parked process at the front, so that it runs next. Internal to the process library.";
     SchedKill "sched/kill" 3, "(sched/kill s pid result)", "Forget a process, and send (exit pid result) to whatever monitors it. Internal to the process library.";
     SchedJoined "sched/joined?" 2, "(sched/joined? s pid)", "Whether proc/join-race, proc/join-any or proc/join-all is waiting for a process. Internal to the process library.";
+    SchedSubmit "sched/submit" 2, "(sched/submit s request)", "As io/submit, for a scheduler's loop: the operation is that scheduler's, and only its sched/poll is given the result. Internal to the process library.";
+    SchedPoll "sched/poll" 2, "(sched/poll s ms)", "As io/poll, for a scheduler's loop: the next finished operation of this scheduler's own, and with () for ms it waits only while one of its own is outstanding. Another scheduler's results are left for it. Gives #true when what finished was a timer set with proc/after, which has been dealt with. Internal to the process library.";
+    SchedIsPid "sched/pid?" 1, "(sched/pid? value)", "Whether a value could be a pid: a whole number that is not negative. Internal to the process library.";
     SchedTimers "sched/timers" 1, "(sched/timers s)", "How many timers are waiting to send, not counting those with nobody left to tell. Internal to the process library.";
 }
 
@@ -493,55 +497,15 @@ impl Vm {
                 self.list(PAIR, &keys)
             }
 
-            B::IoSubmit => match self.io_request(x) {
-                // A ticket, or (error payload) if the request makes no
-                // sense. It does not raise: the caller is a scheduler, and
-                // the mistake belongs to one of its processes.
-                Some(request) => Word::int(self.io.submit(request) as i32).unwrap(),
-                None => {
-                    let kind = Word::sym(self.intern("bad-io-request"));
-                    let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, x]);
-                    let tag = Word::sym(self.special.error);
-                    self.list(PAIR, &[tag, payload])
-                }
-            },
-            B::IoPoll => {
-                // (io-poll ms) waits at most ms; (io-poll ()) waits for as
-                // long as anything is pending. Gives (ticket result) or ().
-                let timeout = if x == Word::NIL {
-                    None
-                } else {
-                    Some(std::time::Duration::from_secs_f64(self.want_num(x)?.max(0.0) / 1000.0))
-                };
-                let polled = self.io.poll(timeout);
-                if self.io.interrupted() {
-                    // woken to stop, not because something finished
-                    self.io.clear_interrupt();
-                    let trace = self.trace(Word::NIL, self.k, self.m);
-                    return Err(Fault::Fatal(format!("interrupted{}", trace.join(""))));
-                }
-                match polled {
-                    None => Word::NIL,
-                    // a timer's sleep: the scheduler it belongs to has
-                    // sent what it was set to send
-                    Some((ticket, _)) if self.fire_timer(ticket) => Word::TRUE,
-                    Some((ticket, outcome)) => {
-                        let result = match outcome {
-                            Ok(done) => {
-                                let value = self.done_value(done);
-                                let ok = Word::sym(self.intern("ok"));
-                                self.list(PAIR, &[ok, value])
-                            }
-                            Err(message) => {
-                                let kind = Word::sym(self.intern("io"));
-                                let message = self.heap.alloc_str(&message);
-                                let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, message]);
-                                self.list(PAIR, &[Word::sym(self.special.error), payload])
-                            }
-                        };
-                        self.list(PAIR, &[Word::int(ticket as i32).unwrap(), result])
-                    }
-                }
+            B::IoSubmit => self.io_submit(0, x),
+            B::IoPoll => self.io_poll(0, x)?,
+            B::SchedSubmit => {
+                let owner = self.sched_serial_of(x)?;
+                self.io_submit(owner, y)
+            }
+            B::SchedPoll => {
+                let owner = self.sched_serial_of(x)?;
+                self.io_poll(owner, y)?
             }
             B::IoCancel => {
                 let ticket = self.want_index(x)?;
@@ -862,6 +826,8 @@ impl Vm {
             B::SchedResume => self.sched_enqueue(x, y, z, w, true)?,
             B::SchedKill => self.sched_kill(x, y, z)?,
             B::SchedTimers => self.sched_timers(x)?,
+            B::SchedIsPid => self.sched_is_pid(x),
+            B::Handled => Word::bool(self.m != Word::NIL),
             B::SchedJoined => self.sched_joined(x, y)?,
 
             B::Handle => return self.handle(x, y),
@@ -965,6 +931,60 @@ impl Vm {
 
     /// Read a request such as (sleep 100) or (slurp "path") into plain data
     /// that can be handed to another thread.
+    /// (io/submit request), for an owner: a ticket, or (error payload) if
+    /// the request makes no sense. It does not raise: the caller is a
+    /// scheduler, and the mistake belongs to one of its processes.
+    fn io_submit(&mut self, owner: u32, request: Word) -> Word {
+        match self.io_request(request) {
+            Some(request) => Word::int(self.io.submit_for(owner, request) as i32).unwrap(),
+            None => {
+                let kind = Word::sym(self.intern("bad-io-request"));
+                let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, request]);
+                let tag = Word::sym(self.special.error);
+                self.list(PAIR, &[tag, payload])
+            }
+        }
+    }
+
+    /// (io/poll ms), for an owner: waits at most ms, or with () for as long
+    /// as anything of the owner's is pending. Gives (ticket result) or ().
+    fn io_poll(&mut self, owner: u32, ms: Word) -> Step<Word> {
+        let timeout = if ms == Word::NIL {
+            None
+        } else {
+            Some(std::time::Duration::from_secs_f64(self.want_num(ms)?.max(0.0) / 1000.0))
+        };
+        let polled = self.io.poll(timeout, owner);
+        if self.io.interrupted() {
+            // woken to stop, not because something finished
+            self.io.clear_interrupt();
+            let trace = self.trace(Word::NIL, self.k, self.m);
+            return Err(Fault::Fatal(format!("interrupted{}", trace.join(""))));
+        }
+        Ok(match polled {
+            None => Word::NIL,
+            // a timer's sleep: the scheduler it belongs to has
+            // sent what it was set to send
+            Some((ticket, _)) if self.fire_timer(ticket) => Word::TRUE,
+            Some((ticket, outcome)) => {
+                let result = match outcome {
+                    Ok(done) => {
+                        let value = self.done_value(done);
+                        let ok = Word::sym(self.intern("ok"));
+                        self.list(PAIR, &[ok, value])
+                    }
+                    Err(message) => {
+                        let kind = Word::sym(self.intern("io"));
+                        let message = self.heap.alloc_str(&message);
+                        let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, message]);
+                        self.list(PAIR, &[Word::sym(self.special.error), payload])
+                    }
+                };
+                self.list(PAIR, &[Word::int(ticket as i32).unwrap(), result])
+            }
+        })
+    }
+
     fn io_request(&self, request: Word) -> Option<Request> {
         let mut items = Vec::new();
         let mut p = request;

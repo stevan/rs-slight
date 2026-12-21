@@ -824,12 +824,29 @@ How processes behave:
 - **`proc/run` ends when nothing can run.** Processes still waiting in `proc/recv`
   are discarded if process 1 has finished. If process 1 is itself stuck,
   `proc/run` raises `(error deadlock pids)`.
+- **A mistake ends the process that made it, and no other.** Something
+  that is not a pid, given to `proc/join`, `proc/kill` or `proc/detach`,
+  is `(error not-a-pid value)` where it was given, and a `try` there
+  catches it. So is joining oneself, `(error join-self pid)`. A process
+  that performs an effect nothing handles ends with
+  `(error unhandled effect)`, unless a handler is installed around
+  `proc/run`: then the effect is passed out to it.
+- **A process may call `proc/run`.** The inner run has its own processes,
+  pids and timers, and while it runs nothing else of the outer one does.
 
 ```lisp
 (proc/run (lambda ()
     (let child (fork (car 5)))
     (try (lambda () (proc/join child)) (lambda (e) (list :child-failed (cadr e))))))
 ; => (child-failed not-a-pair)
+```
+
+```lisp
+(proc/run (lambda ()
+    (let odd (fork (perform (list :no-such-effect))))
+    (list (try (lambda () (proc/join "nobody")) cdr)
+          (try (lambda () (proc/join odd)) cdr))))
+; => ((not-a-pid "nobody") (unhandled (no-such-effect)))
 ```
 
 ```lisp

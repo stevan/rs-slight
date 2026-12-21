@@ -438,6 +438,43 @@ fn the_browser_stays_alive_while_an_evaluation_waits() {
     assert!(text(&screen).contains("┌Transcript (running)"), "{screen:#?}");
 }
 
+#[test]
+fn an_effect_nothing_handles_ends_the_evaluation_and_not_the_browser() {
+    // It used to be performed outside the scheduler, where nothing handles
+    // anything, and that ended the program. Now the evaluation dies of it,
+    // says so, and is no longer shown as running.
+    let mut keys = TO_INPUT.to_vec();
+    keys.extend([" (perform (list :no-such-effect))", "enter", " (+ 1 2)", "enter"]);
+    let screen = session(100, 30, &keys);
+    let lines = transcript(&screen);
+    assert!(lines.iter().any(|line| line.ends_with("died: (error unhandled (no-such-effect))")), "{lines:?}");
+    assert_eq!(lines[lines.len() - 2..], ["> (+ 1 2)", "= 3"]);
+    assert!(text(&screen).contains("┌Transcript─"), "{screen:#?}");
+}
+
+#[test]
+fn an_evaluation_that_ends_without_a_result_is_not_left_running() {
+    let mut keys = TO_INPUT.to_vec();
+    keys.extend([" (proc/kill (proc/self))", "enter", " (+ 1 2)", "enter"]);
+    let screen = session(100, 30, &keys);
+    assert_eq!(transcript(&screen), ["> (proc/kill (proc/self))", "> (+ 1 2)", "= 3"]);
+    assert!(text(&screen).contains("┌Transcript─"), "{screen:#?}");
+}
+
+#[test]
+fn a_run_inside_an_evaluation_leaves_the_keys_alone() {
+    // The line calls proc/run itself. While that inner scheduler waited
+    // for its sleep it was handed the key the browser was waiting for, and
+    // dropped it: no key was ever read again.
+    let mut keys = TO_INPUT.to_vec();
+    keys.extend([" (proc/run (lambda () (io/sleep 30) :inner))", "enter", " (+ 1 2)", "enter"]);
+    let screen = session(100, 30, &keys);
+    assert_eq!(
+        transcript(&screen),
+        ["> (proc/run (lambda () (io/sleep 30) :inner))", "= inner", "> (+ 1 2)", "= 3"]
+    );
+}
+
 // -- editing ------------------------------------------------------------------
 
 /// A copy of PROGRAM in a real file, so that the browser can save to it.

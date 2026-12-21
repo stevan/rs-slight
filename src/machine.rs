@@ -565,6 +565,7 @@ impl Vm {
         self.m = Word::NIL;
         self.cancel_timers(None);
         self.scheds.clear(); // none outlives the form that made it
+        self.io.forget_owned(); // nor does what their loops were waiting for
         self.eval(code, Word::NIL);
         // If the free list ran out while this form was being read, that
         // was the reader and not a step: collect, and leave the reserve.

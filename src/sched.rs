@@ -329,6 +329,11 @@ impl Vm {
         }
     }
 
+    /// Which scheduler a value is, for the I/O queue to know its tickets by.
+    pub(crate) fn sched_serial_of(&mut self, s: Word) -> Step<u32> {
+        Ok(self.sched(s)?.serial)
+    }
+
     fn pid(&mut self, w: Word) -> Step<u32> {
         if w.is_int() && w.as_int() >= 0 {
             Ok(w.as_int() as u32)
@@ -361,6 +366,9 @@ impl Vm {
         self.sched(s)?;
         let slot = s.as_imm(SUB_SCHED).unwrap() as usize;
         self.cancel_timers(Some(slot));
+        // and nothing will poll for what its loop was waiting for
+        let serial = self.scheds[slot].as_ref().map_or(0, |sched| sched.serial);
+        self.io.forget(serial);
         self.scheds[slot] = None;
         Ok(Word::NIL)
     }
@@ -479,7 +487,8 @@ impl Vm {
     /// Called with `self.k` the continuation of whoever asked, which is
     /// where the answer goes, however many processes run in between.
     pub(crate) fn sched_run(&mut self, s: Word) -> Step<()> {
-        let io_pending = self.io.pending() > 0;
+        let serial = self.sched(s)?.serial;
+        let io_pending = self.io.pending_for(serial) > 0;
         loop {
             let sched = self.sched(s)?;
             if io_pending {
@@ -531,6 +540,34 @@ impl Vm {
         }
     }
 
+    /// The i-th item of an effect, if it has one. An effect is whatever a
+    /// process chose to perform: nothing says it is a list of the right
+    /// length, or a list at all.
+    fn item(&self, mut list: Word, i: usize) -> Option<Word> {
+        for _ in 0..i {
+            if !self.heap.is(list, PAIR) {
+                return None;
+            }
+            list = self.heap.get(list, 1);
+        }
+        self.heap.is(list, PAIR).then(|| self.heap.get(list, 0))
+    }
+
+    /// The effect was a mistake of the process that performed it. Hand the
+    /// Slight loop (pid error k), as if the process had raised the error:
+    /// it ends, and nothing else does.
+    fn sched_fail(&mut self, pid: u32, kind: &str, irritant: Word, k: Word) -> Step<()> {
+        let crate::machine::Fault::Raise(error) = self.fail(kind, irritant) else { unreachable!() };
+        let event = self.list(PAIR, &[Word::int(pid as i32).unwrap(), error, k]);
+        self.ret(event);
+        Ok(())
+    }
+
+    /// (sched/pid? value): whether a value could be a pid.
+    pub(crate) fn sched_is_pid(&self, value: Word) -> Word {
+        Word::bool(value.is_int() && value.as_int() >= 0)
+    }
+
     /// The scheduler as a handler: called by `perform` with the effect and
     /// the performing process's continuation.
     pub(crate) fn sched_dispatch(&mut self, s: Word, payload: Word, k: Word) -> Step<()> {
@@ -546,7 +583,10 @@ impl Vm {
             self.sched(s)?.queue.push_back(back(k, Word::NIL));
         } else if head == Some(sp.proc_recv) {
             let sched = self.sched(s)?;
-            let me = sched.procs.get_mut(&pid).expect("the running process is alive");
+            let Some(me) = sched.procs.get_mut(&pid) else {
+                // the scheduler called as a function, with no process running
+                return self.raise("no-process", Word::int(pid as i32).unwrap());
+            };
             match me.mailbox.as_mut().and_then(|m| m.pop_front()) {
                 Some(message) => sched.queue.push_back(back(k, message)),
                 None => me.receiver = k,
@@ -570,7 +610,9 @@ impl Vm {
             self.sched(s)?.queue.push_front(back(k, cell));
         } else if head == Some(sp.proc_read) {
             // (proc/read address)
-            let from = self.nth(payload, 1);
+            let Some(from) = self.item(payload, 1) else {
+                return self.sched_fail(pid, "bad-effect", payload, k);
+            };
             let index = s.as_imm(SUB_SCHED).unwrap() as usize;
             let sched = self.scheds[index].as_mut().unwrap();
             let taken = match sched.addr(&self.heap, from) {
@@ -586,23 +628,17 @@ impl Vm {
             match taken {
                 Some(Some(message)) => sched.queue.push_back(back(k, message)),
                 Some(None) => {}
-                None => {
-                    // not an address of this process: an error in it
-                    let error = self.fail("not-an-address", from);
-                    let crate::machine::Fault::Raise(error) = error else { unreachable!() };
-                    let event = self.list(PAIR, &[Word::int(pid as i32).unwrap(), error, k]);
-                    self.ret(event);
-                    return Ok(());
-                }
+                // not an address of this process: an error in it
+                None => return self.sched_fail(pid, "not-an-address", from, k),
             }
         } else if head == Some(sp.proc_monitor) {
             // (proc/monitor pid) or (proc/monitor pid to)
-            let rest = self.heap.get(payload, 1);
-            let watched = self.heap.get(rest, 0);
-            let more = self.heap.get(rest, 1);
-            let to = if more == Word::NIL { Word::int(pid as i32).unwrap() } else { self.heap.get(more, 0) };
+            let Some(watched) = self.item(payload, 1) else {
+                return self.sched_fail(pid, "bad-effect", payload, k);
+            };
+            let to = self.item(payload, 2).unwrap_or(Word::int(pid as i32).unwrap());
             // a third item, #true, is set by the join-several functions
-            let joining = more != Word::NIL && self.heap.is(self.heap.get(more, 1), PAIR) && self.nth(more, 1) == Word::TRUE;
+            let joining = self.item(payload, 3) == Some(Word::TRUE);
             let bad = if !watched.is_int() || watched.as_int() < 0 {
                 Some(watched)
             } else if !to.is_int() && !self.heap.is(to, ADDR) {
@@ -611,11 +647,7 @@ impl Vm {
                 None
             };
             if let Some(bad) = bad {
-                let error = self.fail("not-a-pid", bad);
-                let crate::machine::Fault::Raise(error) = error else { unreachable!() };
-                let event = self.list(PAIR, &[Word::int(pid as i32).unwrap(), error, k]);
-                self.ret(event);
-                return Ok(());
+                return self.sched_fail(pid, "not-a-pid", bad, k);
             }
             let index = s.as_imm(SUB_SCHED).unwrap() as usize;
             let sched = self.scheds[index].as_mut().unwrap();
@@ -636,15 +668,17 @@ impl Vm {
             };
             self.sched(s)?.queue.push_front(back(k, Word::int(monitor as i32).unwrap()));
         } else if head == Some(sp.proc_demonitor) {
-            let monitor = self.nth(payload, 1);
+            let monitor = self.item(payload, 1).unwrap_or(Word::NIL);
             let sched = self.sched(s)?;
             let was = monitor.is_int() && monitor.as_int() > 0 && sched.unwatch(monitor.as_int() as u32);
             sched.queue.push_front(back(k, Word::bool(was)));
         } else if head == Some(sp.proc_after) {
             // (proc/after ms to message). What is wrong with it is given
             // back as an error for the caller to raise, not raised here.
-            let rest = self.heap.get(payload, 1);
-            let (ms, to, message) = (self.heap.get(rest, 0), self.nth(rest, 1), self.nth(rest, 2));
+            let (Some(ms), Some(to), Some(message)) = (self.item(payload, 1), self.item(payload, 2), self.item(payload, 3))
+            else {
+                return self.sched_fail(pid, "bad-effect", payload, k);
+            };
             let length = self.num_of(ms);
             let answer = if !to.is_int() && !self.heap.is(to, ADDR) {
                 let crate::machine::Fault::Raise(error) = self.fail("not-a-pid", to) else { unreachable!() };
@@ -656,7 +690,8 @@ impl Vm {
                     None => Word::int(0).unwrap(),
                     Some((told, reader)) => {
                         let length = std::time::Duration::from_secs_f64(length.max(0.0) / 1000.0);
-                        let ticket = self.io.submit(crate::io::Request::Sleep(length));
+                        let serial = self.scheds[index].as_ref().unwrap().serial;
+                        let ticket = self.io.submit_for(serial, crate::io::Request::Sleep(length));
                         let sched = self.scheds[index].as_mut().unwrap();
                         sched.timers.insert(ticket, (told, message));
                         sched.timed.entry(reader).or_default().push(ticket);
@@ -669,7 +704,7 @@ impl Vm {
             };
             self.sched(s)?.queue.push_front(back(k, answer));
         } else if head == Some(sp.proc_cancel) {
-            let timer = self.nth(payload, 1);
+            let timer = self.item(payload, 1).unwrap_or(Word::NIL);
             let sched = self.sched(s)?;
             let ticket = if timer.is_int() && timer.as_int() > 0 { timer.as_int() as u32 } else { 0 };
             let reader = match sched.timers.remove(&ticket) {
@@ -691,16 +726,12 @@ impl Vm {
             self.sched(s)?.queue.push_front(back(k, Word::bool(reader.is_some())));
         } else if head == Some(sp.proc_send) {
             // (proc/send to message)
-            let rest = self.heap.get(payload, 1);
-            let to = self.heap.get(rest, 0);
-            let message = self.nth(rest, 1);
+            let (Some(to), Some(message)) = (self.item(payload, 1), self.item(payload, 2)) else {
+                return self.sched_fail(pid, "bad-effect", payload, k);
+            };
             if !to.is_int() && !self.heap.is(to, ADDR) {
                 // not ours to judge: the Slight loop sees it as an error
-                let error = self.fail("not-a-pid", to);
-                let crate::machine::Fault::Raise(error) = error else { unreachable!() };
-                let event = self.list(PAIR, &[Word::int(pid as i32).unwrap(), error, k]);
-                self.ret(event);
-                return Ok(());
+                return self.sched_fail(pid, "not-a-pid", to, k);
             }
             self.sched(s)?;
             let index = s.as_imm(SUB_SCHED).unwrap() as usize;

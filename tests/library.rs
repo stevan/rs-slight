@@ -331,6 +331,34 @@ fn children_killed_by_their_parent_leave_nothing_behind() {
 }
 
 #[test]
+fn killed_joiners_leave_nothing_behind() {
+    // Children that wait to join a long-lived process and are killed
+    // waiting. Each used to stay in that process's list of joiners, with
+    // the whole of its continuation, for as long as the process lived.
+    let run = |n: u32| {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(defun churn (server n)
+                     (when (> n 0)
+                         (let joiner (fork (proc/join server)))
+                         (proc/yield)
+                         (proc/kill joiner)
+                         (churn server (dec n))))
+                 (proc/run (lambda ()
+                     (let server (fork (proc/recv)))
+                     (churn server {n})
+                     (proc/kill server)
+                     :done))"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), "done");
+        cells(&vm)
+    };
+    assert_bounded("joiners killed", run(500), run(5000));
+}
+
+#[test]
 fn uneven_allocation_leaves_nothing_behind() {
     // What is live never changes: one dictionary of 60 keys. Each turn
     // makes a little garbage, a different amount each time, and then one

@@ -369,6 +369,8 @@
     (if (== text "") st
         (do (let me (proc/self))
             (let worker (proc/detach (fork (browser/evaluate me text))))
+            ;; to hear of one that ends without sending what it gave
+            (proc/monitor worker)
             (dict/with st
                 :log     (ui/log-add (dict/get st :log ()) (str/concat "> " text))
                 :history (cons text (dict/get st :history ()))
@@ -531,6 +533,14 @@
         ;; what an evaluation printed comes before what it gave
         ((:result worker outcome)
             (browser/loop (browser/finished (browser/printed st) worker outcome)))
+        ;; An evaluation has ended. If it gave a result, that came first
+        ;; and it is off the list already. If it was killed, or performed
+        ;; an effect nothing handles, it sent none: without this it would
+        ;; be shown as running for ever.
+        ((:exit worker _)
+            (browser/loop
+                (dict/put (browser/printed st) :workers
+                    (remove (lambda (pid) (== pid worker)) (dict/get st :workers ())))))
         ((:key "q" :ctrl)   st)
         ;; what the other keys mean depends on who has them
         (_
