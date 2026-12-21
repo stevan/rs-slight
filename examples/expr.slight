@@ -1,0 +1,95 @@
+;; Arithmetic as data: classes and operations that grow separately.
+;;
+;;   slight examples/expr.slight
+;;
+;; An expression is a record. Each thing to do with one (work it out, write
+;; it, differentiate it) is a generic function with a method for each kind
+;; of expression. A new operation is a new generic function and touches no
+;; class; a new kind of expression is a new class and touches no operation
+;; already written. Both are done at the end.
+
+(defrecord expr/any () ())
+(defrecord expr/num (expr/any) (value))
+(defrecord expr/var (expr/any) (name))
+(defrecord expr/add (expr/any) (left right))
+(defrecord expr/mul (expr/any) (left right))
+
+;; (expr/value e env) is what an expression comes to, with the variables
+;; in the dictionary env.
+(defgeneric expr/value (e env))
+(defmethod expr/value ((e expr/num) env) (rec/get e :value))
+(defmethod expr/value ((e expr/var) env) (dict/get env (rec/get e :name) 0))
+(defmethod expr/value ((e expr/add) env) (+ (expr/value (rec/get e :left) env) (expr/value (rec/get e :right) env)))
+(defmethod expr/value ((e expr/mul) env) (* (expr/value (rec/get e :left) env) (expr/value (rec/get e :right) env)))
+
+;; (expr/show e) is an expression as it would be written.
+(defgeneric expr/show (e))
+(defmethod expr/show ((e expr/num)) (str/concat (rec/get e :value)))
+(defmethod expr/show ((e expr/var)) (str/concat (rec/get e :name)))
+(defmethod expr/show ((e expr/add))
+    (str/concat "(" (expr/show (rec/get e :left)) " + " (expr/show (rec/get e :right)) ")"))
+(defmethod expr/show ((e expr/mul))
+    (str/concat (expr/show (rec/get e :left)) " * " (expr/show (rec/get e :right))))
+
+;; (expr/plus a b) and (expr/times a b) make a sum and a product, and tidy
+;; them as they go. They choose by both arguments: two numbers are worked
+;; out, nothing is added to nought or multiplied by one, and anything else
+;; is left as it is. A method that does not apply after all passes on to
+;; the next.
+(defgeneric expr/plus (a b))
+(defmethod expr/plus (a b) (expr/add a b))
+(defmethod expr/plus ((a expr/num) (b expr/num)) (expr/num (+ (rec/get a :value) (rec/get b :value))))
+(defmethod expr/plus ((a expr/num) b) (if (== (rec/get a :value) 0) b (next-method a b)))
+(defmethod expr/plus (a (b expr/num)) (if (== (rec/get b :value) 0) a (next-method a b)))
+
+(defgeneric expr/times (a b))
+(defmethod expr/times (a b) (expr/mul a b))
+(defmethod expr/times ((a expr/num) (b expr/num)) (expr/num (* (rec/get a :value) (rec/get b :value))))
+(defmethod expr/times ((a expr/num) b)
+    (case (rec/get a :value) (0 a) (1 b) (#true (next-method a b))))
+(defmethod expr/times (a (b expr/num)) (expr/times b a))
+
+;; (expr/d e by) is the derivative of an expression with respect to a
+;; variable, tidied.
+(defgeneric expr/d (e by))
+(defmethod expr/d ((e expr/num) by) (expr/num 0))
+(defmethod expr/d ((e expr/var) by) (expr/num (if (eq? (rec/get e :name) by) 1 0)))
+(defmethod expr/d ((e expr/add) by) (expr/plus (expr/d (rec/get e :left) by) (expr/d (rec/get e :right) by)))
+(defmethod expr/d ((e expr/mul) by)
+    (expr/plus (expr/times (expr/d (rec/get e :left) by) (rec/get e :right))
+               (expr/times (rec/get e :left) (expr/d (rec/get e :right) by))))
+
+;; 3x*x + 2x + 7
+(define x (expr/var :x))
+(define poly (expr/add (expr/add (expr/mul (expr/num 3) (expr/mul x x)) (expr/mul (expr/num 2) x)) (expr/num 7)))
+(define at (dict/put () :x 5))
+
+(print "f(x)   = " (expr/show poly))
+(print "f(5)   = " (expr/value poly at))
+(print "f'(x)  = " (expr/show (expr/d poly :x)))
+(print "f'(5)  = " (expr/value (expr/d poly :x) at))
+(print "f''(x) = " (expr/show (expr/d (expr/d poly :x) :x)))
+
+;; A new operation, long after the classes were written: how many nodes an
+;; expression has. One method for everything with two sides would do, if
+;; they had a class in common; here each says its own.
+(defgeneric expr/size (e))
+(defmethod expr/size ((e expr/any)) 1)
+(defmethod expr/size ((e expr/add)) (+ 1 (+ (expr/size (rec/get e :left)) (expr/size (rec/get e :right)))))
+(defmethod expr/size ((e expr/mul)) (+ 1 (+ (expr/size (rec/get e :left)) (expr/size (rec/get e :right)))))
+(print "f has " (expr/size poly) " nodes, and f' has " (expr/size (expr/d poly :x)))
+
+;; A new kind of expression, long after the operations were written:
+;; negation, with a method for each operation it should take part in.
+(defrecord expr/neg (expr/any) (of))
+(defmethod expr/value ((e expr/neg) env) (- 0 (expr/value (rec/get e :of) env)))
+(defmethod expr/show ((e expr/neg)) (str/concat "-" (expr/show (rec/get e :of))))
+(defmethod expr/d ((e expr/neg) by) (expr/neg (expr/d (rec/get e :of) by)))
+
+(define g (expr/add (expr/neg (expr/mul x x)) (expr/num 1)))
+(print "g(x)   = " (expr/show g))
+(print "g(5)   = " (expr/value g at))
+(print "g'(x)  = " (expr/show (expr/d g :x)))
+;; expr/size has no method for a negation, and falls back to the one for
+;; any expression.
+(print "g has " (expr/size g) " nodes, counting what is under the minus as none")

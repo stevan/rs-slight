@@ -762,6 +762,10 @@ the function's first parameter is the methods after it, and
 - The browser shows a class and a generic function with their comment
   and source, but not the methods' source yet.
 - [records-design.md](records-design.md) says how this is built.
+- `examples/shapes.slight`, `collide.slight`, `expr.slight` and
+  `account.slight` are complete programs. The last shows the way to
+  something that changes: a process that holds a record, and at each
+  message carries on with another.
 
 ## Errors
 

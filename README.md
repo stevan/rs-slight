@@ -33,6 +33,8 @@ Documentation:
 cargo run --release -- examples/ping-pong.slight
 cargo run --release -- examples/ring.slight -- 1000 100
 cargo run --release -- examples/io.slight
+cargo run --release -- examples/shapes.slight
+cargo run --release -- examples/account.slight
 cargo run --release -- examples/keys.slight
 cargo run --release -- examples/widgets.slight
 cargo run --release -- examples/editor.slight -- some-file.txt
@@ -150,6 +152,15 @@ of them if it likes, and a method can call the next most specific.
 (shape/area (shape/rect "box" 2 3))          ; 6
 (rec/with (shape/rect "box" 2 3) :w 10)      ; #<shape/rect "box" 10 3>
 ```
+
+Four examples use them, and the tests check what each prints:
+
+| | |
+|---|---|
+| `examples/shapes.slight` | classes, inheritance, methods, the next method, and a record that is never changed |
+| `examples/collide.slight` | a method chosen by two arguments |
+| `examples/expr.slight` | arithmetic as data: a new operation added without touching the classes, and a new class without touching the operations |
+| `examples/account.slight` | something with state is a process, and what it knows is a record |
 
 Differences from ts-slight worth knowing:
 

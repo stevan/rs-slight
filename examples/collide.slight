@@ -1,0 +1,52 @@
+;; Choosing a method by two arguments.
+;;
+;;   slight examples/collide.slight
+;;
+;; What happens when two things in a game run into each other depends on
+;; what both of them are. With methods chosen by one argument this takes a
+;; second look inside each method; here the generic function looks at both.
+
+(defrecord thing/any () (name))
+(defrecord thing/asteroid (thing/any) ())
+(defrecord thing/station (thing/any) ())
+(defrecord thing/ship (thing/any) ())
+;; A freighter is a ship, and does what a ship does unless it has a method
+;; of its own.
+(defrecord thing/freighter (thing/ship) ())
+
+;; (thing/collide a b) is what happens when a runs into b.
+(defgeneric thing/collide (a b))
+
+;; Any two things at all: the least specific method, and the last resort.
+(defmethod thing/collide (a b) "they bounce apart")
+
+(defmethod thing/collide ((a thing/asteroid) (b thing/asteroid)) "both shatter")
+(defmethod thing/collide ((a thing/ship) (b thing/asteroid))     "the ship is holed")
+(defmethod thing/collide ((a thing/ship) (b thing/station))      "the ship docks")
+
+;; A method can add to the one it would otherwise have hidden.
+(defmethod thing/collide ((a thing/freighter) (b thing/station))
+    (str/concat (next-method a b) " and unloads"))
+
+;; An asteroid hitting something is that thing hitting the asteroid. The
+;; second parameter has no class, so this is for an asteroid and anything;
+;; two asteroids have a method that is nearer for both.
+(defmethod thing/collide ((a thing/asteroid) b) (thing/collide b a))
+
+(define things
+    (list (thing/asteroid "rock") (thing/station "dock") (thing/ship "scout") (thing/freighter "hauler")))
+
+(define meet
+    (lambda (a b)
+        (print (str/pad-end (str/concat (rec/get a :name) " into " (rec/get b :name)) 20 " ")
+               (thing/collide a b))))
+
+(map (lambda (a) (map (lambda (b) (meet a b)) things)) things)
+
+;; Of the methods that apply, the one whose class for the first argument
+;; is nearest that argument's own is chosen; the second argument decides
+;; between those that are the same there. A freighter into a station has
+;; three: its own, the one for any ship, and the one for any two things.
+(print)
+(print "the methods are for:")
+(map (lambda (classes) (print "    " classes)) (gen/methods thing/collide))

@@ -1,0 +1,41 @@
+;; Records and generic functions: a few shapes.
+;;
+;;   slight examples/shapes.slight
+;;
+;; A record is a value with named slots, made from a class. A class has at
+;; most one parent, and its slots come after its parent's. A generic
+;; function chooses a method by the class of its argument, and a method
+;; can call the next most specific one.
+
+;; Every shape has a name.
+(defrecord shape/any () (name))
+(defrecord shape/circle (shape/any) (r))
+(defrecord shape/rect (shape/any) (w h))
+;; A square is a rectangle with no slots of its own.
+(defrecord shape/square (shape/rect) ())
+
+;; (shape/area s) is how much room a shape takes up.
+(defgeneric shape/area (s))
+(defmethod shape/area ((c shape/circle)) (* math/PI (* (rec/get c :r) (rec/get c :r))))
+(defmethod shape/area ((b shape/rect))   (* (rec/get b :w) (rec/get b :h)))
+
+;; (shape/describe s) is a line about a shape. The method for squares adds
+;; to what the method for every shape says.
+(defgeneric shape/describe (s))
+(defmethod shape/describe ((s shape/any))
+    (str/concat (rec/get s :name) ": a " (type/class s) " of area " (math/round (shape/area s))))
+(defmethod shape/describe ((s shape/square))
+    (str/concat (next-method s) ", which is also a " (cadr (rec/ancestors s))))
+
+;; (shape/scale s by) is a shape `by` times the size. A record is never
+;; changed: this gives another, and the one it was given is as it was.
+(defgeneric shape/scale (s by))
+(defmethod shape/scale ((c shape/circle) by) (rec/with c :r (* by (rec/get c :r))))
+(defmethod shape/scale ((b shape/rect) by)   (rec/with b :w (* by (rec/get b :w)) :h (* by (rec/get b :h))))
+
+(define shapes (list (shape/circle "dot" 1) (shape/rect "door" 2 3) (shape/square "tile" 2 2)))
+
+(map (lambda (s) (print (shape/describe s))) shapes)
+(print "three times the size:")
+(map (lambda (s) (print (shape/describe (shape/scale s 3)))) shapes)
+(print "and the first is still " (car shapes))
