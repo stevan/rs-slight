@@ -20,7 +20,9 @@
 
 ;; (err/error? x) is whether x is an error payload: (error kind detail).
 (defun err/error? (x)
-    (and (type/cons? x) (cmp/eq? (list/car x) :error)))
+    (match x
+        ((:error ..._)  #true)
+        (_              #false)))
 
 ;; (err/try thunk on-error) gives thunk's value, or (on-error payload) if it
 ;; raises. Effects that are not errors are passed on to the handler outside,
@@ -51,13 +53,15 @@
 ;; (list/foldl acc f lst) calls (f acc x) for each item from the left, each
 ;; result becoming the next acc. Runs in constant space.
 (defun list/foldl (acc f lst)
-    (if (type/nil? lst) acc
-        (list/foldl (f acc (list/car lst)) f (list/cdr lst))))
+    (match lst
+        (()            acc)
+        ((x ...rest)   (list/foldl (f acc x) f rest))))
 
 ;; (list/foldr acc f lst) calls (f x acc) for each item from the right.
 (defun list/foldr (acc f lst)
-    (if (type/nil? lst) acc
-        (f (list/car lst) (list/foldr acc f (list/cdr lst)))))
+    (match lst
+        (()            acc)
+        ((x ...rest)   (f x (list/foldr acc f rest)))))
 
 ;; (list/length lst) is the number of items.
 (defun list/length (lst)
@@ -75,8 +79,9 @@
 ;; (list/join separator lst) is the items as one string, with the separator
 ;; between them. () for an empty list.
 (defun list/join (sep lst)
-    (when (cmp/not (type/nil? lst))
-        (list/foldl (list/car lst) (lambda (acc x) (str/concat acc sep x)) (list/cdr lst))))
+    (match lst
+        (()                ())
+        ((first ...rest)   (list/foldl first (lambda (acc x) (str/concat acc sep x)) rest))))
 
 ;; (list/sum lst) adds up a list of numbers.
 (defun list/sum (lst) (list/foldl 0 math/+ lst))
@@ -99,34 +104,34 @@
 ;; (list/skip n lst) is the list without its first n items.
 (defun list/skip (n lst)
     (if (cmp/== n 0) lst
-        (list/skip (math/dec n) (list/cdr lst))))
+        (match lst
+            ((_ ...rest)  (list/skip (math/dec n) rest)))))
 
 ;; (list/take n lst) is the first n items.
 (defun list/take (n lst)
     (if (cmp/== n 0) ()
-        (list/cons (list/car lst) (list/take (math/dec n) (list/cdr lst)))))
+        (match lst
+            ((x ...rest)  (list/cons x (list/take (math/dec n) rest))))))
 
 ;; (list/nth i lst) is the item at position i, counting from 0; () if the
 ;; list is too short.
 (defun list/nth (i lst)
-    (cond
-        ((type/nil? lst) ())
-        ((cmp/== i 0)    (list/car lst))
-        (#true           (list/nth (math/dec i) (list/cdr lst)))))
+    (match lst
+        (()            ())
+        ((x ...rest)   (if (cmp/== i 0) x (list/nth (math/dec i) rest)))))
 
 ;; (list/find f lst) is the first item for which (f x) is true, or ().
 (defun list/find (f lst)
-    (cond
-        ((type/nil? lst)    ())
-        ((f (list/car lst)) (list/car lst))
-        (#true              (list/find f (list/cdr lst)))))
+    (match lst
+        (()            ())
+        ((x ...rest)   (if (f x) x (list/find f rest)))))
 
 ;; (list/member? x lst) is whether x is one of the items.
 (defun list/member? (x lst)
-    (cond
-        ((type/nil? lst)              #false)
-        ((cmp/eq? x (list/car lst))   #true)
-        (#true                        (list/member? x (list/cdr lst)))))
+    (match lst
+        (()            #false)
+        ((^x ..._)     #true)
+        ((_ ...rest)   (list/member? x rest))))
 
 ;; (list/range start end step) counts from start to end. Both ends are
 ;; included when the step lands on end.
@@ -142,10 +147,10 @@
 ;; (list/lookup key table) is the value stored under key in an association
 ;; list, or the symbol not-found.
 (defun list/lookup (k table)
-    (cond
-        ((type/nil? table)                        :not-found)
-        ((cmp/eq? k (list/car (list/car table)))  (list/cadr (list/car table)))
-        (#true                                    (list/lookup k (list/cdr table)))))
+    (match table
+        (()                     :not-found)
+        (((^k value ..._) ..._) value)
+        ((_ ...rest)            (list/lookup k rest))))
 
 ;; -----------------------------------------------------------------------------
 ;; dict/
@@ -153,10 +158,9 @@
 
 ;; (dict/with dict key value ...) is dict with several keys changed at once.
 (defun dict/with (dict ...changes)
-    (if (type/nil? changes) dict
-        (ctl/apply dict/with
-            (list/cons (dict/put dict (list/car changes) (list/cadr changes))
-                       (list/cddr changes)))))
+    (match changes
+        (()                    dict)
+        ((key value ...rest)   (ctl/apply dict/with (list/cons (dict/put dict key value) rest)))))
 
 ;; -----------------------------------------------------------------------------
 ;; Short names

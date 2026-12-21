@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::io::Write;
 
-use crate::heap::{CLOSURE, CONT, DICT, EXT, FLOAT, PAIR, STR};
+use crate::heap::{ADDR, CLOSURE, CONT, DICT, EXT, FLOAT, PAIR, STR};
 use crate::io::{Done, Request};
 use crate::machine::{Fault, Step, Vm};
 use crate::word::*;
@@ -83,7 +83,7 @@ builtins! {
     Not "cmp/not" 1, "(cmp/not value)", "#true if the value is #false or (), and #false otherwise.";
 
     // type/
-    TypeOf "type/of" 1, "(type/of value)", "The kind of a value, as a symbol: num str sym bool nil cons lambda builtin continuation dict scheduler.";
+    TypeOf "type/of" 1, "(type/of value)", "The kind of a value, as a symbol: num str sym bool nil cons lambda builtin continuation dict address scheduler.";
     IsNil "type/nil?" 1, "(type/nil? value)", "Whether the value is (), the empty list.";
     IsAtom "type/atom?" 1, "(type/atom? value)", "Whether the value is neither a pair nor ().";
     IsList "type/list?" 1, "(type/list? value)", "Whether the value is a pair or ().";
@@ -122,7 +122,7 @@ builtins! {
     Now "io/now" 0, "(io/now)", "Milliseconds since the start of 1970.";
     Localtime "io/localtime" 0, "(io/localtime)", "The date and time, in UTC, as a string.";
     IoSubmit "io/submit" 1, "(io/submit request)", "Start an operation and give its ticket at once. Requests: (sleep ms) (slurp path) (spew path data) (read-line) (next stream). A request that makes no sense gives (error payload) instead of a ticket. Used by the scheduler; programs call io/sleep and the like.";
-    IoPoll "io/poll" 1, "(io/poll ms)", "The next finished operation, as (ticket result), waiting at most ms milliseconds; () if there is none. With () for ms, waits as long as anything is outstanding.";
+    IoPoll "io/poll" 1, "(io/poll ms)", "The next finished operation, as (ticket result), waiting at most ms milliseconds; () if there is none. With () for ms, waits as long as anything is outstanding. Gives #true when what finished was a timer set with proc/after, which has been dealt with.";
     IoCancel "io/cancel" 1, "(io/cancel ticket)", "Lose interest in an operation. Gives the ticket.";
     IoPending "io/pending" 0, "(io/pending)", "How many operations are outstanding.";
 
@@ -145,6 +145,10 @@ builtins! {
     SysUsers "sys/users" 1, "(sys/users name)", "The globals whose definitions mention this one, under any of its names, as a sorted list of symbols. Found by reading their source, so a local variable of the same name counts too.";
 
     // err/
+
+    // match/
+    MatchFail "match/fail" 1, "(match/fail value)", "Raise (error no-match value). What a match does with a value that none of its patterns fits.";
+
     Raise "err/raise" 1, "(err/raise value)", "Raise (error raised value).";
 
     // ctl/
@@ -161,7 +165,9 @@ builtins! {
     SchedSpawn "sched/spawn" 3, "(sched/spawn s pid thunk)", "Register a process and queue it. Internal to the process library.";
     SchedWake "sched/wake" 4, "(sched/wake s pid k value)", "Queue a parked process at the back. Internal to the process library.";
     SchedResume "sched/resume" 4, "(sched/resume s pid k value)", "Queue a parked process at the front, so that it runs next. Internal to the process library.";
-    SchedKill "sched/kill" 2, "(sched/kill s pid)", "Forget a process. Internal to the process library.";
+    SchedKill "sched/kill" 3, "(sched/kill s pid result)", "Forget a process, and send (exit pid result) to whatever monitors it. Internal to the process library.";
+    SchedJoined "sched/joined?" 2, "(sched/joined? s pid)", "Whether proc/join-race, proc/join-any or proc/join-all is waiting for a process. Internal to the process library.";
+    SchedTimers "sched/timers" 1, "(sched/timers s)", "How many timers are waiting to send, not counting those with nobody left to tell. Internal to the process library.";
 }
 
 impl Vm {
@@ -432,6 +438,7 @@ impl Vm {
                         CLOSURE => "lambda",
                         CONT => "continuation",
                         DICT => "dict",
+                        ADDR => "address",
                         _ => "unknown",
                     }
                 };
@@ -513,6 +520,9 @@ impl Vm {
                 }
                 match polled {
                     None => Word::NIL,
+                    // a timer's sleep: the scheduler it belongs to has
+                    // sent what it was set to send
+                    Some((ticket, _)) if self.fire_timer(ticket) => Word::TRUE,
                     Some((ticket, outcome)) => {
                         let result = match outcome {
                             Ok(done) => {
@@ -776,6 +786,7 @@ impl Vm {
                     }
                 }
             }
+            B::MatchFail => return self.raise("no-match", x),
             B::Raise => {
                 let kind = Word::sym(self.intern("raised"));
                 let payload = self.list(PAIR, &[Word::sym(self.special.error), kind, x]);
@@ -788,7 +799,9 @@ impl Vm {
             B::SchedSpawn => self.sched_spawn(x, y, z)?,
             B::SchedWake => self.sched_enqueue(x, y, z, w, false)?,
             B::SchedResume => self.sched_enqueue(x, y, z, w, true)?,
-            B::SchedKill => self.sched_kill(x, y)?,
+            B::SchedKill => self.sched_kill(x, y, z)?,
+            B::SchedTimers => self.sched_timers(x)?,
+            B::SchedJoined => self.sched_joined(x, y)?,
 
             B::Handle => return self.handle(x, y),
             B::Perform => return self.perform(x),
@@ -818,7 +831,7 @@ impl Vm {
         w.is_int() || self.heap.is(w, FLOAT)
     }
 
-    fn num_of(&self, w: Word) -> Option<f64> {
+    pub(crate) fn num_of(&self, w: Word) -> Option<f64> {
         if w.is_int() {
             Some(w.as_int() as f64)
         } else if self.heap.is(w, FLOAT) {

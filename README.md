@@ -63,11 +63,13 @@ library. Anything after `--` is given to the program as the list `@ARGV`.
 | `(when test body ...)` | sugar for `if` with no else |
 | `(cond (test body ...) ...)` | first true test wins |
 | `(case topic (value body ...) ... (#true default ...))` | compares with `eq?` |
+| `(match topic (pattern body ...) ...)` | first pattern that fits; binds the names in it |
+| `(recv (pattern body ...) ...)` | `match` on the next message; one that fits nothing is dropped and the next taken |
 | `(and a b ...)`, `(or a b ...)` | short-circuit; give the deciding value |
 | `(fork body ...)` | `(proc/spawn (lambda () body ...))` |
 
-The last five are rewritten by the resolver into `if` and `let`; the machine
-never sees them.
+The last seven are rewritten by the resolver: into `if`, `let` and `lambda`,
+and for `match` and `recv` into a `match` operation of the machine's.
 
 **Values.** Numbers, strings, symbols, booleans (`#true`, `#false`), `()`,
 pairs, closures, builtins and continuations. There is no mutation: `let`
@@ -98,9 +100,10 @@ the slash, and the Prelude gives the most used ones a short name too:
 | `err/` | `try raise error?` |
 | `ctl/` | `handle perform resume trace apply dotimes` |
 | `code/` | `parse eval load reload gensym` |
-| `proc/` | processes: `run spawn self parent send recv yield join kill` |
+| `proc/` | processes: `run spawn self parent send recv yield join kill detach address read after cancel ask reply monitor demonitor join-race join-any join-all` |
 | `sys/` | the running system: `globals value source source-text edit-source doc alias private? users argv` |
 | `test/` | `run is ok diag` (in `lib/Test.slight`) |
+| `match/` | `match/fail`, what a `match` does when nothing fits; internal |
 | `tty/` | the terminal and widgets (in the `slight` command) |
 | `ui/` | a line input and a log, for building screens |
 | `edit/` | a text editor as a component |
@@ -166,20 +169,32 @@ control primitives.
 | `(proc/self)`, `(proc/parent)` | this process's pid, and its parent's |
 | `(proc/send pid msg)` | put a message in a mailbox; never blocks |
 | `(proc/recv)` | take the next message, waiting if there is none |
+| `(recv (pattern body ...) ...)` | take the next message and match it; one that fits nothing is dropped |
 | `(proc/yield)` | let the other runnable processes go first |
 | `(proc/join pid)` | wait for a process; gives its value or raises its error |
-| `(proc/kill pid)` | end a process, which may be the caller |
+| `(proc/join-race pids)` | wait for the first of several to end; gives `(pid result)` |
+| `(proc/join-any pids)` | the value of the first of several to finish without failing |
+| `(proc/join-all pids)` | the values of all of them, once all have finished |
+| `(proc/kill pid)` | end a process, which may be the caller; a parent that kills its child keeps no result for it |
+| `(proc/detach pid)` | say that nobody will join a child of the caller; gives its pid |
+| `(proc/address)` | a new inbox that only the caller reads |
+| `(proc/read address)` | take the next message sent to it, waiting if there is none |
+| `(proc/after ms to msg)` | send `msg` to a pid or an address in `ms` milliseconds; gives a timer |
+| `(proc/cancel timer)` | take a timer back; `#true` if it had not fired |
+| `(proc/monitor pid [to])` | have `(exit pid result)` sent to the caller, or to a pid or address, when a process ends; gives a monitor |
+| `(proc/demonitor monitor)` | stop a monitor; `#true` if it had not told yet |
+| `(proc/ask pid msg)`, `(proc/reply to value)` | send `msg` with an address to answer at, and wait there for the answer; raises `(error ended pid)` if the process ends first |
+| `(proc/ask-within ms pid msg)` | the same, raising `(error timeout pid)` after `ms` milliseconds |
 | `(io/sleep ms)` | wait, while other processes run |
 | `(io/slurp path)`, `(io/spew path data)` | read or write a whole file |
 | `(io/read-line)` | a line of standard input, or `()` at the end |
 
 ```
 (defun counter (n)
-    (let msg (proc/recv))
-    (case (car msg)
-        (:add  (counter (+ n (cadr msg))))
-        (:get  (proc/send (cadr msg) n) (counter n))
-        (:stop n)))
+    (recv
+        ((:add amount)  (counter (+ n amount)))
+        ((:get from)    (proc/send from n) (counter n))
+        ((:stop)        n)))
 
 (proc/run (lambda ()
     (let c (fork (counter 0)))
@@ -204,9 +219,29 @@ How it behaves:
 - **Results.** A finished process's result goes to whoever is joining it.
   If nobody is, its parent holds it until the parent joins or exits, so a
   result can be collected once, and only a parent can collect it late.
+  A parent that never joins would hold each result for as long as it
+  lives, about 77 bytes for a four-item list, so a `fork` whose value is
+  thrown away (a form of a body other than the last) keeps no result, and
+  nor does a child given to `proc/detach`.
 - **Ending.** `proc/run` returns when nothing is left to run. Processes still
   waiting in `proc/recv` are dropped if process 1 has finished; if process 1 is
   itself stuck, `proc/run` raises `(error deadlock pids)`.
+- **Addresses.** `proc/recv` takes the oldest message, whatever it is, so
+  a process waiting for one reply could be handed something else. An
+  address is a second inbox: what is sent to it is read only with
+  `proc/read`, and `proc/recv` never sees it. `proc/ask` makes one, sends
+  it along with the request, and reads the answer there. An address is
+  never closed by hand: when nothing holds it any more, the collector
+  frees it.
+- **So is the end of a process.** `proc/monitor` asks for `(exit pid
+  result)` to be sent when a process ends, `result` being `(ok value)` or
+  `(error payload)`. Unlike `proc/join` it does not wait, raises nothing,
+  and takes nothing away: the result is still there for whoever joins.
+  `proc/ask` monitors the process it asks, to its reply address, so the
+  answer and the news that there will be none arrive in one place.
+- **Timers are messages.** `proc/after` does not wait; the message arrives
+  like any other. A timer for a process that ends is dropped with it, so
+  it does not keep the program running.
 - **Other effects pass through.** An effect the scheduler does not know is
   performed again outside `proc/run`, and the answer is handed back.
 - **I/O stops only the caller.** `io/sleep`, `io/slurp`, `io/spew` and `io/read-line`
@@ -221,11 +256,12 @@ The scheduler is in two parts.
   process table as an argument, and it is where a process's parent, joiners
   and unclaimed children are kept.
 - **`src/sched.rs`** holds the run queue and the mailboxes, and handles
-  the four effects that are performed constantly: `proc/send`, `proc/recv`, `proc/yield`
-  and `proc/self`.
+  the ten effects that are performed constantly: `proc/send`, `proc/recv`,
+  `proc/yield`, `proc/self`, `proc/address`, `proc/read`, `proc/monitor`,
+  `proc/demonitor`, `proc/after` and `proc/cancel`.
 
 They meet at one call. A scheduler value is callable and is installed as
-the handler of every process. When a process performs one of the four hot
+the handler of every process. When a process performs one of the ten hot
 effects, the handler updates the queue and resumes the next process
 directly, and no Slight code runs. Any other effect comes back to the
 Slight loop as `(pid effect k)`, the value of `(sched/run s)`.
@@ -245,7 +281,7 @@ queue through four builtins:
 | Call | Meaning |
 |---|---|
 | `(io/submit request)` | start an operation; gives a ticket at once |
-| `(io/poll ms)` | the next finished `(ticket result)`, waiting at most `ms`; `()` if none. `(io/poll ())` waits as long as anything is pending |
+| `(io/poll ms)` | the next finished `(ticket result)`, waiting at most `ms`; `()` if none; `#true` if what finished was a `proc/after` timer, which the scheduler has dealt with. `(io/poll ())` waits as long as anything is pending |
 | `(io/cancel ticket)` | lose interest in a ticket |
 | `(io/pending)` | how many tickets are outstanding |
 
@@ -299,8 +335,9 @@ named key is a symbol.
     (tty/clear)
     (tty/put 2 1 (concat "keys pressed: " count) '(bold))
     (tty/flush)
-    (let event (proc/recv))
-    (if (eq? event '(key "q")) count (ui (inc count))))
+    (recv
+        ((:key "q")  count)
+        (_           (ui (inc count)))))
 
 (proc/run (lambda ()
     (tty/with (lambda ()
@@ -433,7 +470,7 @@ immediate (symbol, boolean, `()`, builtin), or the index of a heap cell.
 
 **Cells.** The heap is an array of two-word cells plus one metadata byte
 each, nine bytes per cell. Pairs, environment links, closures, continuations,
-frames and boxed floats are all built from them. One size means a free list
+frames, boxed floats, dictionaries and addresses are all built from them. One size means a free list
 with no fragmentation and no compaction.
 
 **Text.** Strings are the one variable-size value. Their bytes live in a
@@ -456,7 +493,8 @@ environment.
 
 **Machine.** Two states, `Eval(expr, env)` and `Return(value)`, and five
 frame kinds (if, sequence, let, define, call), plus a marker left where a
-builtin fails. Frames are chains of cells on the heap, so recursion depth is
+builtin fails. A clause of a `match` is one operation that sets a pattern
+against a value, binds its names and goes on, with no frame. Frames are chains of cells on the heap, so recursion depth is
 limited by memory, not by the Rust stack. Every call pops its frame before
 the body runs, so tail calls take no space.
 
@@ -489,8 +527,10 @@ moves, whatever the depth of the stack.
 What remains (environments, closures, data) is reclaimed by mark-sweep. The
 collector only ever runs between machine steps, when every live reference is
 in a register or the global table, so the evaluator never has to protect
-temporaries. `--gc-stress` collects before every step; the test suite runs
-each program both ways and requires the same answer.
+temporaries. A sweep steps over the blocks that code is kept in, so a
+collection costs by what can be collected and not by how much is loaded.
+`--gc-stress` collects before every step; the test suite runs each program
+both ways and requires the same answer.
 
 ## Measurements
 
@@ -498,12 +538,18 @@ Release build on x86-64 Linux, one run each:
 
 | | |
 |---|---|
-| Binary, with the terminal, widgets and browser | 1.0 MB |
-| Resident memory at an idle REPL, all libraries loaded | 3.2 MB |
-| The libraries, browser and editor included | about 6,800 cells (61 KB) of permanent code, 11 KB of debug tables |
+| Binary, with the terminal, widgets and browser | 1.05 MB |
+| Resident memory at an idle REPL, all libraries loaded | 3.5 MB |
+| The libraries, browser and editor included | about 7,700 cells (69 KB) of permanent code, 12 KB of debug tables |
 | `fib 25` (5.6M steps) | 0.06 s; the heap does not grow beyond the libraries |
 | 100,000 parked continuations | 10 cells (90 bytes) each |
-| 1,000,000-iteration tail loop | heap stays at or under 2048 cells (asserted in the tests) |
+| 1,000,000-iteration tail loop | the heap is no larger than after 1,000 iterations (asserted in the tests) |
+| `proc/ask`, against a send and a `proc/recv` to the same process | 275 machine steps against 131 |
+| `proc/ask-within` | 346 machine steps |
+| A spawn, a join and an exit | 704 machine steps |
+| A clause of a `match`, whatever its pattern | one machine step |
+| `proc/join-all`, against `proc/join` on each in turn | about 240 machine steps more for each process |
+| 1,000,000 addresses held at once | 48 bytes each, with the list that holds them |
 | 1,000 processes asleep at once | 3.3 MB resident, one thread |
 | 10 MB of strings built and dropped | arena back under 64 KB (asserted in the tests) |
 
@@ -512,12 +558,13 @@ ts-slight:
 
 | Actors, pings | Messages | rs-slight | ts-slight |
 |---|---|---|---|
-| 1,000, 100 | 100,000 | 0.15 s, 3.6 MB | 1.1 s, 139 MB |
-| 10,000, 100 | 1,000,000 | 1.5 s, 8 MB | 9.6 s, 237 MB |
-| 100,000, 10 | 1,000,000 | 3.3 s, 54 MB | 13.5 s, 898 MB |
+| 1,000, 100 | 100,000 | 0.12 s, 3.9 MB | 1.1 s, 139 MB |
+| 10,000, 100 | 1,000,000 | 1.3 s, 8.2 MB | 9.6 s, 237 MB |
+| 100,000, 10 | 1,000,000 | 2.8 s, 55.5 MB | 13.5 s, 898 MB |
 
-Memory is peak resident. A message costs about 90 machine steps, nearly
-all of them the program's own. A process in the ring costs roughly 500
+Memory is peak resident. A message costs about 70 machine steps, nearly
+all of them the program's own; it was about 90 before the actor was
+written with `recv`. A process in the ring costs roughly 500
 bytes, counting the room the collector keeps free. With the scheduler
 written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 
@@ -531,7 +578,7 @@ written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 - Styled runs of text within a line, charts, scrollbars.
 - Mouse events. Sockets. Reading a file in pieces.
 - I/O outside `proc/run`: top-level code is not a process, so it cannot `io/sleep`.
-- Selective receive, links and monitors, `proc/recv` with a timeout.
+- Links. Selective receive is not planned: addresses do its job.
 - Small strings stored inside the cell. A one-character string currently
   costs 14 bytes.
 - Preemption. A scheduler written in the language is cooperative; preempting

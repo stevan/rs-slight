@@ -56,10 +56,16 @@ pub struct Special {
     pub when: u32,
     pub cond: u32,
     pub case: u32,
+    pub match_: u32,
+    pub recv: u32,
+    pub dead_letter: u32,
+    pub underscore: u32,
+    pub no_match: u32,
     pub and: u32,
     pub or: u32,
     pub fork: u32,
     pub spawn: u32,
+    pub spawn_detached: u32,
     pub alias: u32,
     pub define_private: u32,
     pub defun_private: u32,
@@ -67,6 +73,13 @@ pub struct Special {
     pub proc_recv: u32,
     pub proc_yield: u32,
     pub proc_self: u32,
+    pub proc_address: u32,
+    pub proc_read: u32,
+    pub proc_monitor: u32,
+    pub proc_demonitor: u32,
+    pub proc_after: u32,
+    pub proc_cancel: u32,
+    pub exit: u32,
     pub poll: u32,
     pub eq: u32,
     pub error: u32,
@@ -121,6 +134,14 @@ pub struct Vm {
     pub io: crate::io::Io,
     pub(crate) host_fns: Vec<(String, Option<usize>, HostFn, String, String)>,
     pub(crate) scheds: Vec<Option<crate::sched::Sched>>,
+    /// The parts a pattern names, while a MATCH is deciding. Kept so that a
+    /// match allocates nothing but the environment it makes.
+    match_parts: Vec<Word>,
+    /// The variables the pattern being resolved asks for with ^name.
+    pub(crate) pattern_held: Vec<u32>,
+    /// Schedulers made so far. An address names its scheduler by this, since
+    /// a slot in `scheds` is used again.
+    pub(crate) sched_serial: u32,
     /// State belonging to the host's builtins.
     pub host: Option<Box<dyn std::any::Any>>,
 }
@@ -151,10 +172,16 @@ impl Vm {
                 when: 0,
                 cond: 0,
                 case: 0,
+                match_: 0,
+                recv: 0,
+                dead_letter: 0,
+                underscore: 0,
+                no_match: 0,
                 and: 0,
                 or: 0,
                 fork: 0,
                 spawn: 0,
+                spawn_detached: 0,
                 alias: 0,
                 define_private: 0,
                 defun_private: 0,
@@ -162,6 +189,13 @@ impl Vm {
                 proc_recv: 0,
                 proc_yield: 0,
                 proc_self: 0,
+                proc_address: 0,
+                proc_read: 0,
+                proc_monitor: 0,
+                proc_demonitor: 0,
+                proc_after: 0,
+                proc_cancel: 0,
+                exit: 0,
                 poll: 0,
                 eq: 0,
                 error: 0,
@@ -189,6 +223,9 @@ impl Vm {
             io: crate::io::Io::new(),
             host_fns: Vec::new(),
             scheds: Vec::new(),
+            match_parts: Vec::new(),
+            pattern_held: Vec::new(),
+            sched_serial: 0,
             host: None,
         };
         vm.special = Special {
@@ -202,10 +239,16 @@ impl Vm {
             when: vm.intern("when"),
             cond: vm.intern("cond"),
             case: vm.intern("case"),
+            match_: vm.intern("match"),
+            recv: vm.intern("recv"),
+            dead_letter: vm.intern("proc/dead-letter"),
+            underscore: vm.intern("_"),
+            no_match: vm.intern("match/fail"),
             and: vm.intern("and"),
             or: vm.intern("or"),
             fork: vm.intern("fork"),
             spawn: vm.intern("proc/spawn"),
+            spawn_detached: vm.intern("proc/spawn-detached"),
             alias: vm.intern("alias"),
             define_private: vm.intern("define-"),
             defun_private: vm.intern("defun-"),
@@ -213,6 +256,13 @@ impl Vm {
             proc_recv: vm.intern("proc/recv"),
             proc_yield: vm.intern("proc/yield"),
             proc_self: vm.intern("proc/self"),
+            proc_address: vm.intern("proc/address"),
+            proc_read: vm.intern("proc/read"),
+            proc_monitor: vm.intern("proc/monitor"),
+            proc_demonitor: vm.intern("proc/demonitor"),
+            proc_after: vm.intern("proc/after"),
+            proc_cancel: vm.intern("proc/cancel"),
+            exit: vm.intern("exit"),
             poll: vm.intern("poll"),
             eq: vm.intern("cmp/eq?"),
             error: vm.intern("error"),
@@ -478,6 +528,7 @@ impl Vm {
     pub fn run(&mut self, code: Word) -> Result<Word, String> {
         self.k = Word::NIL;
         self.m = Word::NIL;
+        self.cancel_timers(None);
         self.scheds.clear(); // none outlives the form that made it
         self.eval(code, Word::NIL);
         loop {
@@ -530,8 +581,19 @@ impl Vm {
 
     pub fn collect(&mut self) {
         let registers = [self.c, self.e, self.k, self.m];
+        let dead: Vec<u32> = self.scheds.iter_mut().flatten().flat_map(|sched| sched.prune()).collect();
+        for ticket in dead {
+            self.io.cancel(ticket);
+        }
         let scheduled = self.scheds.iter().flatten().flat_map(|s| s.roots());
         self.heap.collect(registers.into_iter().chain(self.globals.iter().copied()).chain(scheduled));
+        // An address nothing refers to any more is closed, and its slot
+        // can be given out again.
+        for (slot, serial) in std::mem::take(&mut self.heap.dead_addrs) {
+            if let Some(sched) = self.scheds.iter_mut().flatten().find(|s| s.serial == serial) {
+                sched.close(slot);
+            }
+        }
         // If a collection frees little, the next one is close behind. Grow
         // so the collector's work stays proportional to allocation.
         let capacity = self.heap.dynamic_capacity();
@@ -582,6 +644,35 @@ impl Vm {
                 self.push_frame(kind, &[rest, env]);
                 self.eval(self.heap.get(rest, 0), env);
             }
+            Some(OP_MATCH) => {
+                // (MATCH depth pattern body otherwise): no frame, so body
+                // and otherwise are evaluated in place of this expression.
+                let depth = self.heap.get(rest, 0).as_int();
+                let rest = self.heap.get(rest, 1);
+                let pattern = self.heap.get(rest, 0);
+                let rest = self.heap.get(rest, 1);
+                let mut cell = env;
+                for _ in 0..depth {
+                    cell = self.heap.get(cell, 1);
+                }
+                let topic = self.heap.get(cell, 0);
+                let mut parts = std::mem::take(&mut self.match_parts);
+                parts.clear();
+                let fitted = self.fits(pattern, topic, env, &mut parts);
+                if fitted == Ok(true) {
+                    let mut inner = env;
+                    for &part in &parts {
+                        inner = self.cons(part, inner);
+                    }
+                    self.eval(self.heap.get(rest, 0), inner);
+                } else {
+                    self.eval(self.nth(rest, 1), env);
+                }
+                self.match_parts = parts;
+                if let Err(global) = fitted {
+                    return self.raise("unbound", Word::sym(self.global_syms[global as usize]));
+                }
+            }
             Some(OP_LAMBDA) => {
                 let closure = self.heap.alloc(CLOSURE, expr, env);
                 self.ret(closure);
@@ -599,6 +690,49 @@ impl Vm {
             }
         }
         Ok(None)
+    }
+
+    /// Whether a value fits a pattern, as the resolver stores one; and the
+    /// parts of the value the pattern names, in order.
+    ///
+    /// `env` is where the match is: a pattern can hold a variable, to be
+    /// compared with the value. An unbound global there is the one way this
+    /// can fail, and it is given back by number.
+    fn fits(&self, mut pattern: Word, mut value: Word, env: Word, parts: &mut Vec<Word>) -> Result<bool, u32> {
+        loop {
+            if let Some(op) = pattern.as_imm(SUB_OP) {
+                if op == PAT_BIND {
+                    parts.push(value);
+                }
+                return Ok(true);
+            }
+            if !pattern.is_cell() {
+                if let Some(depth) = pattern.as_imm(SUB_VAR) {
+                    let mut cell = env;
+                    for _ in 0..depth {
+                        cell = self.heap.get(cell, 1);
+                    }
+                    return Ok(self.equal(self.heap.get(cell, 0), value));
+                }
+                if let Some(global) = pattern.as_imm(SUB_GLOBAL) {
+                    let held = self.globals[global as usize];
+                    return if held == Word::UNBOUND { Err(global) } else { Ok(self.equal(held, value)) };
+                }
+                return Ok(pattern == value); // (), a number, a symbol, a boolean
+            }
+            if self.heap.kind(pattern) != PAIR {
+                return Ok(self.equal(pattern, value)); // a string or a float
+            }
+            let first = self.heap.get(pattern, 0);
+            if first == Word::op(OP_QUOTE) {
+                return Ok(self.equal(self.nth(pattern, 1), value));
+            }
+            if !self.heap.is(value, PAIR) || !self.fits(first, self.heap.get(value, 0), env, parts)? {
+                return Ok(false);
+            }
+            pattern = self.heap.get(pattern, 1);
+            value = self.heap.get(value, 1);
+        }
     }
 
     fn step_return(&mut self) -> Step<Option<Word>> {

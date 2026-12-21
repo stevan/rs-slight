@@ -136,6 +136,10 @@ timer and key press.
 | I/O tickets | | yes |
 | Next pid; process 1's result | | yes |
 | Which pids are alive | a set | the keys of the process table |
+| Addresses: their mailboxes, owners and readers | yes | |
+| Monitors: who is to be told of whose end | yes | |
+| When a process has ended, and its result | | yes |
+| Timers: what each will send, and to whom | yes | |
 
 Slight reaches the Rust half through these builtins:
 
@@ -146,7 +150,9 @@ Slight reaches the Rust half through these builtins:
 | `(sched/spawn s pid thunk)` | register a process and queue it |
 | `(sched/resume s pid k value)` | queue a continuation at the front, so it goes next |
 | `(sched/wake s pid k value)` | queue it at the back |
-| `(sched/kill s pid)` | forget a process |
+| `(sched/kill s pid result)` | forget a process, and tell its monitors `(exit pid result)` |
+| `(sched/joined? s pid)` | whether one of the join-several functions is waiting for a process |
+| `(sched/timers s)` | how many timers are waiting to send, after dropping those with nobody to tell |
 | `(sched/free s)` | discard the scheduler |
 
 ### The Rust half
@@ -156,6 +162,10 @@ Sched
   queue     entries of (pid, start thunk) or (pid, continuation, value)
   procs     pid → { mailbox, receiver }
   current   the pid running now
+  serial    which scheduler this is, of all the machine has made
+  addrs     slot → { owner, mailbox, receiver, made }
+  monitors  monitor → (the pid watched, where to tell)
+  watched   pid → the monitors watching it
 ```
 
 `receiver` is the continuation of a process parked in `proc/recv`, or `()`. A
@@ -174,7 +184,7 @@ The loop's state is its arguments:
 (proc/loop s procs next main io)
 
   s       the scheduler value
-  procs   dict: pid → (proc/parent joiners zombies ticket)
+  procs   dict: pid → (proc/parent joiners zombies ticket detached)
   next    the next pid to hand out
   main    () until process 1 finishes, then its result
   io      dict: ticket → (pid . k)
@@ -187,11 +197,12 @@ values, and the dictionaries share structure with their predecessors.
 
 | Effect | What happens |
 |---|---|
-| `proc/spawn` | allot a pid, add a record, `sched/spawn` the child, `sched/resume` the parent with the pid |
+| `proc/spawn` | allot a pid, add a record, `sched/spawn` the child, `sched/resume` the parent with the pid; a third item in the effect marks the child detached |
+| `proc/detach` | mark a running child of the caller detached, or drop a finished one from the caller's zombies |
 | `proc/exit` | the process finished; pass on its result (below) |
 | `(error ...)` | the process failed; report it if nobody is joining, then as for exit |
 | `proc/join` | add to the target's joiners; or collect a held result; or raise `no-process` |
-| `proc/kill` | cancel any I/O ticket, then as for exit with `(error killed pid)` |
+| `proc/kill` | cancel any I/O ticket, then as for exit with `(error killed pid)`; if the killer is the parent, the child is detached first, so nothing is held |
 | `proc/io` | submit the request, park the process against its ticket |
 | `proc/parent` | resume with the parent's pid |
 | anything else | perform it again outside `proc/run`, and resume with the answer |
@@ -201,6 +212,178 @@ woken with it. Otherwise, if the parent is alive, it is recorded among the
 parent's zombies, to be collected by a later `proc/join` or discarded when the
 parent itself ends. That bounds how long a result can linger: no longer
 than the process that might ask for it.
+
+That bound is not enough for a parent that lives long and never asks: a
+loop that forks a handler per request held one result per request, 860,000
+cells after 100,000 children that each gave a four-item list. So a child
+can be **detached**, and its result is then dropped at its end. It happens
+in two ways. `(proc/detach pid)` marks a child whose pid the parent keeps,
+as the browser does with its evaluations, which it may kill but never
+joins. And the resolver turns a `(fork ...)` that is a form of a sequence
+other than the last into a call of `proc/spawn-detached`, since nothing
+holds the pid to join with. The rule goes by where the `fork` is written,
+and looks no further: a `fork` that is the last form of a `do` or an `if`
+is not detached, even if that form's own value is thrown away. The same
+100,000 children then peak at 234 cells.
+
+## Addresses
+
+`proc/recv` takes the oldest message. Erlang's answer to "but I am waiting
+for one reply in particular" is selective receive: search the mailbox for
+a match and leave the rest. The answer here is a second inbox.
+
+```
+            pid 7's mailbox  ──►  (proc/recv)       anyone may send
+process 7
+            address A        ──►  (proc/read A)     only 7 reads
+```
+
+**An address is a cell.** `(proc/address)` allocates a cell of kind `ADDR`
+holding two raw numbers, a slot and the scheduler's serial, and makes the
+entry for that slot in the scheduler's table: the owner's pid, a mailbox,
+and the owner's continuation while it waits in `proc/read`. Like a
+process's mailbox, the entry is mutable state beside the heap; the cell
+never changes.
+
+**The collector closes it.** Nothing in the heap points at a table entry
+but the cell. So when the sweep frees an `ADDR` cell, it notes the slot,
+and the machine clears the entry and puts the slot on a free list. That is
+all the lifetime management there is: no call to close one, no list of
+addresses per process, and no identifier that runs out, since a slot is
+only given out again once no reference to it can exist. Twenty thousand
+asks leave the table and the heap no larger than one does (asserted in
+the tests).
+
+What that costs: a message sent to an address nobody holds any more
+stays until the next collection, since mailboxes in the table are roots.
+
+**An owner that ends.** `sched/kill` does not look for the addresses of
+the process it forgets. An entry whose owner is no longer alive is emptied
+when it is next sent to, or before the next collection, whichever comes
+first, so a dead process's continuation does not outlive it by more than
+one collection.
+
+**`proc/send` to an address** takes one more branch than to a pid, and only
+when the target is not a number. `proc/address` and `proc/read` are handled
+in Rust, like the other hot effects, so a `proc/ask` without its monitor
+cost 234 machine steps where a send and a `proc/recv` to the same process
+cost 131; the difference is building the message with the address on its
+end and unwrapping the reply.
+
+**A scheduler's serial** is needed because scheduler slots are used again.
+An address made under one `proc/run` and used under another names a
+scheduler that is gone: sending to it does nothing, and reading it is an
+error.
+
+## Monitors
+
+`(proc/monitor pid to)` asks that `(exit pid result)` be sent to `to` when
+`pid` ends. `proc/ask` is the reason they exist: it monitors the process it
+asks, to the address it will read the reply at, so a process that dies
+with a request in hand wakes its asker instead of leaving it waiting.
+
+**They are in the Rust half, and that was not the first plan.** The plan
+was a field in the process record, walked by `proc/reap`. Two things
+changed it.
+
+- An effect handled in the Slight loop cost about 156 machine steps, and
+  one handled in Rust about 3. An ask needs a monitor set and stopped, so
+  it would have gone from 234 steps to about 550.
+- A monitor in the loop holds its address, which is a value, so the
+  address could never be collected while the monitor lasted. Every ask
+  would then have to stop its monitor, and an asker killed in the middle
+  of one would leave a monitor on the process it asked for as long as
+  that process lived. Curing that needs a second table from each process
+  to the monitors it is owed, kept in step with the first.
+
+In Rust a monitor names an address by its slot and the number the address
+was `made` with, not by the cell. So it does not keep the address alive,
+the collector closes the address as before, and a monitor left pointing at
+a closed or reused slot is recognised and dropped. Nothing has to be
+stopped by hand for memory to come back, though `proc/ask` does stop its
+monitor, to keep the table short between collections.
+
+**What stayed in Slight** is everything that decides. `proc/reap` still
+determines that a process has ended and with what result, and says so
+with `(sched/kill s pid result)`. The Rust half only delivers the notices:
+it removes the process's list from `watched`, and for each monitor still
+in `monitors` builds the notice and puts it where a `proc/send` would.
+
+**Forgetting.** Before each collection, monitors with nobody left to tell
+(a process that has ended, an address that is closed or whose owner has
+ended) are dropped, and the lists in `watched` lose the numbers of
+monitors that are gone. That costs one check per monitor per collection.
+Twenty thousand monitors set on one long-lived process and never stopped
+leave fewer than a few thousand behind at any moment (asserted in the
+tests).
+
+**A monitor does not silence the report** a failing process prints when
+nobody is joining it. A joiner has the error raised in it, so the error
+is going somewhere; a monitor is handed it as data and may ignore it.
+A supervisor that restarts its children will therefore see each failure
+printed. Whether that is wanted is the owner's to say.
+
+`proc/ask` cost 294 machine steps with its monitor. It is 275 now that the
+scheduler's loop is written with `match`, which also brought an effect
+handled in that loop down from about 156 steps to about 110.
+
+**Joining several.** `proc/join-race`, `proc/join-any` and `proc/join-all`
+are written in Slight on monitors and one address: monitor every process
+to the address, then read notices. Three details:
+
+- Their monitors carry a mark, and `(sched/joined? s pid)` asks whether
+  one is watching a process. `proc/report` treats that as a joiner, so a
+  process that fails while one of these waits for it is silent, as it is
+  for `proc/join`.
+- Each notice is followed by `proc/detach` of that process, which drops
+  the result a parent would otherwise go on holding. That is a trip
+  through the Slight loop, and most of why `proc/join-all` costs about 240
+  machine steps more for each process than `proc/join` does.
+- A process that ended before it was monitored is told of as
+  `no-process`, because the host does not know results. Its parent may
+  hold the real one, so on that notice they try `proc/join`.
+
+## Timers
+
+`(proc/after ms to msg)` sends a message later. Like monitors, timers are
+in the Rust half, and like monitors they were not at first.
+
+```
+Sched
+  timers    sleep ticket → (where to send, what to send)
+  timed     pid → the timers that will send to it, or to an address of its
+```
+
+**Setting one** submits an ordinary sleep to the host's I/O queue and
+records the ticket in `timers`. The ticket is the timer a program holds,
+and `proc/cancel` removes the entry and cancels the ticket.
+
+**Firing.** The Slight loop still does the polling, since that is where
+the machine waits. But `io/poll` asks the schedulers about each sleep
+that ends, and if it was a timer's, the message is delivered there and
+then and `io/poll` gives `#true`, which the loop takes to mean "go
+round again". It asks every scheduler, not only the one whose loop is
+polling, so a timer that ends while an inner `proc/run` is waiting still
+sends.
+
+**A timer belongs to whoever will read its message**, not to whoever set
+it: `timed` is keyed by that process, and `sched/kill` cancels what it
+finds there. Without that, a timer for a process that has ended would
+hold up the end of the program until it fired. For the same reason the
+loop asks `(sched/timers s)` before deciding that nothing is left to wait
+for, and timers with nobody to tell are dropped at that moment and
+before each collection.
+
+**A timer names an address by slot**, as a monitor does, and does not keep
+it alive.
+
+**Why they moved.** The first version kept each timer in the loop's `io`
+dictionary and in a field of its reader's record. Setting one and taking
+it back were two trips through the loop and a good deal of list and
+dictionary work, and `proc/ask-within` cost about 1,250 machine steps
+against 294 for `proc/ask`. It cost 365 once they had moved, and 346 now
+that the loop is written with `match`; and a process record is
+back to five fields.
 
 ## I/O
 
@@ -262,7 +445,7 @@ scheduling, about 820 per message. And the garbage those steps produced
 was what made the collector's cost grow with the number of live processes:
 with 100,000 parked processes, nearly half the run time was collection.
 
-Moving only the four hot effects to Rust brought a message down to about 90
+Moving only the four hot effects of the time to Rust brought a message down to about 90
 steps, nearly all of them the program's own, and the collector's share on
 the same benchmark from 47% to about a quarter of a much shorter run.
 
@@ -283,9 +466,13 @@ What was given up:
 
 - **Cooperative only.** Nothing interrupts a process that does not perform
   an effect.
-- **No selective receive.** `proc/recv` takes the oldest message.
-- **No links or monitors.** `proc/join` is the only way to learn that a process
-  has ended.
+- **No selective receive.** `proc/recv` takes the oldest message; a reply
+  is read at an address instead.
+- **A timer for an address nobody holds** is only dropped once the
+  collector has closed the address. If nothing else is left to run, the
+  program waits for such a timer to end.
+- **No links.** A process can be told of another's end with a monitor,
+  but nothing ends one process because another did.
 - **An inner scheduler waiting for I/O blocks the outer one.** Its loop
   waits in `io/poll`, which stops the whole machine.
 - **A `try` between a process and the scheduler adds a hop** to every

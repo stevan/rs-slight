@@ -108,7 +108,7 @@ fn killing_a_sleeper_cancels_its_timer() {
             (proc/kill p)
             (list (try (lambda () (proc/join p)) cadr) (io/pending))))",
     );
-    assert_eq!(out, "(killed 0)");
+    assert_eq!(out, "(no-process 0)");
     assert!(start.elapsed().as_millis() < 5000, "run waited for a cancelled timer");
 }
 

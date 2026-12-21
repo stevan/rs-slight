@@ -22,8 +22,16 @@
 //!   (when c body ...)             -> (IF c (DO body ...) ())
 //!   (cond (test body ...) ...)    -> nested IFs
 //!   (case topic (value body ...)) -> LET topic, then IFs on (eq? topic value)
+//!   (match topic (pattern body ...)) -> LET topic, then a MATCH for each
+//!                                    clause: see "match" below
+//!   (recv (pattern body ...) ...)  -> a match on (proc/recv), in a loop that
+//!                                    drops a message nothing fits
 //!   (and a b ...), (or a b ...)   -> LET a, then IF on it
 //!   (fork body ...)               -> (proc/spawn (lambda () body ...))
+//!
+//! A `fork` whose value is thrown away, because it is a form of a sequence
+//! other than the last, calls proc/spawn-detached instead: nobody holds the
+//! pid, so the child's result is not kept for anyone.
 //!
 //! Three top-level forms manage names and produce no code of their own:
 //!
@@ -49,6 +57,11 @@ pub const OP_LAMBDA: u32 = 2;
 pub const OP_DO: u32 = 3;
 pub const OP_LET: u32 = 4;
 pub const OP_DEFINE: u32 = 5;
+pub const OP_MATCH: u32 = 6;
+
+/// In the pattern of an OP_MATCH: bind what is here, or let it be anything.
+pub const PAT_BIND: u32 = 7;
+pub const PAT_ANY: u32 = 8;
 
 pub const LAMBDA_SELF: i32 = 1;
 pub const LAMBDA_REST: i32 = 2;
@@ -178,13 +191,30 @@ impl Vm {
                     scope.pop();
                     return Ok(self.code(&[Word::op(OP_LET), topic, chain?]));
                 }
-                if s == sp.fork {
+                if s == sp.match_ {
                     if items.len() < 2 {
-                        return bad(self, "fork expects (fork body ...)");
+                        return bad(self, "match expects (match topic (pattern body ...) ...)");
                     }
-                    let spawn = Word::global(self.global_id(sp.spawn));
-                    let thunk = self.resolve_lambda(None, sp.fork, Word::NIL, &items[1..], scope)?;
-                    return Ok(self.code(&[spawn, thunk]));
+                    // a topic that is a local variable is matched where it is
+                    let local = items[1].as_imm(SUB_SYM).and_then(|name| scope.iter().rposition(|&x| x == name));
+                    if let Some(at) = local {
+                        return self.resolve_match(&items[2..], at, None, scope);
+                    }
+                    let topic = self.resolve(items[1], scope, false)?;
+                    scope.push(HIDDEN);
+                    let at = scope.len() - 1;
+                    let chain = self.resolve_match(&items[2..], at, None, scope);
+                    scope.truncate(at);
+                    return Ok(self.code(&[Word::op(OP_LET), topic, chain?]));
+                }
+                if s == sp.recv {
+                    if items.len() < 2 {
+                        return bad(self, "recv expects (recv (pattern body ...) ...)");
+                    }
+                    return self.resolve_recv(&items[1..], scope);
+                }
+                if s == sp.fork {
+                    return self.resolve_fork(d, sp.spawn, scope);
                 }
                 if s == sp.and || s == sp.or {
                     return self.resolve_logic(s == sp.and, &items[1..], scope);
@@ -314,6 +344,229 @@ impl Vm {
         Ok(self.code(&[Word::op(OP_IF), test, body, otherwise]))
     }
 
+    // -- match ------------------------------------------------------------------
+    //
+    // A pattern is:
+    //
+    //   _              anything, binding nothing
+    //   name           anything, bound to name
+    //   a literal      a number, a string, #true, #false or (), by eq?
+    //   'x  :x  '(..)  quoted data, by eq?
+    //   ^name          the value the variable name has, by eq?
+    //   (p ...)        a list of exactly that many items, each fitting its
+    //                  pattern
+    //   (p ... ...r)   a list of at least that many; r is bound to the rest
+    //
+    // match is the one piece of sugar the machine does see. A clause is
+    //
+    //   (MATCH depth pattern body otherwise)
+    //
+    // where depth says which variable is the topic. In one step the machine
+    // sets the pattern against the topic; if it fits, the parts the pattern
+    // names are added to the environment and body is evaluated there, and
+    // if not, otherwise is, which is the next clause. Nothing is pushed, so
+    // a body is in tail position.
+    //
+    // It was first written as IFs on tests and a LET for each name, with no
+    // help from the machine. That cost several calls for every clause tried,
+    // and a loop over a list written with it took nearly twice the steps of
+    // one written with car and cdr.
+    //
+    // The pattern is stored in the shape of what it fits: a pair for a
+    // pair, () for (), a number or a symbol or a string for itself, and
+    // PAT_BIND or PAT_ANY where anything will do. Quoted data that is a
+    // pair is kept as (QUOTE data), to tell it from a pattern. ^name is the
+    // VAR or GLOBAL that name would be as an expression there: a variable
+    // outside the match, never a name the same pattern binds, since those
+    // are not in the environment until the whole pattern has fitted.
+
+    /// (recv (pattern body ...) ...) takes the next message and matches it.
+    /// A message nothing fits is handed to proc/dead-letter, and the next is
+    /// taken; so the whole is a function that calls itself:
+    ///
+    ///   ((lambda again ()
+    ///       (match (proc/recv)
+    ///           clause ...
+    ///           (message (proc/dead-letter message) (again)))))
+    ///
+    /// The clause bodies are in tail position still. When the last pattern
+    /// fits anything there is nothing to drop, and it is a plain match.
+    fn resolve_recv(&mut self, clauses: &[Word], scope: &mut Vec<u32>) -> Res {
+        let sp = self.special;
+        let receive = Word::global(self.global_id(sp.proc_recv));
+        let receive = self.code(&[receive]);
+        let last = *clauses.last().unwrap();
+        let fits_anything = if self.heap.is(last, PAIR) {
+            let pattern = self.pattern(self.heap.get(last, 0), &mut Vec::new(), scope)?;
+            pattern.as_imm(SUB_OP).is_some()
+        } else {
+            false
+        };
+        if fits_anything {
+            scope.push(HIDDEN);
+            let at = scope.len() - 1;
+            let chain = self.resolve_match(clauses, at, None, scope);
+            scope.truncate(at);
+            return Ok(self.code(&[Word::op(OP_LET), receive, chain?]));
+        }
+        let first_cell = self.heap.perm_mark();
+        scope.push(HIDDEN); // the function itself
+        let again = scope.len() - 1;
+        scope.push(HIDDEN); // the message
+        let chain = self.resolve_match(clauses, again + 1, Some(again), scope);
+        scope.truncate(again);
+        let body = self.code(&[Word::op(OP_LET), receive, chain?]);
+        let lambda = self.code(&[Word::op(OP_LAMBDA), Word::int(0).unwrap(), Word::int(LAMBDA_SELF).unwrap(), body]);
+        self.functions.push((first_cell, self.heap.perm_mark(), sp.recv));
+        Ok(self.code(&[lambda]))
+    }
+
+    /// The clauses of a match whose topic is the scope entry `at`. A value
+    /// nothing fits is an error; or, in a recv, a dead letter, after which
+    /// the function at the scope entry `again` is called.
+    fn resolve_match(&mut self, clauses: &[Word], at: usize, again: Option<usize>, scope: &mut Vec<u32>) -> Res {
+        let Some((&clause, rest)) = clauses.split_first() else {
+            // nothing fitted
+            let topic = Word::var((scope.len() - 1 - at) as u32);
+            return Ok(match again {
+                None => self.call(self.special.no_match, &[topic]),
+                Some(again) => {
+                    let drop = self.call(self.special.dead_letter, &[topic]);
+                    let retry = self.code(&[Word::var((scope.len() - 1 - again) as u32)]);
+                    self.code(&[Word::op(OP_DO), drop, retry])
+                }
+            });
+        };
+        if !self.heap.is(clause, PAIR) {
+            return Err(format!("clause is not a list: {}", self.show(clause)));
+        }
+        let items = self.items(clause)?;
+        let outer = self.cur_line;
+        self.cur_line = self.line_of(clause);
+        let r = self.resolve_match_clause(&items, rest, at, again, scope);
+        self.cur_line = outer;
+        r
+    }
+
+    fn resolve_match_clause(
+        &mut self,
+        items: &[Word],
+        rest: &[Word],
+        at: usize,
+        again: Option<usize>,
+        scope: &mut Vec<u32>,
+    ) -> Res {
+        let mut names = Vec::new();
+        self.pattern_held.clear();
+        let pattern = self.pattern(items[0], &mut names, scope)?;
+        // ^name is a variable outside the match. With the same name bound
+        // in the pattern it would read as that one, which it is not.
+        if let Some(&both) = self.pattern_held.iter().find(|held| names.contains(held)) {
+            let name = &self.symbols[both as usize];
+            return Err(format!("a pattern both binds {name} and asks for ^{name}, which is the {name} outside it"));
+        }
+        let depth = Word::int((scope.len() - 1 - at) as i32).unwrap();
+        let outer = scope.len();
+        scope.extend_from_slice(&names);
+        let body = self.resolve_seq(&items[1..], scope, false);
+        scope.truncate(outer);
+        let body = body?;
+        // after a pattern that fits anything, no clause can be reached
+        let otherwise = if pattern.as_imm(SUB_OP).is_some() { Word::NIL } else { self.resolve_match(rest, at, again, scope)? };
+        Ok(self.code(&[Word::op(OP_MATCH), depth, pattern, body, otherwise]))
+    }
+
+    /// A call of a global function.
+    fn call(&mut self, f: u32, arguments: &[Word]) -> Word {
+        let mut form = vec![Word::global(self.global_id(f))];
+        form.extend_from_slice(arguments);
+        self.code(&form)
+    }
+
+    /// A pattern as the machine wants it, and the names it binds, in the
+    /// order the machine will bind them: left to right.
+    fn pattern(&mut self, p: Word, names: &mut Vec<u32>, scope: &[u32]) -> Res {
+        let sp = self.special;
+        let mut name = |vm: &Vm, s: u32| {
+            if s == sp.underscore {
+                return Ok(Word::op(PAT_ANY));
+            }
+            if names.contains(&s) {
+                return Err(format!("a pattern binds {} twice", vm.symbols[s as usize]));
+            }
+            names.push(s);
+            Ok(Word::op(PAT_BIND))
+        };
+        if let Some(s) = p.as_imm(SUB_SYM) {
+            if self.symbols[s as usize].starts_with("...") {
+                return Err(format!("a rest pattern must come last in a list: {}", self.show(p)));
+            }
+            // ^name: the value a variable has now, as a reference to it
+            if let Some(held) = self.symbols[s as usize].strip_prefix('^').map(str::to_string) {
+                if held.is_empty() {
+                    return Err("^ in a pattern must be followed by a variable's name".to_string());
+                }
+                let held = self.intern(&held);
+                self.pattern_held.push(held);
+                return Ok(match scope.iter().rposition(|&x| x == held) {
+                    Some(pos) => Word::var((scope.len() - 1 - pos) as u32),
+                    None => Word::global(self.global_id(held)),
+                });
+            }
+            return name(self, s);
+        }
+        if !self.heap.is(p, PAIR) {
+            // (), a number, a string or a boolean
+            return self.copy(p);
+        }
+        let mut items = self.items(p)?;
+        if items[0].as_imm(SUB_SYM) == Some(sp.quote) {
+            if items.len() != 2 {
+                return Err(format!("quote expects one argument: {}", self.show(p)));
+            }
+            let datum = self.copy(items[1])?;
+            return Ok(if self.heap.is(datum, PAIR) { self.code(&[Word::op(OP_QUOTE), datum]) } else { datum });
+        }
+        let rest = match items.last().and_then(|last| last.as_imm(SUB_SYM)) {
+            Some(s) => match self.symbols[s as usize].strip_prefix("...").map(str::to_string) {
+                Some(rest) if rest.is_empty() => {
+                    return Err(format!("a rest pattern must be named: {}", self.show(p)));
+                }
+                Some(rest) => {
+                    items.pop();
+                    Some(self.intern(&rest))
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let mut patterns = Vec::new();
+        for &item in &items {
+            patterns.push(self.pattern(item, names, scope)?);
+        }
+        let mut pattern = match rest {
+            Some(rest) => {
+                let mut name = |vm: &Vm, s: u32| {
+                    if s == sp.underscore {
+                        return Ok(Word::op(PAT_ANY));
+                    }
+                    if names.contains(&s) {
+                        return Err(format!("a pattern binds {} twice", vm.symbols[s as usize]));
+                    }
+                    names.push(s);
+                    Ok(Word::op(PAT_BIND))
+                };
+                name(self, rest)?
+            }
+            None => Word::NIL,
+        };
+        self.note_line(self.cur_line);
+        for &item in patterns.iter().rev() {
+            pattern = self.heap.alloc(PAIR, item, pattern);
+        }
+        Ok(pattern)
+    }
+
     /// (and a b c) -> (LET a (IF v (and b c) v)); `or` swaps the branches.
     fn resolve_logic(&mut self, is_and: bool, forms: &[Word], scope: &mut Vec<u32>) -> Res {
         match forms {
@@ -379,6 +632,24 @@ impl Vm {
         Ok(node)
     }
 
+    /// `(fork body ...)` as a call of `spawn` on a thunk.
+    fn resolve_fork(&mut self, form: Word, spawn: u32, scope: &mut Vec<u32>) -> Res {
+        let items = self.items(form)?;
+        if items.len() < 2 {
+            return Err(format!("fork expects (fork body ...): {}", self.show(form)));
+        }
+        let fork = self.special.fork;
+        let spawn = Word::global(self.global_id(spawn));
+        let thunk = self.resolve_lambda(None, fork, Word::NIL, &items[1..], scope)?;
+        Ok(self.code(&[spawn, thunk]))
+    }
+
+    /// Whether a form is `(fork ...)`, with `fork` not a local name.
+    fn is_fork(&self, form: Word, scope: &[u32]) -> bool {
+        self.heap.is(form, PAIR)
+            && self.heap.get(form, 0).as_imm(SUB_SYM).is_some_and(|s| s == self.special.fork && !scope.contains(&s))
+    }
+
     /// Each form of a sequence keeps its own line, so a frame waiting in
     /// the middle of a body reports the statement it is waiting on.
     fn resolve_seq(&mut self, forms: &[Word], scope: &mut Vec<u32>, top: bool) -> Res {
@@ -410,6 +681,15 @@ impl Vm {
                 out.push(self.code(&[Word::op(OP_LET), value, body?]));
                 self.cur_line = outer;
                 break;
+            }
+            // a fork whose pid nobody takes keeps no result for anyone
+            if i + 1 < forms.len() && self.is_fork(form, scope) {
+                let outer = self.cur_line;
+                self.cur_line = self.line_of(form);
+                let call = self.resolve_fork(form, self.special.spawn_detached, scope);
+                self.cur_line = outer;
+                out.push(call?);
+                continue;
             }
             out.push(self.resolve(form, scope, top)?);
         }

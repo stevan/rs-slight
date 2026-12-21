@@ -79,6 +79,7 @@ Everything is built from cells:
 | float | low half | high half |
 | string | offset in the text arena | length in bytes |
 | dictionary node | value | children |
+| address | slot in its scheduler's table | the scheduler's serial |
 | frame | a field | the next cell of the frame |
 
 An environment is a chain of pairs, and so is code.
@@ -107,7 +108,8 @@ rewrites it into code:
 - Any other name becomes `GLOBAL(i)`: a slot in the global table.
 - A special form becomes a list headed by an opcode.
 
-There are six opcodes: `QUOTE`, `IF`, `LAMBDA`, `DO`, `LET`, `DEFINE`.
+There are seven opcodes: `QUOTE`, `IF`, `LAMBDA`, `DO`, `LET`, `DEFINE`,
+`MATCH`.
 Everything else in the language is rewritten into those:
 
 | Written | Becomes |
@@ -117,6 +119,8 @@ Everything else in the language is rewritten into those:
 | `(case x (v body ...) ...)` | `LET` the subject, then `IF`s on `(eq? subject v)` |
 | `(and a b)`, `(or a b)` | `LET a`, then `IF` on it |
 | `(fork body ...)` | `(proc/spawn (LAMBDA ...))` |
+| `(match x (pattern body ...) ...)` | `LET` the subject, then a `MATCH` for each clause |
+| `(recv (pattern body ...) ...)` | that, on `(proc/recv)`, inside a `LAMBDA` that calls itself to take the next message after one nothing fits |
 | `(defun- ...)`, `(define- ...)` | as `defun` and `define`; the name is noted as private |
 | `(alias new old)` | no code: `new` is made to resolve to `old`'s slot |
 | `(defun f ...)` inside a body | `LET` of a named `LAMBDA` |
@@ -152,6 +156,22 @@ evaluates a sub-expression.
 
 **Return** (`step_return`) pops the top frame of `k` and gives it the
 value. The frame decides what happens next.
+
+`MATCH` is the one operation that does more than that in a step.
+`(MATCH depth pattern body otherwise)` reads the variable `depth` cells
+down the environment, sets `pattern` against it, and goes on with `body`
+in an environment extended by the parts the pattern names, or with
+`otherwise`, which is the next clause. It pushes no frame, so both are in
+tail position.
+
+It is in the machine because of what it cost outside it. `match` was
+first rewritten into `IF`s and `LET`s over `car`, `cdr` and `cons?`, then
+onto helper functions that checked a list's length in one call. Each
+clause tried was still several calls: a loop over a list took 54 steps an
+item against 30 for one written by hand. As an operation a clause is one
+step whatever its pattern, the same loop is 17 steps an item, and the
+scheduler's own loop, which matches every effect, went from 911 steps for
+a spawn, join and exit to 704.
 
 ### Frames
 
@@ -215,8 +235,8 @@ exactly the case where it still has work to do.
 So tail position is not something the resolver analyses. It is a fact about
 the shape of `k`: a call is a tail call when no frame was pushed between it
 and its caller's caller. A loop written as recursion runs in constant
-space, and the test suite checks that a million iterations fit in 2,048
-cells.
+space, and the test suite checks that a million iterations leave the heap
+no larger than a thousand do.
 
 ## Layer 5: control
 
@@ -280,6 +300,10 @@ A collection is: mark from the roots, slide live text to the front of the
 arena, sweep. Marking follows the second word of each cell in a loop and
 queues the first, so long chains (lists, environments, frame chains) need
 almost no worklist.
+
+The sweep steps over code. Permanent cells are allocated in blocks of
+256, and the heap keeps where each block starts, so a collection costs by
+the cells that can be collected and not by how much has been loaded.
 
 The heap grows when a collection leaves less than a quarter of it free. A
 burst of string allocation triggers a collection even when cells are

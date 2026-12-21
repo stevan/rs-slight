@@ -33,8 +33,8 @@
 (defun draw (path size ed msg dirty)
     (let cols  (car size))
     (let rows  (cadr size))
-    (let where (concat " line " (inc (car (edit/position ed)))
-                       ", column " (inc (cadr (edit/position ed))) " "))
+    (let where (match (edit/position ed)
+                   ((row col) (concat " line " (inc row) ", column " (inc col) " "))))
     (let name  (concat (if (nil? path) "[no name]" (file-name path)) (if dirty " [modified]" "")))
     (tty/clear 0 (- rows 2) cols 2)
     (tty/put 0 (- rows 2) (str/repeat " " cols) '(reverse))
@@ -51,7 +51,7 @@
             (lambda ()
                 (io/spew path (concat (edit/text ed) "\n"))
                 (concat "wrote " (length (edit/lines ed)) " lines to " (file-name path)))
-            (lambda (e) (concat "could not save: " (caddr e))))))
+            (lambda (e) (match e ((:error _ why) (concat "could not save: " why)))))))
 
 (defun evaluate (line)
     (try
@@ -60,22 +60,21 @@
 
 (defun editor (path size ed msg saved)
     (draw path size ed msg (!= (edit/edits ed) saved))
-    (let event (tty/read))
-    (cond
-        ((eq? (car event) :resize)
-            (editor path (cdr event) ed msg saved))
+    (match (tty/read)
+        ((:resize ...size)
+            (editor path size ed msg saved))
 
-        ((eq? event '(key "q" ctrl)) :quit)
+        ((:key "q" :ctrl) :quit)
 
-        ((eq? event '(key "s" ctrl))
+        ((:key "s" :ctrl)
             (let report (save path ed))
             (editor path size ed report
                 (if (str/starts-with report "wrote") (edit/edits ed) saved)))
 
-        ((eq? event '(key "e" ctrl))
+        ((:key "e" :ctrl)
             (editor path size ed (evaluate (edit/line ed)) saved))
 
-        (#true
+        (event
             (let next (edit/key ed event (text-rows size)))
             ;; a key that meant nothing leaves the message standing
             (editor path size next (if (eq? next ed) msg "") saved))))
@@ -88,6 +87,7 @@
                 (lambda () (let text (io/slurp path)) (list text (concat "read " (file-name path))))
                 (lambda (e) (list "" (concat (file-name path) " is a new file"))))))
     (tty/with (lambda ()
-        (editor path (tty/size) (edit/new (car loaded)) (cadr loaded) 0))))
+        (match loaded
+            ((text message) (editor path (tty/size) (edit/new text) message 0))))))
 
 (proc/run (lambda () (start (if (nil? @ARGV) () (car @ARGV)))))

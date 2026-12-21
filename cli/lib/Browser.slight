@@ -69,15 +69,18 @@
 ;; Gather sorted names into groups. `groups` is built back to front, as is
 ;; each group's list of names.
 (defun- browser/group (names groups)
-    (cond
-        ((nil? names) groups)
-        ((and (cons? groups) (== (car (car groups)) (browser/namespace (car names))))
-            (browser/group (cdr names)
-                (cons (cons (car (car groups)) (cons (car names) (cdr (car groups))))
-                      (cdr groups))))
-        (#true
-            (browser/group (cdr names)
-                (cons (list (browser/namespace (car names)) (car names)) groups)))))
+    (match names
+        (() groups)
+        ((name ...others)
+            (let space (browser/namespace name))
+            (match groups
+                ;; the group being built, or the first of a new one
+                (((current ...members) ...earlier)
+                    (if (== current space)
+                        (browser/group others (cons (cons current (cons name members)) earlier))
+                        (browser/group others (cons (list space name) groups))))
+                (()
+                    (browser/group others (list (list space name))))))))
 
 (defun- browser/index ()
     (let names  (sys/globals))
@@ -85,7 +88,7 @@
     (let spaced (filter (lambda (n) (== (browser/namespace n) "")) names))
     (let groups (reverse (browser/group spaced ())))
     (cons (cons "(top)" bare)
-          (map (lambda (g) (cons (car g) (reverse (cdr g)))) groups)))
+          (map (lambda (g) (match g ((space ...names) (cons space (reverse names))))) groups)))
 
 ;; -----------------------------------------------------------------------------
 ;; What the panes say about one name
@@ -182,18 +185,20 @@
 ;; How the screen is divided. Gives the rectangles of the three upper
 ;; panes, the source, the transcript, the input line and the hint line.
 (defun- browser/layout (st)
-    (let cols (car (dict/get st :size ())))
-    (let rows (cadr (dict/get st :size ())))
-    (let bands (tty/layout :rows 0 0 cols rows
-        (list '(percent 30) :fill (if (< rows 24) 4 8) 1 1)))
-    (append
-        (tty/layout :cols 0 (cadr (car bands)) cols (car (cdr (cddr (car bands))))
-            (list (min 18 (trunc (/ cols 4))) (min 30 (trunc (/ cols 3))) :fill))
-        (cdr bands)))
+    (match (dict/get st :size ()) ((cols rows)
+        (let bands (tty/layout :rows 0 0 cols rows
+            (list '(percent 30) :fill (if (< rows 24) 4 8) 1 1)))
+        ;; the top band is cut into three; the rest are used whole
+        (match bands (((_ top _ height) ...lower)
+            (append
+                (tty/layout :cols 0 top cols height
+                    (list (min 18 (trunc (/ cols 4))) (min 30 (trunc (/ cols 3))) :fill))
+                lower))))))
 
 ;; How many lines of source fit in the Source pane.
 (defun- browser/source-rows (st)
-    (max 1 (- (car (cdr (cddr (nth 3 (browser/layout st))))) 2)))
+    (match (nth 3 (browser/layout st))
+        ((_ _ _ height) (max 1 (- height 2)))))
 
 ;; The furthest the source may scroll: until its last line is at the bottom
 ;; of the pane, and no further.
@@ -226,31 +231,35 @@
 ;; Where a name is in the index, as (ns . name) positions; () if it is not.
 (defun- browser/locate (target groups ns)
     (defun position (names i)
-        (cond
-            ((nil? names)             ())
-            ((eq? (car names) target) i)
-            (#true                    (position (cdr names) (inc i)))))
-    (if (nil? groups) ()
-        (do (let found (position (cdr (car groups)) 0))
+        (match names
+            (()               ())
+            ((^target ..._)   i)
+            ((_ ...rest)      (position rest (inc i)))))
+    (match groups
+        (() ())
+        (((_ ...names) ...rest)
+            (let found (position names 0))
             (if (nil? found)
-                (browser/locate target (cdr groups) (inc ns))
+                (browser/locate target rest (inc ns))
                 (cons ns found)))))
 
 ;; Go to the definition chosen in Used by, remembering where we came from.
 (defun- browser/enter (st)
     (let target (nth (dict/get st :user 0) (browser/users (browser/chosen st))))
     (let place  (if (nil? target) () (browser/locate target (dict/get st :index ()) 0)))
-    (if (nil? place) st
-        (dict/put (browser/choose st (car place) (cdr place))
-            :back (cons (cons (dict/get st :ns 0) (dict/get st :name 0))
-                        (dict/get st :back ())))))
+    (match place
+        (() st)
+        ((ns ...name)
+            (dict/put (browser/choose st ns name)
+                :back (cons (cons (dict/get st :ns 0) (dict/get st :name 0))
+                            (dict/get st :back ()))))))
 
 ;; Return to where the last enter was pressed.
 (defun- browser/back (st)
-    (let trail (dict/get st :back ()))
-    (if (nil? trail) st
-        (dict/put (browser/choose st (car (car trail)) (cdr (car trail)))
-            :back (cdr trail))))
+    (match (dict/get st :back ())
+        (() st)
+        (((ns ...name) ...earlier)
+            (dict/put (browser/choose st ns name) :back earlier))))
 
 (defun- browser/scroll (st by)
     (dict/put st :scroll
@@ -305,20 +314,21 @@
                  (code/reload name)
                  changed)
              (lambda (e) e)))
-    (if (error? outcome)
-        (browser/say st (str/concat "! not accepted: " (str/repr (cdr outcome))))
-        (browser/reindex
-            (dict/put
-                (browser/say st
-                    (str/concat "accepted " name ", " (browser/save (car outcome) (cadr outcome))))
-                :editing ()))))
+    (match outcome
+        ((:error ...what)
+            (browser/say st (str/concat "! not accepted: " (str/repr what))))
+        ((file text)
+            (browser/reindex
+                (dict/put
+                    (browser/say st (str/concat "accepted " name ", " (browser/save file text)))
+                    :editing ())))))
 
 ;; A key while the editor has them.
 (defun- browser/edit-key (st event)
-    (cond
-        ((eq? event '(key "s" ctrl)) (browser/accept st))
-        ((eq? event '(key escape))   (dict/put st :editing ()))
-        (#true
+    (match event
+        ((:key "s" :ctrl)  (browser/accept st))
+        ((:key :escape)    (dict/put st :editing ()))
+        (_
             (dict/put st :editing
                 (edit/key (dict/get st :editing ()) event (browser/source-rows st))))))
 
@@ -351,7 +361,7 @@
     (let text (ui/line-text (dict/get st :line ())))
     (if (== text "") st
         (do (let me (proc/self))
-            (let worker (fork (browser/evaluate me text)))
+            (let worker (proc/detach (fork (browser/evaluate me text))))
             (dict/with st
                 :log     (ui/log-add (dict/get st :log ()) (str/concat "> " text))
                 :history (cons text (dict/get st :history ()))
@@ -366,11 +376,13 @@
     (browser/reindex
         (dict/with st
             :workers (filter (lambda (pid) (== pid worker)) (dict/get st :workers ()))
-            :log (if (eq? (car outcome) :ok)
-                     (ui/log-add log (str/concat "= " (cadr outcome)))
-                     (foldl (ui/log-add log (str/concat "! " (cadr outcome)))
-                            ui/log-add
-                            (browser/trace-lines (caddr outcome)))))))
+            :log (match outcome
+                     ((:ok value)
+                         (ui/log-add log (str/concat "= " value)))
+                     ((:error what trace)
+                         (foldl (ui/log-add log (str/concat "! " what))
+                                ui/log-add
+                                (browser/trace-lines trace)))))))
 
 ;; Up and down on the input line: earlier lines, and back to a fresh one.
 (defun- browser/recall (st by)
@@ -385,7 +397,7 @@
 ;; -----------------------------------------------------------------------------
 
 (defun- browser/widget (rect description)
-    (tty/widget (car rect) (cadr rect) (caddr rect) (car (cdr (cddr rect))) description))
+    (match rect ((col row width height) (tty/widget col row width height description))))
 
 (defun- browser/hint (st)
     (cond
@@ -479,48 +491,50 @@
 ;; A key while one of the upper panes or the source has the keys.
 (defun- browser/browse-key (st event)
     (let page (max 1 (dec (browser/source-rows st))))
-    (cond
-        ((eq? event '(key up))        (browser/move st -1))
-        ((eq? event '(key down))      (browser/move st 1))
-        ((eq? event '(key left))      (dict/put st :focus (max 0 (dec (dict/get st :focus 0)))))
-        ((eq? event '(key right))     (dict/put st :focus (min 3 (inc (dict/get st :focus 0)))))
-        ((eq? event '(key enter))
+    (match event
+        ((:key :up)         (browser/move st -1))
+        ((:key :down)       (browser/move st 1))
+        ((:key :left)       (dict/put st :focus (max 0 (dec (dict/get st :focus 0)))))
+        ((:key :right)      (dict/put st :focus (min 3 (inc (dict/get st :focus 0)))))
+        ((:key :enter)
             (case (dict/get st :focus 0)
                 (2     (browser/enter st))
                 (3     (browser/edit st))
                 (#true st)))
-        ((eq? event '(key backspace)) (browser/back st))
-        ((eq? event '(key page-up))   (browser/scroll st (- 0 page)))
-        ((eq? event '(key page-down)) (browser/scroll st page))
-        (#true                        st)))
+        ((:key :backspace)  (browser/back st))
+        ((:key :page-up)    (browser/scroll st (- 0 page)))
+        ((:key :page-down)  (browser/scroll st page))
+        (_                  st)))
 
 ;; A key while the input line has them.
 (defun- browser/type-key (st event)
-    (cond
-        ((eq? event '(key enter)) (browser/submit st))
-        ((eq? event '(key up))    (browser/recall st 1))
-        ((eq? event '(key down))  (browser/recall st -1))
-        (#true (dict/put st :line (ui/line-key (dict/get st :line ()) event)))))
+    (match event
+        ((:key :enter)  (browser/submit st))
+        ((:key :up)     (browser/recall st 1))
+        ((:key :down)   (browser/recall st -1))
+        (_              (dict/put st :line (ui/line-key (dict/get st :line ()) event)))))
 
 (defun- browser/loop (st)
     (browser/draw st)
     (let event (proc/recv))
     (let typing (== (dict/get st :focus 0) 4))
-    (cond
-        ((eq? (car event) :resize) (browser/loop (dict/put st :size (cdr event))))
-        ((eq? (car event) :out)
-            (browser/loop (browser/printed st)))
+    (match event
+        ((:resize ...size)  (browser/loop (dict/put st :size size)))
+        ((:out)             (browser/loop (browser/printed st)))
         ;; what an evaluation printed comes before what it gave
-        ((eq? (car event) :result)
-            (browser/loop (browser/finished (browser/printed st) (cadr event) (caddr event))))
-        ((eq? event '(key "q" ctrl)) st)
-        ((not (nil? (dict/get st :editing ())))
-            (browser/loop (browser/edit-key st event)))
-        ((and (eq? event '(key "q")) (not typing)) st)
-        ((eq? event '(key tab))
-            (browser/loop (dict/put st :focus (% (inc (dict/get st :focus 0)) 5))))
-        (typing (browser/loop (browser/type-key st event)))
-        (#true  (browser/loop (browser/browse-key st event)))))
+        ((:result worker outcome)
+            (browser/loop (browser/finished (browser/printed st) worker outcome)))
+        ((:key "q" :ctrl)   st)
+        ;; what the other keys mean depends on who has them
+        (_
+            (cond
+                ((not (nil? (dict/get st :editing ())))
+                    (browser/loop (browser/edit-key st event)))
+                ((and (eq? event '(key "q")) (not typing)) st)
+                ((eq? event '(key tab))
+                    (browser/loop (dict/put st :focus (% (inc (dict/get st :focus 0)) 5))))
+                (typing (browser/loop (browser/type-key st event)))
+                (#true  (browser/loop (browser/browse-key st event)))))))
 
 ;; (browser/run) opens the browser on everything that is loaded, and gives
 ;; the symbol done when it is closed.

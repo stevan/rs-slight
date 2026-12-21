@@ -27,6 +27,7 @@ pub const FLOAT: u8 = 10; // the two halves of an f64; not references
 pub const STR: u8 = 11; // (arena offset . byte length); not references
 pub const K_AT: u8 = 13; // fields: position. Marks where a builtin failed; passes a value through
 pub const DICT: u8 = 12; // (value-or-UNBOUND . kids); kids is () or an EXT (zero . one)
+pub const ADDR: u8 = 14; // (slot . scheduler serial): an inbox in a scheduler's table; not references
 
 const KIND_MASK: u8 = 0x0f;
 const PERM: u8 = 0x40; // resolved code: never collected, never traversed
@@ -51,6 +52,9 @@ pub struct Heap {
     perm_next: usize,
     perm_end: usize,
     perm_cells: usize,
+    /// Where each block of permanent cells starts, in order. The sweep
+    /// steps over them.
+    perm_blocks: Vec<usize>,
     /// While set, allocations are permanent (used by the resolver for code).
     pub perm: bool,
     pub collections: u64,
@@ -58,6 +62,9 @@ pub struct Heap {
     pub collect_time: std::time::Duration,
     pub peak_live: usize,
     pub cells_marked: u64,
+    /// The ADDR cells the last collection freed, as (slot, scheduler
+    /// serial), for the machine to close.
+    pub dead_addrs: Vec<(u32, u32)>,
 }
 
 impl Heap {
@@ -74,11 +81,13 @@ impl Heap {
             perm_next: 0,
             perm_end: 0,
             perm_cells: 0,
+            perm_blocks: Vec::new(),
             perm: false,
             collections: 0,
             collect_time: std::time::Duration::ZERO,
             peak_live: 0,
             cells_marked: 0,
+            dead_addrs: Vec::new(),
         };
         h.grow(initial_cells);
         h
@@ -165,6 +174,7 @@ impl Heap {
                 self.cells.resize(end, [Word::NIL, Word::NIL]);
                 self.meta.resize(end, PERM | FREE);
                 self.perm_cells += PERM_BLOCK;
+                self.perm_blocks.push(start);
                 self.perm_next = start;
                 self.perm_end = end;
             }
@@ -224,14 +234,27 @@ impl Heap {
 
         self.free_head = NONE;
         self.free_count = 0;
-        for i in (0..self.cells.len()).rev() {
-            let m = self.meta[i];
-            if m & PERM != 0 {
+        // Highest cell first, so that the free list hands out low cells
+        // first. Code is never freed, so its blocks are stepped over whole:
+        // a sweep costs by the cells that can be collected, not by how much
+        // has been loaded.
+        let mut i = self.cells.len();
+        let mut blocks = self.perm_blocks.len();
+        while i > 0 {
+            if blocks > 0 && self.perm_blocks[blocks - 1] + PERM_BLOCK == i {
+                blocks -= 1;
+                i = self.perm_blocks[blocks];
                 continue;
             }
+            i -= 1;
+            let m = self.meta[i];
+            debug_assert!(m & PERM == 0, "a permanent cell outside its blocks");
             if m & MARK != 0 {
                 self.meta[i] = m & !MARK;
             } else {
+                if m & KIND_MASK == ADDR {
+                    self.dead_addrs.push((self.cells[i][0].0, self.cells[i][1].0));
+                }
                 self.meta[i] = FREE;
                 self.cells[i] = [Word::NIL, Word(self.free_head)];
                 self.free_head = i as u32;
@@ -280,7 +303,7 @@ impl Heap {
             }
             debug_assert!(m & KIND_MASK != FREE, "live reference to a free cell");
             self.meta[i] = m | MARK;
-            if matches!(m & KIND_MASK, FLOAT | STR) {
+            if matches!(m & KIND_MASK, FLOAT | STR | ADDR) {
                 return; // leaves: their words are raw bits
             }
             let first = self.cells[i][0];

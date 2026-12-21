@@ -8,10 +8,10 @@
     (clock (inc n)))
 
 (defun echo ()
-    (let line (io/read-line))
-    (when (not (nil? line))
-        (print "you said: " (str/uc line))
-        (echo)))
+    (match (io/read-line)
+        (()    :end-of-input)
+        (line  (print "you said: " (str/uc line))
+               (echo))))
 
 (proc/run (lambda ()
     (let ticking (fork (clock 1)))

@@ -3,17 +3,18 @@
 ;;
 ;;   slight examples/ring.slight -- <actors> <pings>
 
+;; next is the actor after this one, or () for the last in the ring, which
+;; reports to reply-to. An actor ends when it is told to, after passing the
+;; word on.
 (defun actor (reply-to next)
-    (let msg (proc/recv))
-    (cond
-        ((eq? (car msg) :exit)
-            (when (not (nil? next)) (proc/send next msg)))
-        ((nil? next)
-            (proc/send reply-to (list :completed (cadr msg)))
+    (recv
+        ((:ping hops)
+            (if (nil? next)
+                (proc/send reply-to (list :completed hops))
+                (proc/send next (list :ping (inc hops))))
             (actor reply-to next))
-        (#true
-            (proc/send next (list :ping (inc (cadr msg))))
-            (actor reply-to next))))
+        ((:exit)
+            (when (not (nil? next)) (proc/send next '(exit))))))
 
 (defun setup (n reply-to next)
     (if (== n 0) next
@@ -22,7 +23,7 @@
 (defun send-pings (first count hops)
     (if (== count 0) hops
         (do (proc/send first (list :ping 0))
-            (send-pings first (dec count) (cadr (proc/recv))))))
+            (recv ((:completed hops) (send-pings first (dec count) hops))))))
 
 (define actors (if (nil? @ARGV) 1000 (car  @ARGV)))
 (define pings  (if (nil? @ARGV) 100  (cadr @ARGV)))

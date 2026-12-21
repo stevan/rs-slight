@@ -16,8 +16,8 @@ core of ts-slight and now does more than the original. Read these first:
   `docs/browser-design.md`: how it works.
 - `CLAUDE.md`: how to build, test and avoid the mistakes already made.
 
-The most recent work is a documentation browser, `slight --browse`, written
-in Slight. It has four of its five planned stages:
+The work before last was a documentation browser, `slight --browse`,
+written in Slight. It has four of its five planned stages:
 
 1. Namespaces for every global, aliases, private names, kept source text,
    introspection (`sys/*`). Done.
@@ -25,6 +25,22 @@ in Slight. It has four of its five planned stages:
 3. A third column of users, a transcript, an input line. Done.
 4. The editor as a pane: edit a definition, reload it, save its file. Done.
 5. **A tests column. Not started. This is the next piece of work.**
+
+The most recent work came from reading a64-slight, the compiler that
+followed ts-slight, for what would carry over. It did not touch the
+browser's plan. What it added, all of it in `README.md` and
+`docs/language.md`:
+
+- Children nobody joins no longer pile up in their parent: detached
+  children, and a parent's kill keeps nothing.
+- Addresses, `proc/ask`, monitors, timers, and `proc/join-race`,
+  `proc/join-any` and `proc/join-all`.
+- `match`, `recv` with patterns, and `^name`. The scheduler, the Prelude,
+  the browser, the editor and the examples are written with them.
+- A sweep that steps over code.
+
+"Addresses, timers and monitors" below has what was decided along the way
+and what the owner has not yet confirmed.
 
 ## What to build
 
@@ -107,15 +123,24 @@ confirm before building much:
 
 ## Things to know before changing anything
 
-- **Run `cargo test --workspace` before and after.** 134 tests pass. The
+- **Run `cargo test --workspace` before and after.** 143 tests pass. The
   core tests take about 20 seconds because they run each program a second
   time collecting before every step.
+- **Use what is there now.** `match` and `recv` for taking things apart,
+  `proc/ask` for a request and its reply, `proc/after` for anything
+  later, a monitor to hear that a process has ended. `CLAUDE.md` has the
+  conventions. Results arriving as messages, as this document suggests
+  for the tests column, is a `recv` with a clause for each.
 - **Everything is in a namespace.** New functions go in one, and get a
   comment above them, which is their documentation. Internal ones use
   `defun-`.
 - **The browser's tests queue their keys in advance** and read the final
   screen. Read "Testing it" in `docs/browser-design.md` before adding any;
   the first two harnesses written for it were wrong in instructive ways.
+- **An evaluation can be watched and timed.** The browser forks one for
+  each line typed and detaches it. A monitor would tell the browser when
+  one dies, and `proc/after` could give one a time limit, though only
+  between its effects.
 - **There is no preemption.** Code that loops without performing an effect
   freezes everything, the browser included. The owner knows, and chose to
   build on and see when it hurts. Running tests from the browser is a
@@ -264,8 +289,9 @@ files, the terminal and the scheduler.
   and leaks if its process dies without closing it. The Erlang answer
   fits: the scheduler records each process's handles and closes them when
   it reaps the process (`proc/reap` in `lib/Process.slight`).
-- `proc/recv` with a timeout. Network code needs it constantly. The
-  pieces exist (timers, cancellation) but it is not built.
+- Waiting with a time limit. Built, though not as `proc/recv` with a
+  timeout: `proc/after` sends a message later, and `proc/ask-within`
+  gives up on a reply (Addresses, below).
 - Readiness polling. Files use worker threads because they cannot be
   polled; sockets can, and a thread per waiting connection would not
   scale. This is where `mio` goes in behind `io/submit`. It belongs in
@@ -280,12 +306,88 @@ files, the terminal and the scheduler.
 - Whether a server is where the lack of preemption bites, and so whether
   preemption should come first.
 
+### Addresses, timers and monitors
+
+These came from a look at a64-slight, the compiler that followed
+ts-slight, which had arrived at them by a long road (its D243, D277).
+
+**Built:** addresses (`proc/address`, `proc/read`), timers (`proc/after`,
+`proc/cancel`), monitors (`proc/monitor`, `proc/demonitor`), and on top
+of them `proc/ask`, `proc/ask-within`, `proc/reply`, `proc/join-race`,
+`proc/join-any` and `proc/join-all`.
+`docs/scheduler-design.md` has how, and what each costs.
+
+**Decided by building, and open to being undone:**
+
+- An address is a type of its own and is closed by the collector, where
+  a64-slight's needed `disconnect`.
+- `proc/recv` has no time limit.
+- Anyone holding a timer's or a monitor's number may stop it.
+- Monitors and timers are in the Rust half of the scheduler. The first
+  design had both in the Slight loop; `scheduler-design.md` says why that
+  changed. The Rust half now handles ten effects where it handled four.
+- `proc/ask` is the safe one: it monitors the process it asks and raises
+  `(error ended pid)`. a64-slight made the same choice.
+- A failing process still prints its error when it is monitored but not
+  joined. A supervisor would find that noisy.
+- Monitoring a process that has already ended reports `no-process`, even
+  to its parent, who could still join it for the real result. The
+  join-several functions work round it by joining on that notice.
+- A parent that kills its child keeps no result for it (**decided** by the
+  owner), so joining it afterwards raises `no-process`, not `killed`.
+  Whoever was joining at the time, and any monitor, still hears `killed`.
+- The join-several functions are `proc/join-race` and so on, not
+  a64-slight's `join/race`, to stay in the `proc/` namespace. And
+  `proc/join-race` takes the winner's result, where a64-slight's left it
+  to be joined again.
+
+**`match`** came from the same look at a64-slight, and is built:
+`(match topic (pattern body ...) ...)`, in `docs/language.md`. The
+scheduler's own effect dispatch in `lib/Process.slight` is written with
+it. Left open:
+
+- `(recv (pattern body ...) ...)` is a match on the next message that
+  drops what fits nothing, as a64-slight's does. It reads the mailbox
+  only; there is no such form for an address.
+- `^name` in a pattern compares with a variable, which was added after
+  the count below showed that half of what guards would be used for is
+  that.
+- No guards, and a name cannot appear twice in a pattern. How much
+  guards would be used was counted, in a64-slight's examples and
+  libraries, which are written with `match` and have none either, and
+  in this repository once the Prelude, the browser and the editor were
+  written with it:
+
+  | | Clauses | Body opens with a test of a name the pattern bound | ...and its else repeats a later clause |
+  |---|---|---|---|
+  | a64-slight | 1,265 | 51 (4%) | 8 (0.6%) |
+  | rs-slight | 117 | 7 (6%) | 2 |
+
+  The last column is where a guard would do something an `if` in the
+  body cannot: let the value fall through to a later clause. Half the
+  51 tests are `eq?` or `==` against another value, which a pattern
+  that could name an existing variable would cover without guards. The
+  count misses code that was shaped to avoid wanting one. There are two
+  such places here: `browser/loop`, where what a key means depends on
+  who has the keys, is a `match` for the events that always mean one
+  thing with a `cond` inside its last clause; and the ring example's
+  actor tests whether it is the last in the ring between two patterns.
+- The examples are written with `match` and `recv` where they choose
+  by the shape of a message or an event. None of them wanted a guard:
+  the ring's actor, which looked as if it would, is an `if` inside its
+  ping clause.
+
+**What would follow:**
+
+- `io/sleep` still goes through the Slight loop each way. It could be
+  made of a timer and an address, which might be cheaper; not measured.
+
 ### A sensible order
 
 1. The tests column.
 2. Preemption, as a choice, with multi-segment continuations.
 3. Typed arrays: bytes first.
-4. `proc/recv` with a timeout, and process-owned handles.
+4. Process-owned handles.
 5. Networking.
 
 ## Other things left open
@@ -303,6 +405,24 @@ None of these is the next task, but each came up and was set aside:
   managers as a tiling workspace).
 - Small strings stored inside their cell; a one-character string costs 14
   bytes.
+- From a64-slight, looked at and not taken up:
+  - A virtual clock: when nothing can run, jump to the next timer and do
+    not wait. Timer tests wait real milliseconds now. Timers are in the
+    host, so this is small.
+  - Its benchmark programs (`thread-ring`, `fan-in`, `spawn`,
+    `idle-memory`, `tak`, `nqueens`, `deriv`, `binary-trees`). There is
+    only `ring` and `fib` here to measure against.
+  - How its devices are read: the owner of a file or a socket asks for
+    the next piece, in a mode it sets (lines, a count of bytes, chunks,
+    JSON values). That is the "pull first" suggested under Networking,
+    arrived at by experience.
+  - The security review in its `docs/`, as a list of what a server
+    written here would have to get right: time limits, descriptor limits,
+    line breaks injected into HTTP headers, parsing that is quadratic in
+    a slow header.
+  - Its array builtins, as a ready list of names for typed arrays.
+- `io/sleep` still makes a trip through the Slight loop each way. Made
+  of a timer and an address it might be cheaper; not measured.
 
 The owner has used the browser at each stage, and was about to try the
 editor as the last session ended. Ask how editing felt before building

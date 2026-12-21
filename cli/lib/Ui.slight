@@ -9,7 +9,7 @@
 ;; and positions measured from its corner. Views do not nest: afterwards
 ;; the whole screen is open again.
 (defun ui/within (rect thunk)
-    (tty/view (car rect) (cadr rect) (caddr rect) (car (cdr (cddr rect))))
+    (match rect ((col row width height) (tty/view col row width height)))
     (let result (thunk))
     (tty/view)
     result)
@@ -36,38 +36,35 @@
 ;; inserted at the cursor; backspace, delete, left, right, home and end do
 ;; what they say. Any other event leaves it as it was.
 (defun ui/line-key (line event)
-    (let text (car line))
-    (let at   (cadr line))
-    (let key  (cadr event))
-    (cond
-        ((ne? (car event) :key) line)
-        ;; a modified character is a command for someone else, not text
-        ((and (str? key) (nil? (cddr event)))
-            (list (str/splice-at text at key) (inc at)))
-        ((eq? key :backspace)
-            (if (== at 0) line (list (str/splice-at text at ()) (dec at))))
-        ((eq? key :delete)
-            (if (== at (str/len text)) line (list (str/splice-at text (inc at) ()) at)))
-        ((eq? key :left)  (list text (max 0 (dec at))))
-        ((eq? key :right) (list text (min (str/len text) (inc at))))
-        ((eq? key :home)  (list text 0))
-        ((eq? key :end)   (list text (str/len text)))
-        (#true line)))
+    (match line ((text at)
+        (match event
+            ((:key :backspace ..._)
+                (if (== at 0) line (list (str/splice-at text at ()) (dec at))))
+            ((:key :delete ..._)
+                (if (== at (str/len text)) line (list (str/splice-at text (inc at) ()) at)))
+            ((:key :left ..._)   (list text (max 0 (dec at))))
+            ((:key :right ..._)  (list text (min (str/len text) (inc at))))
+            ((:key :home ..._)   (list text 0))
+            ((:key :end ..._)    (list text (str/len text)))
+            ;; a character with nothing held down. A modified one is a
+            ;; command for someone else, not text.
+            ((:key key)
+                (if (str? key) (list (str/splice-at text at key) (inc at)) line))
+            (_ line)))))
 
 ;; (ui/line-draw line rect prompt focused) draws the prompt and the text on
 ;; the first row of a rectangle. A long line slides to keep the cursor in
 ;; view. With focused true, the screen's cursor is put where typing goes.
 (defun ui/line-draw (line rect prompt focused)
-    (let text  (car line))
-    (let at    (cadr line))
-    (let room  (max 1 (- (caddr rect) (str/len prompt))))
-    (let shift (max 0 (inc (- at room))))
-    (ui/within rect (lambda ()
-        (tty/clear)
-        (tty/put 0 0 prompt (if focused '(bold (fg cyan)) '(dim)))
-        (tty/put (str/len prompt) 0 (str/sub text shift (+ shift room)))
-        (when focused
-            (tty/cursor (+ (str/len prompt) (- at shift)) 0)))))
+    (match (list line rect) (((text at) (_ _ width _))
+        (let room  (max 1 (- width (str/len prompt))))
+        (let shift (max 0 (inc (- at room))))
+        (ui/within rect (lambda ()
+            (tty/clear)
+            (tty/put 0 0 prompt (if focused '(bold (fg cyan)) '(dim)))
+            (tty/put (str/len prompt) 0 (str/sub text shift (+ shift room)))
+            (when focused
+                (tty/cursor (+ (str/len prompt) (- at shift)) 0)))))))
 
 ;; -----------------------------------------------------------------------------
 ;; A log: lines of text, newest first, of which the last few are shown.
@@ -86,7 +83,8 @@
 ;; (ui/log-draw log rect title focused) draws the newest lines that fit in
 ;; a bordered rectangle, the last at the bottom.
 (defun ui/log-draw (log rect title focused)
-    (let rows (max 0 (- (car (cdr (cddr rect))) 2)))
-    (let shown (reverse (take (min rows (length log)) log)))
-    (tty/widget (car rect) (cadr rect) (caddr rect) (car (cdr (cddr rect)))
-        (list :paragraph (list :text shown) (ui/frame title focused))))
+    (match rect ((col row width height)
+        (let rows  (max 0 (- height 2)))
+        (let shown (reverse (take (min rows (length log)) log)))
+        (tty/widget col row width height
+            (list :paragraph (list :text shown) (ui/frame title focused))))))

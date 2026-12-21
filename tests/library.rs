@@ -116,6 +116,129 @@ fn finished_processes_leave_nothing_behind() {
 }
 
 #[test]
+fn addresses_nobody_holds_are_closed() {
+    // 20,000 asks, each with an address of its own. The collector closes an
+    // address once nothing refers to it, and its slot is given out again:
+    // an address made afterwards must be in a low slot, and the heap small.
+    let mut vm = Vm::with_prelude();
+    let v = vm
+        .eval_str(
+            "(defun server (n) (let m (proc/recv)) (proc/reply (car m) n) (server (inc n)))
+             (defun churn (s n) (when (> n 0) (proc/ask s ()) (churn s (dec n))))
+             (proc/run (lambda ()
+                 (let s (proc/detach (fork (server 0))))
+                 (churn s 20000)
+                 (list (proc/ask s ()) (str/repr (proc/address)))))",
+        )
+        .unwrap();
+    let shown = vm.show(v);
+    let slot: u32 = shown
+        .strip_prefix("(20000 \"#<address ")
+        .and_then(|rest| rest.strip_suffix(">\")"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected result {shown}"));
+    assert!(slot < 4096, "address slots are not reused: {slot}");
+    assert!(vm.heap.capacity() < 8192, "heap grew to {} cells", vm.heap.capacity());
+}
+
+#[test]
+fn monitors_with_nobody_to_tell_are_forgotten() {
+    // 20,000 monitors on one long-lived process, each telling an address
+    // that is dropped at once and never stopped by hand. A monitor does not
+    // keep its address alive, and goes when the address does.
+    fn monitors(vm: &mut Vm, _: &[slight::Word]) -> slight::machine::Step<slight::Word> {
+        Ok(vm.number(vm.monitors() as f64))
+    }
+    let mut vm = Vm::with_prelude();
+    vm.add_builtin("test/monitors", Some(0), monitors, "(test/monitors)", "How many monitors there are.");
+    let v = vm
+        .eval_str(
+            "(defun churn (s n) (when (> n 0) (proc/monitor s (proc/address)) (churn s (dec n))))
+             (proc/run (lambda ()
+                 (let s (proc/detach (fork (proc/recv))))
+                 (churn s 20000)
+                 (list (< (test/monitors) 4096) (str/repr (proc/address)))))",
+        )
+        .unwrap();
+    let shown = vm.show(v);
+    let slot: u32 = shown
+        .strip_prefix("(#t \"#<address ")
+        .and_then(|rest| rest.strip_suffix(">\")"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected result {shown}"));
+    assert!(slot < 4096, "address slots are not reused: {slot}");
+}
+
+#[test]
+fn joining_several_leaves_nothing_behind() {
+    // 5,000 rounds of four children joined together. Their results must be
+    // taken, as proc/join takes one, or the parent would hold them all.
+    // Those not waited for are killed, which for a parent keeps nothing,
+    // and detached, since one that had already finished cannot be killed
+    // and its result would be held.
+    for join in ["(proc/join-all kids)", "(proc/join-any kids)", "(proc/join-race kids)"] {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(defun churn (n)
+                     (when (> n 0)
+                         (let kids (list (fork (list n n n n)) (fork n) (fork (proc/yield) n) (fork n)))
+                         {join}
+                         (map proc/kill kids)
+                         (map proc/detach kids)
+                         (churn (dec n))))
+                 (proc/run (lambda () (churn 5000) :done))"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), "done");
+        assert!(vm.heap.capacity() < 8192, "{join}: heap grew to {} cells", vm.heap.capacity());
+    }
+}
+
+#[test]
+fn a_recv_loop_runs_in_constant_space() {
+    // 20,000 messages through a process that loops in (recv ...), every
+    // other one fitting nothing and dropped. The loop that takes the next
+    // message after a drop, and the tail call in each clause, must not grow.
+    let capture = Capture::default();
+    let mut vm = Vm::with_prelude();
+    vm.out = Box::new(capture.clone());
+    let v = vm
+        .eval_str(
+            "(defun tally (n) (recv ((:add amount) (tally (+ n amount))) (:stop n)))
+             (defun feed (t n) (when (> n 0) (proc/send t '(add 1)) (proc/send t :noise) (feed t (dec n))))
+             (proc/run (lambda ()
+                 (let t (fork (tally 0)))
+                 (feed t 10000)
+                 (proc/send t :stop)
+                 (proc/join t)))",
+        )
+        .unwrap();
+    assert_eq!(vm.show(v), "10000");
+    assert!(vm.heap.capacity() < 8192, "heap grew to {} cells", vm.heap.capacity());
+    let output = String::from_utf8(capture.0.borrow().clone()).unwrap();
+    assert_eq!(output.lines().filter(|line| line.contains("dropped a message nothing fits: noise")).count(), 10000);
+}
+
+#[test]
+fn children_nobody_joins_leave_nothing_behind() {
+    // 20,000 children, none joined. A fork whose pid is thrown away is
+    // detached, and so is one given to proc/detach; neither result may be
+    // kept by the parent, which lives throughout.
+    for spawn in ["(fork (list n n n n)) (proc/yield)", "(let p (proc/detach (fork (list n n n n)))) (proc/yield)"] {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(defun churn (n) (when (> n 0) {spawn} (churn (dec n))))
+                 (proc/run (lambda () (churn 20000) :done))"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), "done");
+        assert!(vm.heap.capacity() < 8192, "{spawn}: heap grew to {} cells", vm.heap.capacity());
+    }
+}
+
+#[test]
 fn prelude() {
     check("prelude", false);
 }
@@ -154,4 +277,19 @@ fn strings_survive_compaction() {
         )
         .unwrap();
     assert_eq!(vm.show(v), "\"keep-1 keep-2 keep-3 keep-4 keep-5 keep-6\"");
+}
+
+#[test]
+fn children_killed_by_their_parent_leave_nothing_behind() {
+    // 20,000 children, each killed by its parent while it waits. The
+    // parent keeps no (error killed pid) for any of them.
+    let mut vm = Vm::with_prelude();
+    let v = vm
+        .eval_str(
+            "(defun churn (n) (when (> n 0) (let p (fork (proc/recv))) (proc/yield) (proc/kill p) (churn (dec n))))
+             (proc/run (lambda () (churn 20000) :done))",
+        )
+        .unwrap();
+    assert_eq!(vm.show(v), "done");
+    assert!(vm.heap.capacity() < 8192, "heap grew to {} cells", vm.heap.capacity());
 }

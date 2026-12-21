@@ -22,9 +22,7 @@
 (defun clock    (ui) (io/sleep 100) (proc/send ui (list :tick)) (clock ui))
 
 (defun draw (selected tab ticks size)
-    (let cols   (car size))
-    (let rows   (cadr size))
-    (let planet (nth selected planets))
+    (match (list size (nth selected planets)) (((cols rows) (name distance _ about))
     (tty/clear)
     (tty/widget 0 0 cols 1
         (list :tabs (list :titles (list "Planets" "Table")) (list :selected tab)))
@@ -37,15 +35,16 @@
                     (list :selected selected)
                     (list :highlight-symbol "> ")
                     (list :block '(title "Planets") '(border-type rounded))))
-            (let inside
-                (tty/widget 20 1 (- cols 20) (- rows 4)
-                    (list :paragraph
-                        (list :text (cadddr planet))
-                        (list :wrap #true)
-                        (list :block (list :title (car planet)) '(padding 1)))))
-            ;; drawn by hand, inside the paragraph's border, in the same frame
-            (tty/put (car inside) (+ (cadr inside) (- (cadddr inside) 1))
-                (concat (cadr planet) " million km from the sun") '(dim)))
+            ;; tty/widget gives the rectangle inside the border, which is
+            ;; where this line is drawn by hand, in the same frame
+            (match (tty/widget 20 1 (- cols 20) (- rows 4)
+                       (list :paragraph
+                           (list :text about)
+                           (list :wrap #true)
+                           (list :block (list :title name) '(padding 1))))
+                ((col row _ height)
+                    (tty/put col (+ row (- height 1))
+                        (concat distance " million km from the sun") '(dim)))))
         (tty/widget 0 1 cols (- rows 4)
             (list :table
                 '(header ("Planet" "Distance" "Moons"))
@@ -60,22 +59,19 @@
             (list :label (concat (% ticks 100) "%"))
             '(gauge-style ((fg cyan)))
             '(block (title "a timer in another process"))))
-    (tty/flush))
-
-(defun cadddr (xs) (car (cdr (cddr xs))))
+    (tty/flush))))
 
 (defun ui (selected tab ticks size)
     (draw selected tab ticks size)
-    (let event (proc/recv))
     (let last  (dec (length planets)))
-    (cond
-        ((eq? event '(tick))        (ui selected tab (inc ticks) size))
-        ((eq? event '(key "q"))     :bye)
-        ((eq? event '(key up))      (ui (max 0 (dec selected)) tab ticks size))
-        ((eq? event '(key down))    (ui (min last (inc selected)) tab ticks size))
-        ((eq? event '(key tab))     (ui selected (- 1 tab) ticks size))
-        ((eq? (car event) :resize)  (ui selected tab ticks (cdr event)))
-        (#true                      (ui selected tab ticks size))))
+    (recv
+        ((:tick)             (ui selected tab (inc ticks) size))
+        ((:key "q")          :bye)
+        ((:key :up)          (ui (max 0 (dec selected)) tab ticks size))
+        ((:key :down)        (ui (min last (inc selected)) tab ticks size))
+        ((:key :tab)         (ui selected (- 1 tab) ticks size))
+        ((:resize ...size)   (ui selected tab ticks size))
+        (_                   (ui selected tab ticks size))))
 
 (proc/run (lambda ()
     (tty/with (lambda ()

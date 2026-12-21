@@ -349,6 +349,108 @@ stack size.
 (or #false () 7)                     ; => 7
 ```
 
+### Matching
+
+`match` chooses a clause by the shape of a value, and names the parts.
+
+```lisp
+(defun area (shape)
+    (match shape
+        ((:circle r)        (* 3 (* r r)))
+        ((:rect w h)        (* w h))
+        ((:square side)     (* side side))
+        (_                  0)))
+(area '(rect 3 4))                   ; => 12
+(area '(circle 2))                   ; => 12
+(area "nonsense")                    ; => 0
+```
+
+The clauses are tried in order, and the first whose pattern fits is taken.
+A pattern is one of:
+
+| Pattern | Fits |
+|---|---|
+| `_` | anything, and binds nothing |
+| `name` | anything, and binds it to `name` |
+| `5`, `"text"`, `#true`, `()` | that value |
+| `:tag`, `'name`, `'(1 2)` | that quoted data, compared whole with `eq?` |
+| `^name` | whatever the variable `name` holds, compared with `eq?` |
+| `(p1 p2 ...)` | a list of exactly that many items, each fitting its pattern |
+| `(p1 p2 ...rest)` | a list of at least that many; `rest` is bound to what is left |
+
+```lisp
+(defun sum (numbers)
+    (match numbers
+        (()              0)
+        ((n ...others)   (+ n (sum others)))))
+(sum '(1 2 3 4))                     ; => 10
+
+(match '(move (3 4) fast)
+    ((:move (x y) _)  (list x y)))   ; => (3 4)
+
+(match '(1 2 3)
+    ((a b)       :two)
+    ((a b c)     :three))            ; => three
+```
+
+- Patterns nest to any depth.
+- A name is bound for its own clause's body and nowhere else. It can be
+  bound once in a pattern; to ask that two parts be equal, bind both and
+  compare them in the body.
+- A bare name always binds. To compare with the value of a variable,
+  write `^name`:
+
+  ```lisp
+  (defun price (item table)
+      (match table
+          (()                      :unknown)
+          (((^item cost) ..._)     cost)
+          ((_ ...rest)             (price item rest))))
+  (price :tea '((coffee 3) (tea 2)))    ; => 2
+  (price :milk '((coffee 3) (tea 2)))   ; => unknown
+  ```
+
+  `^name` means what `name` would mean as an expression at that place: a
+  local variable or a global, from outside the match. A pattern cannot
+  both bind a name and ask for it, and a variable that does not exist is
+  the error `(error unbound name)` when the clause is tried.
+- If no clause fits, the error `(error no-match value)` is raised. End
+  with a `_` clause to make that impossible.
+- There are no guards. Match the shape, and test the rest in the body.
+  `^name` covers the commonest test, equality with something already
+  known.
+- A clause's body is in tail position, so a function that loops through
+  `match` runs in constant space.
+- It costs less than the same thing written by hand. A clause is tried
+  in one machine step, whatever its pattern: a match on `(:add amount)`
+  is 3 steps where `case` on the `car` with `cadr` for the amount is 22,
+  and a loop over a list is 17 steps an item where one written with
+  `car` and `cdr` is 30.
+
+A process's loop reads well as a match on its next message:
+
+```lisp
+(defun counter (n)
+    (match (proc/recv)
+        ((:add amount)  (counter (+ n amount)))
+        ((:get to)      (proc/reply to n) (counter n))
+        (:stop          n)))
+
+(proc/run (lambda ()
+    (let c (fork (counter 0)))
+    (proc/send c '(add 5))
+    (proc/send c '(add 10))
+    (let seen (proc/ask c '(get)))
+    (proc/send c :stop)
+    (list seen (proc/join c))))
+; => (15 15)
+```
+
+A message that fits no clause ends such a process with `no-match`. A
+final `(_ (counter n))` clause ignores what it does not understand.
+`recv`, under Processes, is a match on the next message that does that
+for you.
+
 ## Lists
 
 ```lisp
@@ -551,9 +653,23 @@ share nothing and communicate by sending each other messages.
 | `(proc/self)`, `(proc/parent)` | this process's pid, and its parent's |
 | `(proc/send pid msg)` | put a message in a mailbox; never waits; gives `msg` |
 | `(proc/recv)` | take the next message, waiting if there is none |
+| `(recv (pattern body ...) ...)` | take the next message and match it; one that fits nothing is dropped |
 | `(proc/yield)` | let the other runnable processes go first |
 | `(proc/join pid)` | wait for a process to finish; gives its value |
-| `(proc/kill pid)` | end a process; a process may kill itself |
+| `(proc/join-race pids)` | wait for the first of several to end; gives `(pid result)` |
+| `(proc/join-any pids)` | the value of the first of several to finish without failing |
+| `(proc/join-all pids)` | the values of all of them, once all have finished |
+| `(proc/kill pid)` | end a process; a process may kill itself, and a parent that kills its child keeps no result for it |
+| `(proc/detach pid)` | say that nobody will join a child; gives its pid |
+| `(proc/address)` | a new inbox that only the caller reads |
+| `(proc/read address)` | take the next message sent to an address, waiting if there is none |
+| `(proc/after ms to msg)` | send `msg` to a pid or an address after `ms` milliseconds; gives a timer |
+| `(proc/cancel timer)` | take a timer back; `#true` if it had not fired |
+| `(proc/monitor pid [to])` | have `(exit pid result)` sent when a process ends; gives a monitor |
+| `(proc/demonitor monitor)` | stop a monitor; `#true` if it had not told yet |
+| `(proc/ask pid msg)` | send `msg` with an address to answer at, and wait for the answer |
+| `(proc/ask-within ms pid msg)` | the same, giving up after `ms` milliseconds |
+| `(proc/reply to value)` | answer an ask |
 
 Process calls only work inside `proc/run`. Top-level code is not a process.
 
@@ -612,6 +728,13 @@ How processes behave:
   joiners. If there are none yet, its parent holds it until the parent
   joins or itself finishes. Only a parent can join a process after it has
   ended, and only once.
+- **Unless nobody can ask for it.** A parent that starts many children and
+  never joins them would hold every result for as long as it lives. So a
+  `fork` whose value is thrown away, because it is a form of a body other
+  than the last, starts a detached child: its result is dropped when it
+  ends. `(proc/detach pid)` does the same for a child whose pid is kept,
+  to send to or to kill. A detached child can still be joined while it
+  runs; afterwards joining it raises `(error no-process pid)`.
 - **`proc/run` ends when nothing can run.** Processes still waiting in `proc/recv`
   are discarded if process 1 has finished. If process 1 is itself stuck,
   `proc/run` raises `(error deadlock pids)`.
@@ -622,6 +745,262 @@ How processes behave:
     (try (lambda () (proc/join child)) (lambda (e) (list :child-failed (cadr e))))))
 ; => (child-failed not-a-pair)
 ```
+
+```lisp
+(proc/run (lambda ()
+    (let me (proc/self))
+    (fork (proc/send me :working) :unwanted)     ; detached: nothing is kept
+    (let kept (fork :wanted))
+    (let dropped (proc/detach (fork :unwanted)))
+    (list (proc/recv)
+          (proc/join kept)
+          (try (lambda () (proc/join dropped)) cadr))))
+; => (working wanted no-process)
+```
+
+### Receiving by pattern
+
+`(recv (pattern body ...) ...)` takes the next message and matches it, as
+`(match (proc/recv) ...)` would, with one difference: a message that fits
+no pattern is dropped, and the next one is taken. So a process written
+with `recv` is not ended by a message it does not understand.
+
+```lisp
+(defun counter (n)
+    (recv
+        ((:add amount)  (counter (+ n amount)))
+        ((:get to)      (proc/reply to n) (counter n))
+        (:stop          n)))
+
+(proc/run (lambda ()
+    (let c (fork (counter 0)))
+    (proc/send c '(add 5))
+    (proc/send c '(add 10))
+    (let seen (proc/ask c '(get)))
+    (proc/send c :stop)
+    (list seen (proc/join c))))
+; => (15 15)
+```
+
+- A dropped message is passed to `(proc/dead-letter message)` first,
+  which prints `process 2 dropped a message nothing fits: ...`. Define
+  `proc/dead-letter` again to do something else with them.
+- When the last pattern fits anything, as `_` or a bare name does,
+  nothing can be dropped, and `recv` is exactly a `match` on
+  `(proc/recv)`.
+- `recv` gives the value of the clause it took, can be written anywhere
+  an expression can, and its clause bodies are in tail position.
+- It reads the process's own mailbox. For an address, write
+  `(match (proc/read address) ...)`.
+
+### Asking, and addresses
+
+`proc/recv` takes the oldest message, whatever it is. A process that sends
+a request and then calls `proc/recv` for the answer may be handed something
+else that arrived first. An **address** is the way round that: a second
+inbox, which only the process that made it reads.
+
+```lisp
+(proc/run (lambda ()
+    (let me (proc/self))
+    (let a  (proc/address))
+    (proc/send me :to-my-pid)
+    (proc/send a  :to-my-address)
+    (list (proc/read a) (proc/recv) (type-of a))))
+; => (to-my-address to-my-pid address)
+```
+
+- `proc/send` takes an address wherever it takes a pid, so an address can
+  go in a message for another process to answer at.
+- `proc/read` takes only what was sent to that address, in order, and
+  `proc/recv` never takes it.
+- Only the process that made an address can read it. `proc/read` of
+  anything else is `(error not-an-address value)`, and ends the caller.
+- What is sent to an address whose process has ended is dropped.
+- There is nothing to close. When no value refers to an address any more
+  it is gone, with whatever was still waiting there.
+
+`proc/ask` is the usual way to use one. It adds a new address to the end
+of a message, sends it, and reads the answer there; the other process
+answers with `proc/reply`.
+
+```lisp
+(defun counter (n)
+    (let msg (proc/recv))
+    (case (car msg)
+        (:add (counter (+ n (cadr msg))))
+        (:get (proc/reply (cadr msg) n) (counter n))))
+
+(proc/run (lambda ()
+    (let c (proc/detach (fork (counter 0))))
+    (proc/send c (list :add 5))
+    (proc/send (proc/self) :something-else)
+    (list (proc/ask c (list :get)) (proc/recv))))
+; => (5 something-else)
+```
+
+If the process ends before it answers, or had ended already, `proc/ask`
+raises `(error ended pid)`. If it lives and never answers, `proc/ask`
+waits for ever; `(proc/ask-within ms pid msg)` raises `(error timeout pid)`
+instead once `ms` milliseconds have passed.
+
+```lisp
+(defun deaf () (proc/recv) (deaf))
+
+(proc/run (lambda ()
+    (let d (proc/detach (fork (deaf))))
+    (try (lambda () (proc/ask-within 5 d (list :hello))) (lambda (e) e))))
+; => (error timeout 2)
+```
+
+### Monitors
+
+`(proc/monitor pid)` asks to be told when a process ends. The caller does
+not wait. When the process ends, `(exit pid result)` arrives in the
+caller's mailbox, where `result` is `(ok value)` if it finished and
+`(error payload)` if it failed or was killed.
+
+```lisp
+(proc/run (lambda ()
+    (let worker (proc/detach (fork (proc/recv) :finished)))
+    (proc/monitor worker)
+    (proc/send worker :go)
+    (proc/recv)))
+; => (exit 2 (ok finished))
+```
+
+`(proc/monitor pid to)` sends the notice to another pid, or to an address,
+which is how `proc/ask` hears that the process it asked has gone:
+
+```lisp
+(proc/run (lambda ()
+    (let worker (fork (proc/recv) (car 5)))
+    (let a (proc/address))
+    (proc/monitor worker a)
+    (proc/send worker :go)
+    (let told (proc/read a))
+    (list told (try (lambda () (proc/join worker)) cadr))))
+; => ((exit 2 (error (error not-a-pair 5))) not-a-pair)
+```
+
+How a monitor differs from `proc/join`:
+
+- It does not wait, and it raises nothing: a failure arrives as data.
+- It takes nothing. The result stays where it was for whoever joins, as
+  the example shows, and a child that is only ever monitored should be
+  detached.
+- Any process can monitor any other, as often as it likes. Each monitor
+  tells once.
+- A process that fails still prints its error and stack trace if nobody
+  is joining it, monitored or not. A monitor is told; it has not caught
+  anything.
+
+`proc/monitor` gives a monitor, a number, and `(proc/demonitor monitor)`
+stops it, giving `#false` if it had told already. Monitoring a process
+that has ended sends `(exit pid (error (error no-process pid)))` at once,
+whatever its result was, and gives `0`. A monitor whose own process has
+ended, or whose address is gone, is forgotten.
+
+### Joining several
+
+`proc/join` waits for one process. Three functions wait for several at
+once, each taking a list of pids. They are JavaScript's `Promise.race`,
+`Promise.any` and `Promise.all`.
+
+```lisp
+(proc/run (lambda ()
+    (let slow (fork (proc/recv) :slow))
+    (let fast (fork :fast))
+    (let won  (proc/join-race (list slow fast)))
+    (proc/send slow :go)
+    (list won (proc/join slow))))
+; => ((3 (ok fast)) slow)
+```
+
+- `(proc/join-race pids)` waits for the first to end, and gives
+  `(pid result)`: which it was, and `(ok value)` or `(error payload)`.
+  It raises nothing for a process that failed, since the caller needs to
+  know which one it was. If some have ended already, it is the first of
+  those in the list.
+- `(proc/join-any pids)` gives the value of the first to finish without
+  failing. If every one fails, it raises `(error all-failed payloads)`,
+  the payloads in the order of `pids`.
+- `(proc/join-all pids)` gives the values in the order of `pids` once all
+  have finished. If one fails, its error is raised at once, as
+  `proc/join` would raise it, without waiting for the rest.
+  `(map proc/join pids)` is the one that waits for every process.
+
+```lisp
+(proc/run (lambda ()
+    (let stuck (proc/detach (fork (proc/recv))))
+    (list (proc/join-all (list (fork (proc/yield) 1) (fork 2)))
+          (proc/join-any (list (fork (car 5)) stuck (fork :good)))
+          (try (lambda () (proc/join-all (list stuck (fork (car 7))))) (lambda (e) e)))))
+; => ((1 2) good (error not-a-pair 7))
+```
+
+What they share:
+
+- **They join.** The result of each process they report is taken, as
+  `proc/join` takes it, so joining it again raises `no-process`. And a
+  process that fails while one of them waits for it does not print its
+  error, since the error is going to the caller.
+- **The rest are left running**, and are still the caller's: join, kill
+  or detach them. A child that is left to finish, and never joined or
+  detached, has its result held by its parent. Killing one that has
+  already finished does nothing, so it does not let that result go;
+  detaching does.
+- **Any process can be waited for**, not only a child, as long as it is
+  still running when the wait begins.
+- An empty list is an error for `join-race`, which would wait for ever,
+  gives `()` from `join-all`, and raises from `join-any`. A list with the
+  caller in it raises `(error join-self pid)`.
+
+A time limit on any process is a race against a timer:
+
+```lisp
+(defun within (ms pid)
+    (let timer (fork (io/sleep ms)))
+    (let won   (proc/join-race (list pid timer)))
+    (let lost  (if (== (car won) pid) timer pid))
+    (proc/kill lost)
+    (proc/detach lost)        ; in case it had just finished, and could not be killed
+    (if (== (car won) pid) (cadr won) :timed-out))
+
+(proc/run (lambda ()
+    (list (within 500 (fork :quick))
+          (within 5 (fork (proc/recv))))))
+; => ((ok quick) timed-out)
+```
+
+### Timers
+
+`(proc/after ms to msg)` sends `msg` to a pid or an address once `ms`
+milliseconds have passed. The caller does not wait: the message arrives
+later like any other. It gives a timer, a number, and `(proc/cancel timer)`
+takes the timer back.
+
+```lisp
+(proc/run (lambda ()
+    (let me (proc/self))
+    (proc/after 2 me :second)
+    (proc/after 1 me :first)
+    (let never (proc/after 60000 me :never))
+    (list (proc/recv) (proc/recv) (proc/cancel never) (proc/cancel never))))
+; => (first second #t #f)
+```
+
+- `proc/cancel` gives `#false` for a timer that has fired. Its message has
+  been sent by then, and may still be waiting to be read.
+- A pending timer keeps the program running, as a sleeping process does.
+  One whose process has ended is dropped, and does not.
+- A timer set for a process that had already ended is never set, and the
+  timer given is `0`.
+- A timer outlives the process that set it. It belongs to the process it
+  will send to.
+- To time out a wait on the main mailbox, send yourself a message with
+  `proc/after` and handle it in the loop like the rest. There is no
+  `proc/recv` with a time limit.
 
 ## Input and output
 
@@ -1036,6 +1415,21 @@ took. `--profile` shows which functions the machine's steps were spent in.
   unhandled effect.
 - **`0` and `""` are true.** Only `#false` and `()` are false.
 - **`filter` removes** what matches; `grep` keeps it.
+- **`map` works from the end of the list.** Its function is called on the
+  last item first. The result is in order; anything the function prints
+  is not.
+- **A bare name in a pattern always binds.** `(match x (limit ...))` fits
+  anything and calls it `limit`. To compare with a variable write
+  `^limit`.
+- **`match` raises when nothing fits; `recv` drops the message and takes
+  the next.**
+- **A list function given something that is not a list** raises
+  `(error no-match value)`.
+- **A child nobody joins is held.** Its result stays with its parent
+  until the parent ends, unless the `fork` was written where its value is
+  thrown away, or the child was detached.
+- **`proc/recv` takes whatever comes next.** After a request, read the
+  reply at an address: `proc/ask` does.
 - **A quoted list is not evaluated inside.** `'(1 (+ 1 1))` contains the
   list `(+ 1 1)`, not `2`. Use `list` when parts must be computed.
 - **A `:name` inside a quoted list is still `(quote name)`.** Write plain

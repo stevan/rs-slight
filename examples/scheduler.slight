@@ -8,19 +8,18 @@
 (defun wake (k) (lambda () (resume k '())))
 
 (defun sched (queue log)
-  (if (nil? queue) (reverse log)
-      (dispatch ((car queue)) (cdr queue) log)))
+  (match queue
+    (()               (reverse log))
+    ((next ...rest)   (dispatch (next) rest log))))
 
+;; What a process did: finished, or performed an effect and stopped at k.
 (defun dispatch (event queue log)
-  (if (eq? (car event) 'done) (sched queue log)
-      (on-effect (car event) (car (cdr event)) queue log)))
-
-(defun on-effect (eff k queue log)
-  (case (car eff)
-    (:yield (sched (append queue (list (wake k))) log))
-    (:emit  (sched (cons (wake k) queue) (cons (cadr eff) log)))
-    (:fork  (sched (append queue (list (wake k) (spawn (cadr eff)))) log))
-    (#true  (perform eff))))
+  (match event
+    ((:done)             (sched queue log))
+    (((:yield) k)        (sched (append queue (list (wake k))) log))
+    (((:emit what) k)    (sched (cons (wake k) queue) (cons what log)))
+    (((:fork thunk) k)   (sched (append queue (list (wake k) (spawn thunk))) log))
+    ((effect _)          (perform effect))))
 
 (defun worker (name i n)
   (if (< n i) '()
