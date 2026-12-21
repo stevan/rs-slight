@@ -51,15 +51,14 @@ library. Anything after `--` is given to the program as the list `@ARGV`.
 
 | Form | Meaning |
 |---|---|
-| `(quote x)`, `'x`, `:name` | data; `:name` is a quoted symbol |
+| `(quote x)`, `'x`, `:name` | data; `:name` is a quoted symbol, and inside a quoted list just the symbol: `'(:fg :red)` is `(fg red)` |
 | `(if test then [else])` | only `#false` and `()` are false |
 | `(lambda (params) body ...)` | a closure |
 | `(lambda name (params) body ...)` | a closure that can call itself as `name` |
 | `(lambda (a b ...rest) body ...)` | extra arguments arrive as a list |
 | `(do e1 e2 ...)` | sequence |
-| `(let x value)` | binds `x` for the rest of the enclosing sequence |
-| `(define name value)` | a global; top level only |
-| `(defun name (params) body ...)` | at top level, a global function; inside a body, a local one that can call itself |
+| `(let x value)`, `(define x value)` | the same word: at top level, a global; inside a body, binds `x` for the rest of the enclosing sequence |
+| `(defun name (params) body ...)` | at top level, a global function; inside a body, a local one that can call itself, and those defined one after another can call each other |
 | `(when test body ...)` | sugar for `if` with no else |
 | `(cond (test body ...) ...)` | first true test wins |
 | `(case topic (value body ...) ... (#true default ...))` | compares with `eq?` |
@@ -93,7 +92,7 @@ the slash, and the Prelude gives the most used ones a short name too:
 | `math/` | arithmetic and numeric functions; `math/PI` |
 | `cmp/` | `== != < <= > >=`, `eq?`, `ne?`, `not` |
 | `type/` | `type/of` and the predicates `nil? cons? str? num?` ... |
-| `list/` | pairs, and `map grep filter foldl foldr length reverse append take skip nth find range` ... |
+| `list/` | pairs, and `map filter remove grep foldl foldr length reverse append take skip nth find range` ... |
 | `str/` | `len sub split join concat repeat index-of starts-with pad-start uc lc repr to-sym` ... |
 | `dict/` | immutable maps: `get put del has? keys` |
 | `io/` | `print pprint now localtime`, and `sleep slurp spew read-line` inside a process |
@@ -494,7 +493,9 @@ environment.
 **Machine.** Two states, `Eval(expr, env)` and `Return(value)`, and five
 frame kinds (if, sequence, let, define, call), plus a marker left where a
 builtin fails. A clause of a `match` is one operation that sets a pattern
-against a value, binds its names and goes on, with no frame. Frames are chains of cells on the heap, so recursion depth is
+against a value, binds its names and goes on, with no frame. A local
+function naming one defined beside it is one operation too: it makes that
+function's closure over the environment they share. Frames are chains of cells on the heap, so recursion depth is
 limited by memory, not by the Rust stack. Every call pops its frame before
 the body runs, so tail calls take no space.
 

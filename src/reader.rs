@@ -11,11 +11,13 @@ pub struct Reader<'a> {
     // line number of `counted`, kept so each lookup only scans forward
     counted: usize,
     line: u32,
+    /// How many ' the form being read is inside.
+    quoted: u32,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(src: &'a str) -> Reader<'a> {
-        Reader { src: src.as_bytes(), pos: 0, counted: 0, line: 1 }
+        Reader { src: src.as_bytes(), pos: 0, counted: 0, line: 1, quoted: 0 }
     }
 
     fn line_here(&mut self) -> u32 {
@@ -99,15 +101,22 @@ impl<'a> Reader<'a> {
             b')' => Err(format!("unexpected ')' at byte {}", self.pos)),
             b'\'' => {
                 self.pos += 1;
-                let quoted = self.form(vm)?;
+                self.quoted += 1;
+                let quoted = self.form(vm);
+                self.quoted -= 1;
                 let quote = Word::sym(vm.special.quote);
-                Ok(self.located(vm, line, &[quote, quoted]))
+                Ok(self.located(vm, line, &[quote, quoted?]))
             }
             b'"' => self.string(vm),
             b':' => {
-                // :name is shorthand for 'name
+                // :name is shorthand for 'name. Inside a ' it is quoted
+                // already, and is the symbol: '(:fg :red) is (fg red),
+                // not a list of two (quote ...) forms.
                 self.pos += 1;
                 let name = self.atom(vm)?;
+                if self.quoted > 0 {
+                    return Ok(name);
+                }
                 let quote = Word::sym(vm.special.quote);
                 Ok(self.located(vm, line, &[quote, name]))
             }

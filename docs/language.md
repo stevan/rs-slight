@@ -71,6 +71,7 @@ name  list?  proc/send  ; symbols: any run of characters without spaces or ( ) '
 (f a b)                 ; a list; evaluated, it is a call
 'x                      ; the same as (quote x)
 :x                      ; also (quote x): a symbol used as a name for itself
+'(:x :y)                ; inside a quote it is just the symbol: the list (x y)
 ; from a semicolon to the end of the line is a comment
 ```
 
@@ -141,37 +142,73 @@ and booleans.
 
 ## Definitions and bindings
 
-`define` and top-level `defun` make globals. A global can be redefined, and
+`let` and `define` are the same word: `(let name value)` gives a value a
+name. `defun` does it for a function. Where the form is written decides
+how long the name lasts.
+
+**At top level** the name is a global. A global can be redefined, and
 functions find each other through the global table, so order of definition
-does not matter.
+does not matter. The form's own value is the name.
 
 ```lisp
 (define greeting "hello")
+(let times 3)
 (defun shout (s) (concat (str/uc s) "!"))
 (shout greeting)        ; => "HELLO!"
+times                   ; => 3
+(let times 4)           ; => times
 ```
 
-`let` binds a name for the rest of the sequence it appears in: the rest of
-a function body, a `do`, or a clause.
+**Inside a body** the name lasts for the rest of the sequence the form is
+in: the rest of a function body, a `do`, or a clause. Nothing outside can
+see it.
 
 ```lisp
 (defun area (w h)
     (let a (* w h))
-    (let label (concat w " by " h))
+    (define label (concat w " by " h))
     (list label a))
 (area 3 4)              ; => ("3 by 4" 12)
 ```
 
-A later `let` of the same name hides the earlier one; it does not change it.
+A later binding of the same name hides the earlier one; it does not change
+it. A function made in between still has the earlier one.
 
 ```lisp
-(do (let x 1)
+(defun both ()
+    (let x 1)
     (let f (lambda () x))
     (let x 2)
-    (list x (f)))       ; => (2 1)
+    (list x (f)))
+(both)                  ; => (2 1)
 ```
 
-`do` runs forms in order and gives the value of the last.
+A name can only be used after the form that binds it. Code that uses one
+before, when no global has that name, is refused when it is loaded:
+
+```lisp
+(try (lambda ()
+        (code/eval '(defun early ()
+                        (let show (lambda () size))
+                        (let size 1)
+                        (show))))
+     caddr)   ; => "size is bound later in this body; code before it cannot see it"
+```
+
+`show` is made before `size` has a value, and nothing is ever added to
+what a function captured, so it could not work. Put the `let` first.
+
+`do` runs forms in order and gives the value of the last. A `do` at top
+level is still top level: a `let` in it makes a global. The body of
+anything else there, a `when` for one, is a body, and a `let` in it ends
+with it.
+
+```lisp
+(do (let width 80) (let height 24))
+(when (> width 40) (let wide #true) wide)        ; => #t
+(list width height)                              ; => (80 24)
+(try (lambda () wide) cadr)                      ; => unbound
+```
 
 ## Names and namespaces
 
@@ -288,6 +325,45 @@ only there. It can call itself, and it sees the names bound before it.
     (defun go (i acc) (if (> i n) acc (go (inc i) (cons i acc))))
     (go 1 ()))
 (count-down 4)                       ; => (4 3 2 1)
+```
+
+Local functions written one after another, with nothing between them, are
+a group: each can use every other, whichever comes first, to call it or to
+hand it to something.
+
+```lisp
+(defun parity (n)
+    (defun even? (n) (if (== n 0) :even (odd? (dec n))))
+    (defun odd? (n) (if (== n 0) :odd (even? (dec n))))
+    (even? n))
+(parity 7)                           ; => odd
+
+(defun squares (xs)
+    (defun all (xs) (map square xs))
+    (defun square (x) (* x x))
+    (all xs))
+(squares (list 1 2 3))               ; => (1 4 9)
+```
+
+Any other form between two local functions ends the group. Those after it
+see those before it, as they see any name bound before them, but not the
+other way round:
+
+```lisp
+(defun report (n)
+    (defun double (x) (* 2 x))
+    (let limit (double n))
+    (defun clip (x) (if (> x limit) limit (double x)))
+    (list (clip 1) (clip n)))
+(report 3)                           ; => (2 6)
+
+(try (lambda ()
+        (code/eval '(defun broken ()
+                        (defun first () (second))
+                        (let between 1)
+                        (defun second () between)
+                        (first))))
+     caddr)   ; => "second is bound later in this body; code before it cannot see it"
 ```
 
 An anonymous function can also be given a name for calling itself:
@@ -467,8 +543,8 @@ The standard library, written in Slight (`lib/Prelude.slight`):
 
 ```lisp
 (map inc (list 1 2 3))                           ; => (2 3 4)
-(grep (lambda (x) (> x 1)) (list 1 2 3))         ; => (2 3)
-(filter (lambda (x) (> x 1)) (list 1 2 3))       ; => (1)
+(filter (lambda (x) (> x 1)) (list 1 2 3))       ; => (2 3)
+(remove (lambda (x) (> x 1)) (list 1 2 3))       ; => (1)
 (foldl 0 + (list 1 2 3))                        ; => 6
 (foldr () cons (list 1 2 3))                    ; => (1 2 3)
 (length (list :a :b))                            ; => 2
@@ -483,7 +559,9 @@ The standard library, written in Slight (`lib/Prelude.slight`):
 (sum (list 1 2 3))                               ; => 6
 ```
 
-Note that `grep` keeps what matches and `filter` drops it. `foldl` calls
+`filter` keeps what its function says yes to and `remove` drops it; `grep`
+is another name for `filter`. `map`, `filter` and `remove` call their
+function on the items in order. `foldl` calls
 `(f acc x)` from the left and runs in constant space; `foldr` calls
 `(f x acc)` from the right.
 
@@ -565,7 +643,15 @@ is an error list.
 
 Kinds the machine raises include `unbound`, `not-callable`, `arity`,
 `not-a-pair`, `not-a-number`, `not-a-string`, `not-comparable`, `syntax`,
-`io` and `dead-continuation`.
+`io` and `dead-continuation`. The list functions raise `not-a-list` for
+something that is not one, and `take` and `skip` raise `list-too-short`
+with how many items were missing. A `match` that nothing fits raises
+`no-match`.
+
+```lisp
+(try (lambda () (map inc 5)) (lambda (e) e))        ; => (error not-a-list 5)
+(try (lambda () (take 3 '(1))) (lambda (e) e))      ; => (error list-too-short 2)
+```
 
 An error that nothing catches ends the program with a stack trace; see
 [When something goes wrong](#when-something-goes-wrong).
@@ -1402,29 +1488,27 @@ took. `--profile` shows which functions the machine's steps were spent in.
   `(+ 1 (+ 2 3))` or `(sum (list 1 2 3))`.
 - **Process, string, dictionary and I/O functions have no short names.**
   It is `proc/send` and `str/len`, never `send` or `len`.
-- **`let` at top level does not last.** It binds for the rest of its own
-  form only. Use `define` for something later forms need.
-- **A closure does not see later bindings.** It captures the names that
-  existed when it was made.
-- **`define` is only for the top level.** Inside a function use `let`, or
-  `defun` for a local function.
-- **Local functions cannot call each other in a circle.** Each sees only
-  what was bound before it. Make them top-level functions if they must.
+- **A name cannot be used before the form that binds it.** A function
+  captures the names that exist when it is made, and nothing is added to
+  them afterwards, so `(let g (lambda () y))` followed by `(let y 1)` can
+  never work. It is refused when the code is loaded: `y is bound later in
+  this body; code before it cannot see it`. If a global called `y` has a
+  value at that moment, the global is what is meant and nothing is
+  refused.
+- **A `let` between two local functions separates them.** Local functions
+  written one after another can call each other. With another form
+  between them, the earlier ones cannot see the later ones.
+- **A `let` in a top-level `do` is a global**, as one at top level is.
+  Under anything else, a `when` or a function, it is local.
 - **`(proc/self)` inside `fork` is the child.**
 - **Process and I/O calls need `proc/run`.** `(io/sleep 100)` at top level is an
   unhandled effect.
 - **`0` and `""` are true.** Only `#false` and `()` are false.
-- **`filter` removes** what matches; `grep` keeps it.
-- **`map` works from the end of the list.** Its function is called on the
-  last item first. The result is in order; anything the function prints
-  is not.
 - **A bare name in a pattern always binds.** `(match x (limit ...))` fits
   anything and calls it `limit`. To compare with a variable write
   `^limit`.
 - **`match` raises when nothing fits; `recv` drops the message and takes
   the next.**
-- **A list function given something that is not a list** raises
-  `(error no-match value)`.
 - **A child nobody joins is held.** Its result stays with its parent
   until the parent ends, unless the `fork` was written where its value is
   thrown away, or the child was detached.
@@ -1432,8 +1516,6 @@ took. `--profile` shows which functions the machine's steps were spent in.
   reply at an address: `proc/ask` does.
 - **A quoted list is not evaluated inside.** `'(1 (+ 1 1))` contains the
   list `(+ 1 1)`, not `2`. Use `list` when parts must be computed.
-- **A `:name` inside a quoted list is still `(quote name)`.** Write plain
-  symbols there: `'(fg red)`, not `'(:fg :red)`.
 - **A handler that swallows every effect breaks processes inside it.** It
   would intercept `proc/send` and `proc/recv` as well. Pass on what you do not
   handle, as `try` does.

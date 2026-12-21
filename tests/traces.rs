@@ -165,7 +165,8 @@ fn each_source_keeps_its_own_name_and_lines() {
     let lines: Vec<&str> = error.lines().map(str::trim).collect();
     assert_eq!(lines[0], "unhandled: (error not-a-pair 1)");
     assert_eq!(lines[1], "in third-line (lib:3)");
-    assert!(lines[2].starts_with("in lambda (Prelude:"), "{lines:?}");
+    // map is a function of its own, not a lambda handed to a fold
+    assert!(lines[2].starts_with("in list/map (Prelude:"), "{lines:?}");
 }
 
 #[test]
@@ -179,4 +180,32 @@ fn long_traces_are_cut() {
     assert_eq!(lines.len(), 1 + 24 + 1);
     assert_eq!(lines[1], "in f40 (t:41)");
     assert_eq!(lines[25], "... 17 more");
+}
+
+#[test]
+fn local_functions_defined_side_by_side_are_each_named() {
+    // `second` is reached through a reference made inside `first`; each
+    // frame is still under its own function's name, and the function
+    // around them under its own.
+    let lines = trace(
+        "(defun outer (x)
+           (defun first (x)
+             (+ 1 (second x)))
+           (defun second (x)
+             (* 2 (third x)))
+           (defun third (x)
+             (+ 1 (car x)))
+           (list (first x)))
+         (outer 5)",
+    );
+    assert_eq!(
+        lines,
+        [
+            "unhandled: (error not-a-pair 5)",
+            "in third (t:7)",
+            "in second (t:5)",
+            "in first (t:3)",
+            "in outer (t:8)",
+        ]
+    );
 }

@@ -84,8 +84,8 @@
 
 (defun- browser/index ()
     (let names  (sys/globals))
-    (let bare   (grep (lambda (n) (== (browser/namespace n) "")) names))
-    (let spaced (filter (lambda (n) (== (browser/namespace n) "")) names))
+    (let bare   (filter (lambda (n) (== (browser/namespace n) "")) names))
+    (let spaced (remove (lambda (n) (== (browser/namespace n) "")) names))
     (let groups (reverse (browser/group spaced ())))
     (cons (cons "(top)" bare)
           (map (lambda (g) (match g ((space ...names) (cons space (reverse names))))) groups)))
@@ -96,7 +96,7 @@
 
 ;; The aliases of `real`, leaving out `shown`, the one being looked at.
 (defun- browser/also-known-as (real shown)
-    (grep (lambda (other) (and (eq? (sys/alias other) real) (ne? other shown)))
+    (filter (lambda (other) (and (eq? (sys/alias other) real) (ne? other shown)))
           (sys/globals)))
 
 (defun- browser/kind (name)
@@ -353,7 +353,7 @@
 ;; A trace without the browser's own frames at the bottom of it.
 (defun- browser/trace-lines (lines)
     (map (lambda (line) (str/concat "     in " line))
-         (filter (lambda (line) (>= (str/index-of line "(Browser:") 0)) lines)))
+         (remove (lambda (line) (>= (str/index-of line "(Browser:") 0)) lines)))
 
 ;; Enter on the input line: note it in the transcript, remember it, and
 ;; start evaluating it.
@@ -375,7 +375,7 @@
     (let log (dict/get st :log ()))
     (browser/reindex
         (dict/with st
-            :workers (filter (lambda (pid) (== pid worker)) (dict/get st :workers ()))
+            :workers (remove (lambda (pid) (== pid worker)) (dict/get st :workers ()))
             :log (match outcome
                      ((:ok value)
                          (ui/log-add log (str/concat "= " value)))

@@ -10,12 +10,20 @@
 //!   (DO e1 e2 ...)
 //!   (LET value body)        body sees the value as VAR(0)
 //!   (DEFINE global value)   top level only
+//!   (MATCH depth pattern body otherwise)   see "match" below
+//!   (IN depth expr)         expr in the environment depth cells down
 //!
-//! `(let x v)` binds x for the rest of the enclosing sequence, so
-//! `(do a (let x v) b c)` becomes `(DO a (LET v (DO b c)))`. Environments
-//! are never mutated. A `defun` that is not at top level is the same thing
-//! with a named lambda as the value: a local function that can call itself
-//! and sees the bindings before it.
+//! `let` and `define` are one word. At top level, and in a `do` there,
+//! `(let x v)` is `(DEFINE x v)`: a global. Anywhere else it binds x for
+//! the rest of the enclosing sequence, so `(do a (let x v) b c)` becomes
+//! `(DO a (LET v (DO b c)))`. Environments are never mutated. A `defun`
+//! that is not at top level is the same thing with a named lambda as the
+//! value: a local function that can call itself and sees the bindings
+//! before it.
+//!
+//! Local functions defined one after another can also see each other:
+//! see `resolve_group`. A name used before the form of its body that
+//! binds it is refused: see `variable`.
 //!
 //! Sugar is rewritten here and never reaches the machine:
 //!
@@ -63,6 +71,9 @@ pub const OP_MATCH: u32 = 6;
 pub const PAT_BIND: u32 = 7;
 pub const PAT_ANY: u32 = 8;
 
+/// (IN depth expr): expr, in the environment `depth` cells down from here.
+pub const OP_IN: u32 = 9;
+
 pub const LAMBDA_SELF: i32 = 1;
 pub const LAMBDA_REST: i32 = 2;
 
@@ -83,6 +94,8 @@ type Res = Result<Word, String>;
 impl Vm {
     pub fn resolve_top(&mut self, datum: Word) -> Res {
         self.heap.perm = true;
+        self.groups.clear();
+        self.later.clear();
         let mut scope = Vec::new();
         let r = self.resolve(datum, &mut scope, true);
         self.heap.perm = false;
@@ -125,17 +138,14 @@ impl Vm {
 
     fn resolve_form(&mut self, d: Word, scope: &mut Vec<u32>, top: bool) -> Res {
         if let Some(s) = d.as_imm(SUB_SYM) {
-            return Ok(match scope.iter().rposition(|&x| x == s) {
-                Some(pos) => Word::var((scope.len() - 1 - pos) as u32),
-                None => Word::global(self.global_id(s)),
-            });
+            return self.variable(s, scope);
         }
         if !self.heap.is(d, PAIR) {
             return self.copy(d); // literals, including strings and floats
         }
         let items = self.items(d)?;
         if let Some(s) = items[0].as_imm(SUB_SYM) {
-            if !scope.contains(&s) {
+            if !self.is_local(s, scope) {
                 let sp = self.special;
                 let bad = |vm: &Vm, what: &str| Err(format!("{what}: {}", vm.show(d)));
                 if s == sp.quote {
@@ -196,7 +206,7 @@ impl Vm {
                         return bad(self, "match expects (match topic (pattern body ...) ...)");
                     }
                     // a topic that is a local variable is matched where it is
-                    let local = items[1].as_imm(SUB_SYM).and_then(|name| scope.iter().rposition(|&x| x == name));
+                    let local = items[1].as_imm(SUB_SYM).and_then(|name| self.local(name, scope));
                     if let Some(at) = local {
                         return self.resolve_match(&items[2..], at, None, scope);
                     }
@@ -222,11 +232,12 @@ impl Vm {
                 if s == sp.do_ {
                     return self.resolve_seq(&items[1..], scope, top);
                 }
-                if s == sp.let_ {
-                    return self.resolve_seq(&[d], scope, false);
-                }
-                if (s == sp.defun || s == sp.defun_private) && !top {
-                    // a local function: bound like a let, for the rest of the sequence
+                let private = s == sp.define_private || s == sp.defun_private;
+                let is_define = s == sp.let_ || s == sp.define || s == sp.define_private;
+                let is_defun = s == sp.defun || s == sp.defun_private;
+                if (is_define || is_defun) && !top {
+                    // a local: bound for the rest of the sequence, which here
+                    // is nothing more
                     return self.resolve_seq(&[d], scope, false);
                 }
                 if s == sp.alias {
@@ -247,21 +258,17 @@ impl Vm {
                     self.note_definition(*new);
                     return Ok(self.code(&[Word::op(OP_QUOTE), Word::sym(*new)]));
                 }
-                let private = s == sp.define_private || s == sp.defun_private;
-                let is_define = s == sp.define || s == sp.define_private;
-                let is_defun = s == sp.defun || s == sp.defun_private;
                 if is_define || is_defun {
-                    if !top {
-                        return bad(self, "define is only allowed at top level");
-                    }
                     let name = items.get(1).and_then(|n| n.as_imm(SUB_SYM));
-                    let (Some(name), true) = (name, items.len() >= 3) else {
-                        return bad(self, "malformed definition");
+                    let name = match name {
+                        Some(name) if is_defun || items.len() == 3 => name,
+                        _ if is_define => {
+                            let word = &self.symbols[s as usize];
+                            return Err(format!("{word} expects ({word} name value): {}", self.show(d)));
+                        }
+                        _ => return bad(self, "malformed definition"),
                     };
                     let value = if is_define {
-                        if items.len() != 3 {
-                            return bad(self, "define expects (define name value)");
-                        }
                         // the value may still mean what the name used to
                         let value = self.resolve(items[2], scope, false)?;
                         self.unalias(name);
@@ -291,6 +298,55 @@ impl Vm {
             call.push(self.resolve(it, scope, false)?);
         }
         Ok(self.code(&call))
+    }
+
+    /// Where a name is in the scope, if a local variable is what it means
+    /// here. A function of a group being resolved hides a variable outside
+    /// the group that has its name.
+    fn local(&self, s: u32, scope: &[u32]) -> Option<usize> {
+        let pos = scope.iter().rposition(|&x| x == s)?;
+        match self.sibling(s) {
+            Some((base, _)) if pos < base => None,
+            _ => Some(pos),
+        }
+    }
+
+    /// The innermost group being resolved that has a function of this name:
+    /// how long the scope was where the group began, and the function's
+    /// LAMBDA node.
+    fn sibling(&self, s: u32) -> Option<(usize, Word)> {
+        self.groups.iter().rev().find_map(|(base, members)| {
+            members.iter().rev().find(|&&(name, _)| name == s).map(|&(_, node)| (*base, node))
+        })
+    }
+
+    /// Whether a name means something local here, so that it is not a
+    /// special form.
+    fn is_local(&self, s: u32, scope: &[u32]) -> bool {
+        scope.contains(&s) || self.sibling(s).is_some()
+    }
+
+    /// A name as an expression: a local variable, a function of the group
+    /// this code is in, or a global.
+    ///
+    /// A name that a later form of an enclosing body binds, and that is
+    /// not a global with a value now, is refused: the code would look for
+    /// a global when it ran, and the local it was written for does not
+    /// exist yet where this code is.
+    fn variable(&mut self, s: u32, scope: &[u32]) -> Res {
+        if let Some(pos) = self.local(s, scope) {
+            return Ok(Word::var((scope.len() - 1 - pos) as u32));
+        }
+        if let Some((base, node)) = self.sibling(s) {
+            let depth = Word::int((scope.len() - base) as i32).unwrap();
+            return Ok(self.code(&[Word::op(OP_IN), depth, node]));
+        }
+        let defined = self.global_ids.get(&s).is_some_and(|&g| self.globals[g as usize] != Word::UNBOUND);
+        if !defined && self.later.contains(&s) {
+            let name = &self.symbols[s as usize];
+            return Err(format!("{name} is bound later in this body; code before it cannot see it"));
+        }
+        Ok(Word::global(self.global_id(s)))
     }
 
     /// A name that is being defined stops being an alias, and gets a slot
@@ -508,10 +564,7 @@ impl Vm {
                 }
                 let held = self.intern(&held);
                 self.pattern_held.push(held);
-                return Ok(match scope.iter().rposition(|&x| x == held) {
-                    Some(pos) => Word::var((scope.len() - 1 - pos) as u32),
-                    None => Word::global(self.global_id(held)),
-                });
+                return self.variable(held, scope);
             }
             return name(self, s);
         }
@@ -600,6 +653,19 @@ impl Vm {
         scope: &mut Vec<u32>,
     ) -> Res {
         let first_cell = self.heap.perm_mark();
+        let outer = scope.len();
+        let (nfixed, flags) = self.parameters(name, params, scope)?;
+        let body = self.resolve_seq(body, scope, false);
+        scope.truncate(outer);
+        let node = self.code(&[Word::op(OP_LAMBDA), nfixed, flags, body?]);
+        self.functions.push((first_cell, self.heap.perm_mark(), label));
+        Ok(node)
+    }
+
+    /// Add a function's own name, if it has a self slot, and its parameters
+    /// to the scope. Gives the count of fixed parameters and the flags, as
+    /// a LAMBDA node holds them. On an error the scope is as it was.
+    fn parameters(&mut self, name: Option<u32>, params: Word, scope: &mut Vec<u32>) -> Result<(Word, Word), String> {
         let params = self.items(params)?;
         let outer = scope.len();
         if let Some(n) = name {
@@ -624,12 +690,68 @@ impl Vm {
             }
             scope.push(s);
         }
-        let body = self.resolve_seq(body, scope, false);
-        scope.truncate(outer);
-        let nfixed = Word::int(nfixed as i32).unwrap();
-        let node = self.code(&[Word::op(OP_LAMBDA), nfixed, Word::int(flags).unwrap(), body?]);
-        self.functions.push((first_cell, self.heap.perm_mark(), label));
-        Ok(node)
+        Ok((Word::int(nfixed as i32).unwrap(), Word::int(flags).unwrap()))
+    }
+
+    /// Local functions defined one after another, each able to refer to
+    /// every other. Gives the value each is bound to, in order, for
+    /// (LET v1 (LET v2 ... rest)).
+    ///
+    /// All of them close over one environment, E: the one where the first
+    /// is defined. So inside any of them, another is "the closure of its
+    /// LAMBDA node over E", and that is what a reference to it makes:
+    /// (IN depth node), where depth is how far the environment has grown
+    /// from E at the reference. Nothing is ever added to E. A function
+    /// refers to itself by its self slot, as any named lambda does.
+    ///
+    /// The nodes are made first, without bodies, so that each body can hold
+    /// the others' nodes; a body is put into its node when it is resolved.
+    fn resolve_group(&mut self, members: &[(Word, u32, Word, Vec<Word>)], scope: &mut Vec<u32>) -> Result<Vec<Word>, String> {
+        let base = scope.len();
+        let mut nodes = Vec::new();
+        for &(_, name, params, _) in members {
+            let (nfixed, flags) = self.parameters(Some(name), params, scope)?;
+            scope.truncate(base);
+            nodes.push((name, self.code(&[Word::op(OP_LAMBDA), nfixed, flags, Word::NIL])));
+        }
+        self.groups.push((base, nodes.clone()));
+        let mut failed = None;
+        for (&(form, name, params, ref body), &(_, node)) in members.iter().zip(&nodes) {
+            let outer = self.cur_line;
+            self.cur_line = self.line_of(form);
+            let first_cell = self.heap.perm_mark();
+            let resolved = match self.parameters(Some(name), params, scope) {
+                Ok(_) => self.resolve_seq(body, scope, false),
+                Err(e) => Err(e),
+            };
+            scope.truncate(base);
+            self.cur_line = outer;
+            match resolved {
+                Ok(code) => {
+                    let slot = self.heap.get(self.heap.get(self.heap.get(node, 1), 1), 1);
+                    self.heap.set(slot, 0, code);
+                    self.functions.push((first_cell, self.heap.perm_mark(), name));
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        self.groups.pop();
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        // The first is made where E is the environment. Each one after it
+        // is made with those before it already bound, so E is further down.
+        let mut values = Vec::new();
+        for (i, &(_, node)) in nodes.iter().enumerate() {
+            values.push(match i {
+                0 => node,
+                _ => self.code(&[Word::op(OP_IN), Word::int(i as i32).unwrap(), node]),
+            });
+        }
+        Ok(values)
     }
 
     /// `(fork body ...)` as a call of `spawn` on a thunk.
@@ -647,39 +769,70 @@ impl Vm {
     /// Whether a form is `(fork ...)`, with `fork` not a local name.
     fn is_fork(&self, form: Word, scope: &[u32]) -> bool {
         self.heap.is(form, PAIR)
-            && self.heap.get(form, 0).as_imm(SUB_SYM).is_some_and(|s| s == self.special.fork && !scope.contains(&s))
+            && self.heap.get(form, 0).as_imm(SUB_SYM).is_some_and(|s| s == self.special.fork && !self.is_local(s, scope))
+    }
+
+    /// A sequence of forms. While it is resolved, the names its binding
+    /// forms bind are remembered, so that code which uses one before its
+    /// form can be refused: see `variable`.
+    fn resolve_seq(&mut self, forms: &[Word], scope: &mut Vec<u32>, top: bool) -> Res {
+        let mark = self.later.len();
+        for &form in forms {
+            if let Ok(Some((name, _))) = self.as_binding(form, scope, top) {
+                self.later.push(name);
+            }
+        }
+        let r = self.resolve_forms(forms, scope, top);
+        self.later.truncate(mark);
+        r
     }
 
     /// Each form of a sequence keeps its own line, so a frame waiting in
     /// the middle of a body reports the statement it is waiting on.
-    fn resolve_seq(&mut self, forms: &[Word], scope: &mut Vec<u32>, top: bool) -> Res {
+    fn resolve_forms(&mut self, forms: &[Word], scope: &mut Vec<u32>, top: bool) -> Res {
         let mut out = Vec::new();
         let mut lines = Vec::new();
         for (i, &form) in forms.iter().enumerate() {
             lines.push(self.line_of(form));
-            if let Some((name, value)) = self.as_binding(form, scope, top)? {
-                let value = match value {
-                    Bound::Value(datum) => self.resolve(datum, scope, false)?,
-                    // named, so that it can call itself
+            if let Some((name, bound)) = self.as_binding(form, scope, top)? {
+                // what is bound: one value, or a group of functions
+                let mut bindings = vec![(form, name)];
+                let values = match bound {
+                    Bound::Value(datum) => vec![self.resolve(datum, scope, false)?],
                     Bound::Function(params, body) => {
-                        let outer = self.cur_line;
-                        self.cur_line = self.line_of(form);
-                        let lambda = self.resolve_lambda(Some(name), name, params, &body, scope);
-                        self.cur_line = outer;
-                        lambda?
+                        let mut members = vec![(form, name, params, body)];
+                        for &next in &forms[i + 1..] {
+                            match self.as_binding(next, scope, top)? {
+                                Some((name, Bound::Function(params, body))) => members.push((next, name, params, body)),
+                                _ => break,
+                            }
+                        }
+                        bindings = members.iter().map(|&(form, name, _, _)| (form, name)).collect();
+                        if let [(_, _, params, body)] = members.as_slice() {
+                            // on its own: a named lambda, so that it can call itself
+                            let outer = self.cur_line;
+                            self.cur_line = self.line_of(form);
+                            let lambda = self.resolve_lambda(Some(name), name, *params, body, scope);
+                            self.cur_line = outer;
+                            vec![lambda?]
+                        } else {
+                            self.resolve_group(&members, scope)?
+                        }
                     }
                 };
-                scope.push(name);
-                let body = if i + 1 == forms.len() {
-                    Ok(Word::var(0))
-                } else {
-                    self.resolve_seq(&forms[i + 1..], scope, false)
-                };
-                scope.pop();
+                let outer_scope = scope.len();
+                scope.extend(bindings.iter().map(|&(_, name)| name));
+                let rest = &forms[i + bindings.len()..];
+                let body = if rest.is_empty() { Ok(Word::var(0)) } else { self.resolve_forms(rest, scope, false) };
+                scope.truncate(outer_scope);
+                let mut body = body?;
                 let outer = self.cur_line;
-                self.cur_line = self.line_of(form);
-                out.push(self.code(&[Word::op(OP_LET), value, body?]));
+                for (&(form, _), &value) in bindings.iter().zip(&values).rev() {
+                    self.cur_line = self.line_of(form);
+                    body = self.code(&[Word::op(OP_LET), value, body]);
+                }
                 self.cur_line = outer;
+                out.push(body);
                 break;
             }
             // a fork whose pid nobody takes keeps no result for anyone
@@ -708,29 +861,32 @@ impl Vm {
         })
     }
 
-    /// Is this form a binding for the rest of its sequence? That is
-    /// `(let name value)` anywhere, or `(defun name (params) body ...)`
-    /// anywhere but top level, where defun makes a global instead.
+    /// Is this form a binding for the rest of its sequence? At top level
+    /// nothing is: `let`, `define` and `defun` make globals there. Anywhere
+    /// else `(let name value)` is, and `(define name value)`, which is the
+    /// same thing, and `(defun name (params) body ...)`.
     fn as_binding(&self, form: Word, scope: &[u32], top: bool) -> Result<Option<(u32, Bound)>, String> {
-        if !self.heap.is(form, PAIR) {
+        if top || !self.heap.is(form, PAIR) {
             return Ok(None);
         }
         let head = match self.heap.get(form, 0).as_imm(SUB_SYM) {
-            Some(s) if !scope.contains(&s) => s,
+            Some(s) if !self.is_local(s, scope) => s,
             _ => return Ok(None),
         };
-        let is_let = head == self.special.let_;
-        let is_defun = head == self.special.defun || head == self.special.defun_private;
-        if !is_let && !(is_defun && !top) {
+        let sp = &self.special;
+        let is_let = head == sp.let_ || head == sp.define || head == sp.define_private;
+        let is_defun = head == sp.defun || head == sp.defun_private;
+        if !is_let && !is_defun {
             return Ok(None);
         }
         let items = self.items(form)?;
         let name = items.get(1).and_then(|n| n.as_imm(SUB_SYM));
+        let word = &self.symbols[head as usize];
         match (is_let, items.len(), name) {
             (true, 3, Some(name)) => Ok(Some((name, Bound::Value(items[2])))),
-            (true, _, _) => Err(format!("let expects (let name value): {}", self.show(form))),
+            (true, _, _) => Err(format!("{word} expects ({word} name value): {}", self.show(form))),
             (false, n, Some(name)) if n >= 4 => Ok(Some((name, Bound::Function(items[2], items[3..].to_vec())))),
-            (false, _, _) => Err(format!("defun expects (defun name (params) body ...): {}", self.show(form))),
+            (false, _, _) => Err(format!("{word} expects ({word} name (params) body ...): {}", self.show(form))),
         }
     }
 

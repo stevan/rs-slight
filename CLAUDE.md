@@ -80,15 +80,12 @@ Keep clippy at zero warnings.
   first.
 - A handler that swallows every effect breaks processes inside it. Pass on
   what you do not handle, as `err/try` does.
-- `:name` inside a quoted list is still `(quote name)`. Write `'(fg red)`.
 - A mass rename by script will also rename words in prose, test names and
   local function names. Check the diff.
 - An empty list given to a widget as text is no text, not `"()"`.
-- `let` at top level lasts for its own form only. A script that needs a
-  value in a later form uses `define`.
-- `filter` removes what matches; `grep` keeps it.
-- `map` calls its function on the last item first, since it is a
-  `foldr`. Do not rely on its order for effects; write a loop.
+- `let` and `define` are one word: a global at top level (and in a
+  top-level `do`), a local anywhere else. A top-level `let` of a name the
+  Prelude uses replaces it for the code that follows.
 - The reader has no dotted pairs. `(cons 1 2)` makes one.
 - An effect handled in `lib/Process.slight` costs about 110 machine steps
   and one handled in `src/sched.rs` about 3. Measure before putting
