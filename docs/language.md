@@ -24,6 +24,7 @@ examples are run by the test suite.
 - [Lists](#lists)
 - [Strings](#strings)
 - [Dictionaries](#dictionaries)
+- [Records and generic functions](#records-and-generic-functions)
 - [Errors](#errors)
 - [Effects and continuations](#effects-and-continuations)
 - [Processes](#processes)
@@ -625,6 +626,116 @@ The last line shows that `dict/del` did not change `d`.
 
 Use a dictionary when a table is large or keyed by number; an association
 list is simpler for a handful of entries.
+
+## Records and generic functions
+
+A record is a value with named slots, made from a class. Like everything
+else it is never changed: `rec/with` gives another record.
+
+`(rec/define name parent slots)` makes a class, and the class is a function
+that makes records: call it with a value for each slot, in order.
+
+```lisp
+(define shape/any    (rec/define :shape/any () '(name)))
+(define shape/circle (rec/define :shape/circle :shape/any '(r)))
+(define shape/rect   (rec/define :shape/rect :shape/any '(w h)))
+(define b (shape/rect "box" 2 3))
+b                                    ; => #<shape/rect "box" 2 3>
+(rec/get b :h)                       ; => 3
+(rec/with b :w 10 :h 1)              ; => #<shape/rect "box" 10 1>
+b                                    ; => #<shape/rect "box" 2 3>
+(eq? b (shape/rect "box" 2 3))       ; => #t
+(rec/slots :shape/rect)              ; => (name w h)
+(rec/values b)                       ; => ("box" 2 3)
+```
+
+A class has at most one parent, and its slots come after its parent's.
+Every value has a class, records or not, and `type/is?` asks whether a
+value is of a class or of one that inherits from it.
+
+```lisp
+(define shape/any  (rec/define :shape/any () '(name)))
+(define shape/rect (rec/define :shape/rect :shape/any '(w h)))
+(define b (shape/rect "box" 2 3))
+(type/class b)                       ; => shape/rect
+(rec/ancestors b)                    ; => (shape/rect shape/any record any)
+(type/is? b :shape/any)              ; => #t
+(map type/class (list 1 "s" :s () (list 1) car))   ; => (num str sym nil cons builtin)
+(type/is? () :list)                  ; => #t
+(type/is? car :function)             ; => #t
+```
+
+The classes of other values are the names `type/of` gives, with three
+over them: `list` over `cons` and `nil`; `function` over `lambda`,
+`builtin`, `generic` and `class`; and `any` over everything.
+
+A generic function is one name for several functions, its methods.
+`(gen/define name n)` makes one that chooses by the classes of its first
+`n` arguments, and `(gen/add generic classes function)` gives it a method
+for arguments of those classes.
+
+```lisp
+(define shape/any    (rec/define :shape/any () '(name)))
+(define shape/circle (rec/define :shape/circle :shape/any '(r)))
+(define shape/rect   (rec/define :shape/rect :shape/any '(w h)))
+
+(define shape/area (gen/define :shape/area 1))
+(gen/add shape/area '(shape/circle) (lambda (next c) (* 3 (* (rec/get c :r) (rec/get c :r)))))
+(gen/add shape/area '(shape/rect)   (lambda (next b) (* (rec/get b :w) (rec/get b :h))))
+
+(shape/area (shape/rect "box" 2 3))  ; => 6
+(map shape/area (list (shape/circle "dot" 2) (shape/rect "box" 2 3)))   ; => (12 6)
+(try (lambda () (shape/area 5)) cdr) ; => (no-method (shape/area num))
+```
+
+A method's first parameter is not one of the arguments. It is the methods
+after this one, for `(gen/next next argument ...)`, which calls the next
+most specific. The most specific method is the one whose class is nearest
+the argument's own.
+
+```lisp
+(define shape/any    (rec/define :shape/any () '(name)))
+(define shape/rect   (rec/define :shape/rect :shape/any '(w h)))
+(define shape/square (rec/define :shape/square :shape/rect '()))
+
+(define describe (gen/define :describe 1))
+(gen/add describe '(any)          (lambda (next x) (list :a-thing)))
+(gen/add describe '(shape/any)    (lambda (next s) (cons (rec/get s :name) (gen/next next s))))
+(gen/add describe '(shape/square) (lambda (next s) (cons :square (gen/next next s))))
+
+(describe (shape/square "tile" 4 4)) ; => (square "tile" a-thing)
+(describe (shape/rect "box" 2 3))    ; => ("box" a-thing)
+(describe 42)                        ; => (a-thing)
+```
+
+With more than one argument to choose by, the first decides first: a
+method nearer in its first class comes before one nearer in its second.
+
+```lisp
+(define a (rec/define :a () '()))
+(define b (rec/define :b :a '()))
+(define meet (gen/define :meet 2))
+(gen/add meet '(a a) (lambda (next x y) (list :a-a)))
+(gen/add meet '(b a) (lambda (next x y) (cons :b-a (gen/next next x y))))
+(gen/add meet '(a b) (lambda (next x y) (cons :a-b (gen/next next x y))))
+(meet (b) (b))                       ; => (b-a a-b a-a)
+(meet (a) (b))                       ; => (a-b a-a)
+```
+
+Defining a class again with other slots makes a new version of it under
+the same name. A record made before is of the old version: its slots are
+read by name as they were, and methods for the class apply to it still.
+Defining a generic function again keeps its methods, and a method for the
+same classes as one it has takes that one's place.
+
+- A record costs one cell and one for each slot; a dictionary with the
+  same five keys, fifteen times as much. Use a record for a few named
+  things, and a dictionary for a table.
+- A record is written `#<class value ...>`, and cannot be read back.
+- A record is not a dictionary key.
+- `match` does not take records apart yet. `rec/get`, or `rec/values`
+  and a pattern for the list, does.
+- [records-design.md](records-design.md) says how this is built.
 
 ## Errors
 

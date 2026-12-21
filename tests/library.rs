@@ -86,6 +86,11 @@ fn process() {
 }
 
 #[test]
+fn records() {
+    check("records", true);
+}
+
+#[test]
 fn a_process_that_dies_unobserved_reports_itself() {
     let capture = Capture::default();
     let mut vm = Vm::with_prelude();
@@ -356,6 +361,110 @@ fn killed_joiners_leave_nothing_behind() {
         cells(&vm)
     };
     assert_bounded("joiners killed", run(500), run(5000));
+}
+
+/// The cells live once a program has run and what it defined is all that
+/// is left.
+fn live_after(program: &str) -> usize {
+    let mut vm = Vm::with_prelude();
+    vm.eval_str(program).unwrap();
+    vm.collect();
+    vm.heap.capacity() - vm.heap.free_count()
+}
+
+#[test]
+fn a_record_is_one_cell_and_one_for_each_slot() {
+    // Five slots: the record's cell and five for its values. The seventh
+    // is the cell of the list these are kept in.
+    let kept = |n: usize| {
+        live_after(&format!(
+            "(define point (rec/define :point () '(x y z colour label)))
+             (defun make (n acc) (if (== n 0) acc (make (- n 1) (cons (point n n n :red :p) acc))))
+             (define kept (make {n} ()))"
+        ))
+    };
+    assert_eq!((kept(3000) - kept(1000)) / 2000, 7);
+    // Another with its first slot changed shares the other four: its own
+    // cell, one value, and the list's.
+    let changed = |n: usize| {
+        live_after(&format!(
+            "(define point (rec/define :point () '(x y z colour label)))
+             (define base (point 0 0 0 :red :p))
+             (defun make (n acc) (if (== n 0) acc (make (- n 1) (cons (rec/with base :x n) acc))))
+             (define kept (make {n} ()))"
+        ))
+    };
+    assert_eq!((changed(3000) - changed(1000)) / 2000, 3);
+    // The same five things in a dictionary, for comparison: each key is a
+    // path through a tree, and the paths of five symbols share little.
+    let dicts = |n: usize| {
+        live_after(&format!(
+            "(defun make (n acc)
+                 (if (== n 0) acc
+                     (make (- n 1) (cons (dict/with () :x n :y n :z n :colour :red :label :p) acc))))
+             (define kept (make {n} ()))"
+        ))
+    };
+    assert!((dicts(3000) - dicts(1000)) / 2000 > 40, "a dictionary of five keys is {} cells", (dicts(3000) - dicts(1000)) / 2000);
+}
+
+#[test]
+fn a_generic_call_is_no_more_steps_than_a_plain_one() {
+    // The method is chosen inside the call. The plain function is given
+    // the argument a method is given first, so that the two calls are of
+    // the same shape.
+    let steps = |call: &str, n: u32| {
+        let mut vm = Vm::with_prelude();
+        vm.eval_str(
+            "(define thing (rec/define :thing () '(n)))
+             (define t (thing 7))
+             (define size (gen/define :size 1))
+             (gen/add size '(thing) (lambda (next x) 1))
+             (defun plain (next x) 1)",
+        )
+        .unwrap();
+        let before = vm.steps;
+        let v = vm
+            .eval_str(&format!("(defun spin (n acc) (if (== n 0) acc (spin (- n 1) (+ acc {call})))) (spin {n} 0)"))
+            .unwrap();
+        assert_eq!(vm.show(v), n.to_string());
+        vm.steps - before
+    };
+    let each = |call: &str| (steps(call, 1100) - steps(call, 100)) / 1000;
+    let (generic, plain) = (each("(size t)"), each("(plain () t)"));
+    assert!(generic <= plain, "a generic call is {generic} steps a turn and a plain one {plain}");
+}
+
+#[test]
+fn records_and_generic_calls_leave_nothing_behind() {
+    // Records made, changed and dropped, and a generic function called
+    // with arguments of every pair of five classes, over and over. What
+    // it remembers is one entry for each pair of classes, however many
+    // calls there are.
+    let run = |n: u32| {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(define a (rec/define :a () '(v)))
+                 (define b (rec/define :b :a '(w)))
+                 (define meet (gen/define :meet 2))
+                 (gen/add meet '(any any) (lambda (next x y) 1))
+                 (gen/add meet '(a any)   (lambda (next x y) (+ 1 (gen/next next x y))))
+                 (gen/add meet '(b a)     (lambda (next x y) (+ 1 (gen/next next x y))))
+                 (defun things (n) (list (a n) (b n n) n \"s\" (list n)))
+                 (defun each (xs ys acc)
+                     (cond ((nil? xs) acc)
+                           ((nil? ys) (each (cdr xs) (things 0) acc))
+                           (#true (each xs (cdr ys)
+                                      (+ acc (+ (meet (car xs) (car ys)) (rec/get (rec/with (b 1 2) :w 0) :w)))))))
+                 (defun churn (n acc) (if (== n 0) acc (churn (- n 1) (+ acc (each (things n) (things n) 0)))))
+                 (churn {n} 0)"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), (n * 37).to_string());
+        cells(&vm)
+    };
+    assert_bounded("generic calls", run(200), run(2000));
 }
 
 #[test]

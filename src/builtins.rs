@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::io::Write;
 
-use crate::heap::{ADDR, CLOSURE, CONT, DICT, EXT, FLOAT, PAIR, STR};
+use crate::heap::{ADDR, CLOSURE, CONT, DICT, EXT, FLOAT, PAIR, RECORD, STR};
 use crate::io::{Done, Request};
 use crate::machine::{Fault, Step, Vm};
 use crate::word::*;
@@ -83,7 +83,9 @@ builtins! {
     Not "cmp/not" 1, "(cmp/not value)", "#true if the value is #false or (), and #false otherwise.";
 
     // type/
-    TypeOf "type/of" 1, "(type/of value)", "The kind of a value, as a symbol: num str sym bool nil cons lambda builtin continuation dict address scheduler.";
+    TypeOf "type/of" 1, "(type/of value)", "The kind of a value, as a symbol: num str sym bool nil cons lambda builtin continuation dict address scheduler record class generic.";
+    TypeClass "type/class" 1, "(type/class value)", "The name of a value's class: for a record the class it was made from, and for anything else what type/of gives.";
+    TypeIs "type/is?" 2, "(type/is? value class)", "Whether a value's class is the one named, or inherits from it. Every value is of the class any; a pair and () are of the class list; anything that can be called is of the class function; every record is of the class record.";
     IsNil "type/nil?" 1, "(type/nil? value)", "Whether the value is (), the empty list.";
     IsAtom "type/atom?" 1, "(type/atom? value)", "Whether the value is neither a pair nor ().";
     IsList "type/list?" 1, "(type/list? value)", "Whether the value is a pair or ().";
@@ -152,6 +154,20 @@ builtins! {
     MatchFail "match/fail" 1, "(match/fail value)", "Raise (error no-match value). What a match does with a value that none of its patterns fits.";
 
     Raise "err/raise" 1, "(err/raise value)", "Raise (error raised value).";
+
+    // rec/: records. See src/records.rs.
+    RecDefine "rec/define" 3, "(rec/define name parent slots)", "A class of records: a name, the name of the class it inherits from or (), and a list of the names of its own slots, which come after those it inherits. Gives the class, a value that makes a record when called with a value for each slot in order. Defining a name again with other slots makes a new version of the class; records already made keep the old one.";
+    RecGet "rec/get" 2, "(rec/get record slot)", "The value of a slot of a record.";
+    RecWith "rec/with" ANY, "(rec/with record slot value ...)", "Another record of the same class, with those slots given those values. The record it is made from is not changed.";
+    RecValues "rec/values" 1, "(rec/values record)", "The values of a record, as a list in the order of its slots.";
+    RecSlots "rec/slots" 1, "(rec/slots class)", "The names of every slot of a class, inherited ones first. Takes a class, its name, or a record of it.";
+    RecAncestors "rec/ancestors" 1, "(rec/ancestors class)", "The name of a class and of each class it inherits from, nearest first, ending in record and any. Takes a class, its name, or a record of it.";
+
+    // gen/: generic functions. See src/records.rs.
+    GenDefine "gen/define" 2, "(gen/define name n)", "The generic function of that name, which chooses a method by the classes of its first n arguments, from 1 to 4. Called with arguments no method is for, it raises (error no-method (name class ...)). Defined again, it keeps its methods.";
+    GenAdd "gen/add" 3, "(gen/add generic classes function)", "Give a generic function a method for arguments of the classes named, one for each argument it chooses by; any is every class. It replaces a method for exactly those classes. The function is called with one argument before the others: the methods after it, for gen/next. Gives the generic function.";
+    GenNext "gen/next" ANY, "(gen/next next argument ...)", "Call the next most specific method with these arguments. next is what a method was given as its first argument. With no method after it, raises (error no-next-method ()).";
+    GenMethods "gen/methods" 1, "(gen/methods generic)", "The methods of a generic function, each as the list of class names it is for.";
 
     // ctl/
     Handle "ctl/handle" 2, "(ctl/handle thunk handler)", "Call thunk. If it performs, call (handler payload k) and give that as the result; k is the rest of what thunk had to do. If it never performs, give its value.";
@@ -430,7 +446,12 @@ impl Vm {
             }
             B::IsLambda => Word::bool(self.heap.is(x, CLOSURE)),
             B::IsBuiltin => Word::bool(x.as_imm(SUB_BUILTIN).is_some()),
-            B::IsCallable => Word::bool(self.heap.is(x, CLOSURE) || x.as_imm(SUB_BUILTIN).is_some()),
+            B::IsCallable => Word::bool(
+                self.heap.is(x, CLOSURE)
+                    || x.as_imm(SUB_BUILTIN).is_some()
+                    || x.as_imm(SUB_GENERIC).is_some()
+                    || x.as_imm(SUB_CLASS).is_some(),
+            ),
             B::IsContinuation => Word::bool(self.heap.is(x, CONT)),
             B::IsTrue => Word::bool(x == Word::TRUE),
             B::IsFalse => Word::bool(x == Word::FALSE),
@@ -447,6 +468,10 @@ impl Vm {
                     "builtin"
                 } else if x.as_imm(SUB_SCHED).is_some() {
                     "scheduler"
+                } else if x.as_imm(SUB_GENERIC).is_some() {
+                    "generic"
+                } else if x.as_imm(SUB_CLASS).is_some() {
+                    "class"
                 } else if !x.is_cell() {
                     "unknown"
                 } else {
@@ -457,6 +482,7 @@ impl Vm {
                         CONT => "continuation",
                         DICT => "dict",
                         ADDR => "address",
+                        RECORD => "record",
                         _ => "unknown",
                     }
                 };
@@ -757,6 +783,18 @@ impl Vm {
                 let args = self.want_list(y)?;
                 return self.apply_values(x, &args);
             }
+            B::RecDefine => self.rec_define(x, y, z)?,
+            B::RecGet => self.rec_get(x, y)?,
+            B::RecWith => self.rec_with(&many)?,
+            B::RecValues => self.rec_values(x)?,
+            B::RecSlots => self.rec_slots(x)?,
+            B::RecAncestors => self.rec_ancestors(x)?,
+            B::TypeClass => Word::sym(self.class_name_of(x)),
+            B::TypeIs => self.type_is(x, y)?,
+            B::GenDefine => self.gen_define(x, y)?,
+            B::GenAdd => self.gen_add(x, y, z)?,
+            B::GenMethods => self.gen_methods(x)?,
+            B::GenNext => return self.gen_next(&many),
             B::Parse => {
                 // The first form in a string, as data; () if there is none.
                 let text = self.want_str(x)?;
@@ -1163,10 +1201,29 @@ impl Vm {
         if a == b {
             return true;
         }
-        if !self.heap.is(a, PAIR) || !self.heap.is(b, PAIR) {
-            return self.same(a, b);
+        if !a.is_cell() || !b.is_cell() {
+            return false;
         }
-        self.equal_lists(a, b)
+        match self.lists_in(a, b) {
+            Some((a, b)) => self.equal_lists(a, b),
+            None => self.same(a, b),
+        }
+    }
+
+    /// If two values are compared by comparing two lists, the lists: two
+    /// pairs are themselves, and two records of the same class are their
+    /// values.
+    fn lists_in(&self, a: Word, b: Word) -> Option<(Word, Word)> {
+        if !a.is_cell() || !b.is_cell() {
+            return None;
+        }
+        match (self.heap.kind(a), self.heap.kind(b)) {
+            (PAIR, PAIR) => Some((a, b)),
+            (RECORD, RECORD) if self.heap.get(a, 0) == self.heap.get(b, 0) => {
+                Some((self.heap.get(a, 1), self.heap.get(b, 1)))
+            }
+            _ => None,
+        }
     }
 
     fn equal_lists(&self, mut a: Word, mut b: Word) -> bool {
@@ -1175,27 +1232,31 @@ impl Vm {
         let mut far: Vec<(Word, Word)> = Vec::new();
         loop {
             if a != b {
-                if !self.heap.is(a, PAIR) || !self.heap.is(b, PAIR) {
-                    if !self.same(a, b) {
-                        return false;
-                    }
-                } else {
+                if self.heap.is(a, PAIR) && self.heap.is(b, PAIR) {
                     let (first_a, first_b) = (self.heap.get(a, 0), self.heap.get(b, 0));
                     if first_a != first_b {
-                        if self.heap.is(first_a, PAIR) && self.heap.is(first_b, PAIR) {
-                            if held < near.len() {
-                                near[held] = (first_a, first_b);
+                        match self.lists_in(first_a, first_b) {
+                            Some(lists) if held < near.len() => {
+                                near[held] = lists;
                                 held += 1;
-                            } else {
-                                far.push((first_a, first_b));
                             }
-                        } else if !self.same(first_a, first_b) {
-                            return false;
+                            Some(lists) => far.push(lists),
+                            None if self.same(first_a, first_b) => {}
+                            None => return false,
                         }
                     }
                     a = self.heap.get(a, 1);
                     b = self.heap.get(b, 1);
                     continue;
+                }
+                // the ends of two lists that do not end in ()
+                match self.lists_in(a, b) {
+                    Some(lists) => {
+                        (a, b) = lists;
+                        continue;
+                    }
+                    None if self.same(a, b) => {}
+                    None => return false,
                 }
             }
             // in any order: all of them must be equal
@@ -1210,7 +1271,8 @@ impl Vm {
         }
     }
 
-    /// Whether two values that are not both pairs are equal.
+    /// Whether two values that are not both lists, or both records of one
+    /// class, are equal.
     fn same(&self, a: Word, b: Word) -> bool {
         if a == b {
             return true;

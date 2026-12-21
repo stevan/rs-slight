@@ -18,6 +18,8 @@ pub const SUB_GLOBAL: u32 = 6; // index into the global table
 pub const SUB_OP: u32 = 7; // special-form opcode
 pub const SUB_UNBOUND: u32 = 8; // internal marker, never a user value
 pub const SUB_SCHED: u32 = 9; // a process scheduler: callable, as a handler
+pub const SUB_GENERIC: u32 = 10; // a generic function: callable; chooses a method
+pub const SUB_CLASS: u32 = 11; // a version of a class: callable; makes a record
 
 impl Word {
     pub const NIL: Word = Word::imm(SUB_NIL, 0);

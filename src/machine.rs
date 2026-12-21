@@ -96,6 +96,13 @@ pub struct Vm {
     /// alias name -> the name it stands for
     pub(crate) aliases: HashMap<u32, u32>,
     pub(crate) private: std::collections::HashSet<u32>,
+    /// Every version of every class, the built-in ones first; and the
+    /// latest version of each, by name. See records.rs.
+    pub(crate) classes: Vec<crate::records::Class>,
+    pub(crate) class_ids: HashMap<u32, u32>,
+    /// The generic functions; and each by name.
+    pub(crate) generics: Vec<crate::records::Generic>,
+    pub(crate) generic_ids: HashMap<u32, u32>,
     /// Cells that are not code but which code refers to: a dictionary or a
     /// closure, say, in data given to code/eval. Code is never reclaimed
     /// and the collector does not look inside it, so these are roots, and
@@ -181,6 +188,10 @@ impl Vm {
             global_ids: HashMap::new(),
             aliases: HashMap::new(),
             private: Default::default(),
+            classes: Vec::new(),
+            class_ids: HashMap::new(),
+            generics: Vec::new(),
+            generic_ids: HashMap::new(),
             held: Default::default(),
             files: Vec::new(),
             on_disk: Default::default(),
@@ -306,6 +317,7 @@ impl Vm {
                 vm.private.insert(s);
             }
         }
+        vm.init_classes();
         let pi = vm.heap.alloc_float(std::f64::consts::PI);
         vm.define_global("math/PI", pi);
         vm.define_global("sys/argv", Word::NIL);
@@ -641,7 +653,10 @@ impl Vm {
         }
         let scheduled = self.scheds.iter().flatten().flat_map(|s| s.roots());
         let held = self.held.iter().map(|&cell| Word::cell(cell));
-        self.heap.collect(registers.into_iter().chain(self.globals.iter().copied()).chain(held).chain(scheduled));
+        let methods = crate::records::roots(&self.generics);
+        self.heap.collect(
+            registers.into_iter().chain(self.globals.iter().copied()).chain(held).chain(methods).chain(scheduled),
+        );
         // An address nothing refers to any more is closed, and its slot
         // can be given out again.
         for (slot, serial) in std::mem::take(&mut self.heap.dead_addrs) {
@@ -871,7 +886,7 @@ impl Vm {
                     // its environment in place; a builtin's build a list.
                     let acc = if self.heap.is(value, CLOSURE) {
                         self.closure_env(value, self.list_len(next))?
-                    } else if value.as_imm(SUB_BUILTIN).is_some() || value.as_imm(SUB_SCHED).is_some() {
+                    } else if Self::takes_a_list(value) {
                         Word::NIL
                     } else {
                         return self.raise("not-callable", value);
@@ -918,6 +933,14 @@ impl Vm {
     fn apply(&mut self, callee: Word, mut acc: Word) -> Step<()> {
         if let Some(id) = callee.as_imm(SUB_BUILTIN) {
             return self.call_builtin(id, acc);
+        }
+        if callee.as_imm(SUB_GENERIC).is_some() {
+            return self.generic_call(callee, acc);
+        }
+        if callee.as_imm(SUB_CLASS).is_some() {
+            let record = self.construct(callee, acc)?;
+            self.ret(record);
+            return Ok(());
         }
         if callee.as_imm(SUB_SCHED).is_some() {
             // a scheduler called as a handler: (payload k), reversed
@@ -967,11 +990,24 @@ impl Vm {
         self.cons(rest, cell)
     }
 
+    /// Whether something that is not a closure can be called. Its
+    /// arguments are gathered into a list, last first: a builtin, a
+    /// scheduler (as a handler), a generic function, or a class. This is
+    /// on the path of every call of a builtin. Counted in instructions,
+    /// `fib` came out 2% worse with these in another order, and with the
+    /// rarer kinds moved into a function of their own.
+    pub(crate) fn takes_a_list(callee: Word) -> bool {
+        callee.as_imm(SUB_BUILTIN).is_some()
+            || callee.as_imm(SUB_SCHED).is_some()
+            || callee.as_imm(SUB_GENERIC).is_some()
+            || callee.as_imm(SUB_CLASS).is_some()
+    }
+
     /// Call something with values already in hand.
     pub(crate) fn apply_values(&mut self, callee: Word, args: &[Word]) -> Step<()> {
         let mut acc = if self.heap.is(callee, CLOSURE) {
             self.closure_env(callee, args.len())?
-        } else if callee.as_imm(SUB_BUILTIN).is_some() || callee.as_imm(SUB_SCHED).is_some() {
+        } else if Self::takes_a_list(callee) {
             Word::NIL
         } else {
             return self.raise("not-callable", callee);
