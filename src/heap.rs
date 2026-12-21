@@ -240,6 +240,10 @@ impl Heap {
     pub fn is(&self, w: Word, kind: u8) -> bool {
         w.is_cell() && self.kind(w) == kind
     }
+    /// True for a cell of code, which is never collected.
+    pub fn is_perm(&self, w: Word) -> bool {
+        w.is_cell() && self.meta[w.index()] & PERM != 0
+    }
     pub fn get(&self, w: Word, field: usize) -> Word {
         self.cells[w.index()][field]
     }

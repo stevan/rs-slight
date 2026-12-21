@@ -96,6 +96,11 @@ pub struct Vm {
     /// alias name -> the name it stands for
     pub(crate) aliases: HashMap<u32, u32>,
     pub(crate) private: std::collections::HashSet<u32>,
+    /// Cells that are not code but which code refers to: a dictionary or a
+    /// closure, say, in data given to code/eval. Code is never reclaimed
+    /// and the collector does not look inside it, so these are roots, and
+    /// like the code they are kept for good.
+    pub(crate) held: std::collections::HashSet<u32>,
     /// The texts that definitions came from, and where in them each global
     /// was defined: name -> (file, start, end), in bytes.
     pub(crate) files: Vec<(String, String)>,
@@ -169,6 +174,7 @@ impl Vm {
             global_ids: HashMap::new(),
             aliases: HashMap::new(),
             private: Default::default(),
+            held: Default::default(),
             files: Vec::new(),
             defs: HashMap::new(),
             cur_form: None,
@@ -616,7 +622,8 @@ impl Vm {
             self.io.cancel(ticket);
         }
         let scheduled = self.scheds.iter().flatten().flat_map(|s| s.roots());
-        self.heap.collect(registers.into_iter().chain(self.globals.iter().copied()).chain(scheduled));
+        let held = self.held.iter().map(|&cell| Word::cell(cell));
+        self.heap.collect(registers.into_iter().chain(self.globals.iter().copied()).chain(held).chain(scheduled));
         // An address nothing refers to any more is closed, and its slot
         // can be given out again.
         for (slot, serial) in std::mem::take(&mut self.heap.dead_addrs) {

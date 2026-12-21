@@ -275,3 +275,26 @@ fn a_match_clause_body_is_in_tail_position() {
     };
     assert_eq!(run(200_000), run(1000));
 }
+
+#[test]
+fn values_in_evaluated_code_are_kept() {
+    // Data given to code/eval can hold a value with no written form. The
+    // code then refers to the value itself, and the collector does not
+    // look inside code: unless the machine holds the value it is freed,
+    // and the code is left pointing at whatever uses its cell next.
+    // A dictionary, quoted, with nothing else referring to it:
+    assert_eq!(
+        ok("(define d (dict/put (dict/put () 1 \"one\") 2 \"two\"))
+            (define g (code/eval (list 'lambda '() (list 'quote d))))
+            (define d ())
+            (list (type/of (g)) (dict/get (g) 1 ()) (dict/get (g) 2 ()))"),
+        "(dict \"one\" \"two\")"
+    );
+    // A function, where the name of one would be:
+    assert_eq!(
+        ok("(define g (code/eval (list 'lambda '() (list (lambda (x) (str/concat \"hello \" x)) \"world\"))))
+            (list (g) (g))"),
+        "(\"hello world\" \"hello world\")"
+    );
+    assert_eq!(ok("(code/eval (list (lambda (x) (* x 2)) 21))"), "42");
+}

@@ -1291,9 +1291,19 @@ way, and also remembers the string as the source of whatever it defines,
 filed under `name`. A tool that lets someone type a definition uses it, so
 that `sys/source` and the browser can show the definition afterwards.
 
+Data made by a program can hold what text cannot: a function itself, where
+its name would be, or a dictionary.
+
+```lisp
+(code/eval (list (lambda (x) (* x 2)) 21))     ; => 42
+(define table (dict/put () :answer 42))
+(define lookup (code/eval (list :lambda '(key) (list :dict/get (list :quote table) :key 0))))
+(lookup :answer)                          ; => 42
+```
+
 Redefining a function with `code/eval` while a program runs changes what later
-calls do. Code made by `code/eval` is never reclaimed, so do not evaluate fresh
-text in an endless loop.
+calls do. Code made by `code/eval` is never reclaimed, and neither is a value
+it holds like these, so do not evaluate fresh text in an endless loop.
 
 `(code/gensym)` gives a symbol that is different from every other.
 

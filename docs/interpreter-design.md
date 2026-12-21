@@ -174,6 +174,15 @@ it. Permanent cells come from blocks appended to the heap, so code gets
 ever-increasing indices in the order it is produced. The debug tables rely
 on that.
 
+Quoted data and literals are copied into permanent cells with the code.
+One kind of value cannot be: a dictionary, a function, a continuation or
+an address that a program put into data and gave to `code/eval`. The code
+refers to the value itself, in the ordinary heap, where the collector
+would never find the reference. So the machine keeps a set of such cells
+and marks from it at every collection. They are kept for as long as the
+code is, which is for good. Before this the value was freed and the code
+went on pointing at its cell, which soon held something else.
+
 ## Layer 4: the machine
 
 Four registers:
@@ -333,8 +342,8 @@ reclaimed by a conventional collector, with one rule that keeps it simple:
 
 > The collector runs only between machine steps.
 
-At that moment every live reference is in a register, the global table or
-the scheduler. A step that is building something never has to protect it
+At that moment every live reference is in a register, the global table,
+the scheduler, or the set of values that code refers to (below). A step that is building something never has to protect it
 from the collector, which removes the most common source of bugs in a
 hand-written collector. Allocation never collects; if the free list runs
 out mid-step, the heap grows.
@@ -513,7 +522,8 @@ Figures from a release build on x86-64 Linux:
   to trust. Every collection re-marks everything live, so a program with a
   great deal of long-lived data pays for it repeatedly.
 - **Permanent code.** The collector skips it entirely, but anything made by
-  `code/eval`, `code/load` or `code/reload` is never reclaimed. Each edit
+  `code/eval`, `code/load` or `code/reload` is never reclaimed, and neither
+  is a dictionary or function that data given to `code/eval` held. Each edit
   accepted in the browser leaves the old definition's code behind.
 
 ## Reading order

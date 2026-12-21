@@ -900,6 +900,14 @@ impl Vm {
             return Ok(self.heap.alloc_float(self.heap.float(d)));
         }
         if !self.heap.is(d, PAIR) {
+            // A dictionary, a closure, a continuation or an address, in
+            // data given to code/eval. It has no written form to copy, so
+            // the code refers to the value itself. The collector does not
+            // look inside code, and would free it: the machine holds it
+            // from now on.
+            if d.is_cell() && !self.heap.is_perm(d) {
+                self.held.insert(d.index() as u32);
+            }
             return Ok(d);
         }
         let mut items = self.items(d)?;
