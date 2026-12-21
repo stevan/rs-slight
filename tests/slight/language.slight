@@ -41,6 +41,11 @@
 (run-tests (list
     (diag "keywords")
     (is :foo 'foo ":name is a quoted symbol")
+    (is '(:fg :red) (list 'fg 'red) "and inside a quoted list it is the symbol")
+    (is '(:a (:b "c" :d) 1) '(a (b "c" d) 1) "at any depth")
+    (is (list :a (list :b)) '(a (b)) "outside a quote it quotes, as before")
+    (is (car '('x :y)) (list 'quote 'x) "a quote inside a quote is still written out")
+    (is (code/parse "'(:fg :red)") (list 'quote '(fg red)) "code/parse reads it the same way")
 
     (diag "when")
     (is (when #true 1 2 3) 3 "when runs its body")

@@ -55,13 +55,15 @@
 (defun list/foldl (acc f lst)
     (match lst
         (()            acc)
-        ((x ...rest)   (list/foldl (f acc x) f rest))))
+        ((x ...rest)   (list/foldl (f acc x) f rest))
+        (other (ctl/perform (list/list :error :not-a-list other)))))
 
 ;; (list/foldr acc f lst) calls (f x acc) for each item from the right.
 (defun list/foldr (acc f lst)
     (match lst
         (()            acc)
-        ((x ...rest)   (f x (list/foldr acc f rest)))))
+        ((x ...rest)   (f x (list/foldr acc f rest)))
+        (other (ctl/perform (list/list :error :not-a-list other)))))
 
 ;; (list/length lst) is the number of items.
 (defun list/length (lst)
@@ -81,7 +83,8 @@
 (defun list/join (sep lst)
     (match lst
         (()                ())
-        ((first ...rest)   (list/foldl first (lambda (acc x) (str/concat acc sep x)) rest))))
+        ((first ...rest)   (list/foldl first (lambda (acc x) (str/concat acc sep x)) rest))
+        (other (ctl/perform (list/list :error :not-a-list other)))))
 
 ;; (list/sum lst) adds up a list of numbers.
 (defun list/sum (lst) (list/foldl 0 math/+ lst))
@@ -89,49 +92,76 @@
 ;; (list/product lst) multiplies a list of numbers together.
 (defun list/product (lst) (list/foldl 1 math/* lst))
 
-;; (list/map f lst) is the list of (f x) for each item.
+;; (list/map f lst) is the list of (f x) for each item. f is called on the
+;; items in order, first to last.
 (defun list/map (f lst)
-    (list/foldr () (lambda (x acc) (list/cons (f x) acc)) lst))
+    (match lst
+        (()            ())
+        ((x ...rest)   (let y (f x))
+                       (list/cons y (list/map f rest)))
+        (other (ctl/perform (list/list :error :not-a-list other)))))
 
-;; (list/grep f lst) keeps the items for which (f x) is #true.
+;; (list/grep f lst) keeps the items for which (f x) is #true. f is called
+;; on the items in order.
 (defun list/grep (f lst)
-    (list/foldr () (lambda (x acc) (if (type/true? (f x)) (list/cons x acc) acc)) lst))
+    (match lst
+        (()            ())
+        ((x ...rest)   (if (type/true? (f x))
+                           (list/cons x (list/grep f rest))
+                           (list/grep f rest)))
+        (other (ctl/perform (list/list :error :not-a-list other)))))
 
-;; (list/filter f lst) drops the items for which (f x) is #true.
+;; (list/filter f lst) drops the items for which (f x) is #true. f is
+;; called on the items in order.
 (defun list/filter (f lst)
-    (list/foldr () (lambda (x acc) (if (type/false? (f x)) (list/cons x acc) acc)) lst))
+    (match lst
+        (()            ())
+        ((x ...rest)   (if (type/false? (f x))
+                           (list/cons x (list/filter f rest))
+                           (list/filter f rest)))
+        (other (ctl/perform (list/list :error :not-a-list other)))))
 
-;; (list/skip n lst) is the list without its first n items.
+;; (list/skip n lst) is the list without its first n items. A list with
+;; fewer is the error (error list-too-short k), k being how many it was
+;; short by.
 (defun list/skip (n lst)
     (if (cmp/== n 0) lst
         (match lst
-            ((_ ...rest)  (list/skip (math/dec n) rest)))))
+            ((_ ...rest)  (list/skip (math/dec n) rest))
+            (()           (ctl/perform (list/list :error :list-too-short n)))
+            (other (ctl/perform (list/list :error :not-a-list other))))))
 
-;; (list/take n lst) is the first n items.
+;; (list/take n lst) is the first n items. A list with fewer is the error
+;; (error list-too-short k), k being how many it was short by.
 (defun list/take (n lst)
     (if (cmp/== n 0) ()
         (match lst
-            ((x ...rest)  (list/cons x (list/take (math/dec n) rest))))))
+            ((x ...rest)  (list/cons x (list/take (math/dec n) rest)))
+            (()           (ctl/perform (list/list :error :list-too-short n)))
+            (other (ctl/perform (list/list :error :not-a-list other))))))
 
 ;; (list/nth i lst) is the item at position i, counting from 0; () if the
 ;; list is too short.
 (defun list/nth (i lst)
     (match lst
         (()            ())
-        ((x ...rest)   (if (cmp/== i 0) x (list/nth (math/dec i) rest)))))
+        ((x ...rest)   (if (cmp/== i 0) x (list/nth (math/dec i) rest)))
+        (other (ctl/perform (list/list :error :not-a-list other)))))
 
 ;; (list/find f lst) is the first item for which (f x) is true, or ().
 (defun list/find (f lst)
     (match lst
         (()            ())
-        ((x ...rest)   (if (f x) x (list/find f rest)))))
+        ((x ...rest)   (if (f x) x (list/find f rest)))
+        (other (ctl/perform (list/list :error :not-a-list other)))))
 
 ;; (list/member? x lst) is whether x is one of the items.
 (defun list/member? (x lst)
     (match lst
         (()            #false)
         ((^x ..._)     #true)
-        ((_ ...rest)   (list/member? x rest))))
+        ((_ ...rest)   (list/member? x rest))
+        (other (ctl/perform (list/list :error :not-a-list other)))))
 
 ;; (list/range start end step) counts from start to end. Both ends are
 ;; included when the step lands on end.
@@ -150,7 +180,8 @@
     (match table
         (()                     :not-found)
         (((^k value ..._) ..._) value)
-        ((_ ...rest)            (list/lookup k rest))))
+        ((_ ...rest)            (list/lookup k rest))
+        (other (ctl/perform (list/list :error :not-a-list other)))))
 
 ;; -----------------------------------------------------------------------------
 ;; dict/

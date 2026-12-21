@@ -165,7 +165,8 @@ fn each_source_keeps_its_own_name_and_lines() {
     let lines: Vec<&str> = error.lines().map(str::trim).collect();
     assert_eq!(lines[0], "unhandled: (error not-a-pair 1)");
     assert_eq!(lines[1], "in third-line (lib:3)");
-    assert!(lines[2].starts_with("in lambda (Prelude:"), "{lines:?}");
+    // map is a function of its own, not a lambda handed to a fold
+    assert!(lines[2].starts_with("in list/map (Prelude:"), "{lines:?}");
 }
 
 #[test]

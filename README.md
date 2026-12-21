@@ -51,7 +51,7 @@ library. Anything after `--` is given to the program as the list `@ARGV`.
 
 | Form | Meaning |
 |---|---|
-| `(quote x)`, `'x`, `:name` | data; `:name` is a quoted symbol |
+| `(quote x)`, `'x`, `:name` | data; `:name` is a quoted symbol, and inside a quoted list just the symbol: `'(:fg :red)` is `(fg red)` |
 | `(if test then [else])` | only `#false` and `()` are false |
 | `(lambda (params) body ...)` | a closure |
 | `(lambda name (params) body ...)` | a closure that can call itself as `name` |

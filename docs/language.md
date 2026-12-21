@@ -71,6 +71,7 @@ name  list?  proc/send  ; symbols: any run of characters without spaces or ( ) '
 (f a b)                 ; a list; evaluated, it is a call
 'x                      ; the same as (quote x)
 :x                      ; also (quote x): a symbol used as a name for itself
+'(:x :y)                ; inside a quote it is just the symbol: the list (x y)
 ; from a semicolon to the end of the line is a comment
 ```
 
@@ -565,7 +566,15 @@ is an error list.
 
 Kinds the machine raises include `unbound`, `not-callable`, `arity`,
 `not-a-pair`, `not-a-number`, `not-a-string`, `not-comparable`, `syntax`,
-`io` and `dead-continuation`.
+`io` and `dead-continuation`. The list functions raise `not-a-list` for
+something that is not one, and `take` and `skip` raise `list-too-short`
+with how many items were missing. A `match` that nothing fits raises
+`no-match`.
+
+```lisp
+(try (lambda () (map inc 5)) (lambda (e) e))        ; => (error not-a-list 5)
+(try (lambda () (take 3 '(1))) (lambda (e) e))      ; => (error list-too-short 2)
+```
 
 An error that nothing catches ends the program with a stack trace; see
 [When something goes wrong](#when-something-goes-wrong).
@@ -1415,16 +1424,11 @@ took. `--profile` shows which functions the machine's steps were spent in.
   unhandled effect.
 - **`0` and `""` are true.** Only `#false` and `()` are false.
 - **`filter` removes** what matches; `grep` keeps it.
-- **`map` works from the end of the list.** Its function is called on the
-  last item first. The result is in order; anything the function prints
-  is not.
 - **A bare name in a pattern always binds.** `(match x (limit ...))` fits
   anything and calls it `limit`. To compare with a variable write
   `^limit`.
 - **`match` raises when nothing fits; `recv` drops the message and takes
   the next.**
-- **A list function given something that is not a list** raises
-  `(error no-match value)`.
 - **A child nobody joins is held.** Its result stays with its parent
   until the parent ends, unless the `fork` was written where its value is
   thrown away, or the child was detached.
@@ -1432,8 +1436,6 @@ took. `--profile` shows which functions the machine's steps were spent in.
   reply at an address: `proc/ask` does.
 - **A quoted list is not evaluated inside.** `'(1 (+ 1 1))` contains the
   list `(+ 1 1)`, not `2`. Use `list` when parts must be computed.
-- **A `:name` inside a quoted list is still `(quote name)`.** Write plain
-  symbols there: `'(fg red)`, not `'(:fg :red)`.
 - **A handler that swallows every effect breaks processes inside it.** It
   would intercept `proc/send` and `proc/recv` as well. Pass on what you do not
   handle, as `try` does.
