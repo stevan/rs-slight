@@ -142,37 +142,73 @@ and booleans.
 
 ## Definitions and bindings
 
-`define` and top-level `defun` make globals. A global can be redefined, and
+`let` and `define` are the same word: `(let name value)` gives a value a
+name. `defun` does it for a function. Where the form is written decides
+how long the name lasts.
+
+**At top level** the name is a global. A global can be redefined, and
 functions find each other through the global table, so order of definition
-does not matter.
+does not matter. The form's own value is the name.
 
 ```lisp
 (define greeting "hello")
+(let times 3)
 (defun shout (s) (concat (str/uc s) "!"))
 (shout greeting)        ; => "HELLO!"
+times                   ; => 3
+(let times 4)           ; => times
 ```
 
-`let` binds a name for the rest of the sequence it appears in: the rest of
-a function body, a `do`, or a clause.
+**Inside a body** the name lasts for the rest of the sequence the form is
+in: the rest of a function body, a `do`, or a clause. Nothing outside can
+see it.
 
 ```lisp
 (defun area (w h)
     (let a (* w h))
-    (let label (concat w " by " h))
+    (define label (concat w " by " h))
     (list label a))
 (area 3 4)              ; => ("3 by 4" 12)
 ```
 
-A later `let` of the same name hides the earlier one; it does not change it.
+A later binding of the same name hides the earlier one; it does not change
+it. A function made in between still has the earlier one.
 
 ```lisp
-(do (let x 1)
+(defun both ()
+    (let x 1)
     (let f (lambda () x))
     (let x 2)
-    (list x (f)))       ; => (2 1)
+    (list x (f)))
+(both)                  ; => (2 1)
 ```
 
-`do` runs forms in order and gives the value of the last.
+A name can only be used after the form that binds it. Code that uses one
+before, when no global has that name, is refused when it is loaded:
+
+```lisp
+(try (lambda ()
+        (code/eval '(defun early ()
+                        (let show (lambda () size))
+                        (let size 1)
+                        (show))))
+     caddr)   ; => "size is bound later in this body; code before it cannot see it"
+```
+
+`show` is made before `size` has a value, and nothing is ever added to
+what a function captured, so it could not work. Put the `let` first.
+
+`do` runs forms in order and gives the value of the last. A `do` at top
+level is still top level: a `let` in it makes a global. The body of
+anything else there, a `when` for one, is a body, and a `let` in it ends
+with it.
+
+```lisp
+(do (let width 80) (let height 24))
+(when (> width 40) (let wide #true) wide)        ; => #t
+(list width height)                              ; => (80 24)
+(try (lambda () wide) cadr)                      ; => unbound
+```
 
 ## Names and namespaces
 
@@ -289,6 +325,45 @@ only there. It can call itself, and it sees the names bound before it.
     (defun go (i acc) (if (> i n) acc (go (inc i) (cons i acc))))
     (go 1 ()))
 (count-down 4)                       ; => (4 3 2 1)
+```
+
+Local functions written one after another, with nothing between them, are
+a group: each can use every other, whichever comes first, to call it or to
+hand it to something.
+
+```lisp
+(defun parity (n)
+    (defun even? (n) (if (== n 0) :even (odd? (dec n))))
+    (defun odd? (n) (if (== n 0) :odd (even? (dec n))))
+    (even? n))
+(parity 7)                           ; => odd
+
+(defun squares (xs)
+    (defun all (xs) (map square xs))
+    (defun square (x) (* x x))
+    (all xs))
+(squares (list 1 2 3))               ; => (1 4 9)
+```
+
+Any other form between two local functions ends the group. Those after it
+see those before it, as they see any name bound before them, but not the
+other way round:
+
+```lisp
+(defun report (n)
+    (defun double (x) (* 2 x))
+    (let limit (double n))
+    (defun clip (x) (if (> x limit) limit (double x)))
+    (list (clip 1) (clip n)))
+(report 3)                           ; => (2 6)
+
+(try (lambda ()
+        (code/eval '(defun broken ()
+                        (defun first () (second))
+                        (let between 1)
+                        (defun second () between)
+                        (first))))
+     caddr)   ; => "second is bound later in this body; code before it cannot see it"
 ```
 
 An anonymous function can also be given a name for calling itself:
@@ -1413,14 +1488,18 @@ took. `--profile` shows which functions the machine's steps were spent in.
   `(+ 1 (+ 2 3))` or `(sum (list 1 2 3))`.
 - **Process, string, dictionary and I/O functions have no short names.**
   It is `proc/send` and `str/len`, never `send` or `len`.
-- **`let` at top level does not last.** It binds for the rest of its own
-  form only. Use `define` for something later forms need.
-- **A closure does not see later bindings.** It captures the names that
-  existed when it was made.
-- **`define` is only for the top level.** Inside a function use `let`, or
-  `defun` for a local function.
-- **Local functions cannot call each other in a circle.** Each sees only
-  what was bound before it. Make them top-level functions if they must.
+- **A name cannot be used before the form that binds it.** A function
+  captures the names that exist when it is made, and nothing is added to
+  them afterwards, so `(let g (lambda () y))` followed by `(let y 1)` can
+  never work. It is refused when the code is loaded: `y is bound later in
+  this body; code before it cannot see it`. If a global called `y` has a
+  value at that moment, the global is what is meant and nothing is
+  refused.
+- **A `let` between two local functions separates them.** Local functions
+  written one after another can call each other. With another form
+  between them, the earlier ones cannot see the later ones.
+- **A `let` in a top-level `do` is a global**, as one at top level is.
+  Under anything else, a `when` or a function, it is local.
 - **`(proc/self)` inside `fork` is the child.**
 - **Process and I/O calls need `proc/run`.** `(io/sleep 100)` at top level is an
   unhandled effect.

@@ -1078,6 +1078,12 @@ impl Vm {
                 }
                 (STR, STR) => return self.heap.str(a) == self.heap.str(b),
                 (FLOAT, FLOAT) => return self.heap.float(a) == self.heap.float(b),
+                // The same code over the same environment is the same
+                // function, in whichever cell: a local function is made
+                // anew each time one defined beside it names it.
+                (CLOSURE, CLOSURE) => {
+                    return self.heap.get(a, 0) == self.heap.get(b, 0) && self.heap.get(a, 1) == self.heap.get(b, 1);
+                }
                 _ => return false,
             }
         }

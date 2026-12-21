@@ -139,6 +139,12 @@ pub struct Vm {
     match_parts: Vec<Word>,
     /// The variables the pattern being resolved asks for with ^name.
     pub(crate) pattern_held: Vec<u32>,
+    /// The resolver's: the groups of local functions it is inside, innermost
+    /// last. Each is the length of the scope where the group began, and
+    /// its functions' names and LAMBDA nodes.
+    pub(crate) groups: Vec<(usize, Vec<(u32, Word)>)>,
+    /// The resolver's: names that forms of the bodies it is inside bind.
+    pub(crate) later: Vec<u32>,
     /// Schedulers made so far. An address names its scheduler by this, since
     /// a slot in `scheds` is used again.
     pub(crate) sched_serial: u32,
@@ -225,6 +231,8 @@ impl Vm {
             scheds: Vec::new(),
             match_parts: Vec::new(),
             pattern_held: Vec::new(),
+            groups: Vec::new(),
+            later: Vec::new(),
             sched_serial: 0,
             host: None,
         };
@@ -676,6 +684,24 @@ impl Vm {
             Some(OP_LAMBDA) => {
                 let closure = self.heap.alloc(CLOSURE, expr, env);
                 self.ret(closure);
+            }
+            Some(OP_IN) => {
+                // (IN depth expr): expr in the environment that many cells
+                // down. No frame. The resolver puts a LAMBDA here, for a
+                // local function named by one defined beside it, and the
+                // closure is made at once.
+                let depth = self.heap.get(rest, 0).as_int();
+                let inner = self.nth(rest, 1);
+                let mut cell = env;
+                for _ in 0..depth {
+                    cell = self.heap.get(cell, 1);
+                }
+                if self.heap.is(inner, PAIR) && self.heap.get(inner, 0) == Word::op(OP_LAMBDA) {
+                    let closure = self.heap.alloc(CLOSURE, inner, cell);
+                    self.ret(closure);
+                } else {
+                    self.eval(inner, cell);
+                }
             }
             Some(OP_DEFINE) => {
                 self.push_frame(K_DEF, &[self.heap.get(rest, 0)]);

@@ -181,3 +181,31 @@ fn long_traces_are_cut() {
     assert_eq!(lines[1], "in f40 (t:41)");
     assert_eq!(lines[25], "... 17 more");
 }
+
+#[test]
+fn local_functions_defined_side_by_side_are_each_named() {
+    // `second` is reached through a reference made inside `first`; each
+    // frame is still under its own function's name, and the function
+    // around them under its own.
+    let lines = trace(
+        "(defun outer (x)
+           (defun first (x)
+             (+ 1 (second x)))
+           (defun second (x)
+             (* 2 (third x)))
+           (defun third (x)
+             (+ 1 (car x)))
+           (list (first x)))
+         (outer 5)",
+    );
+    assert_eq!(
+        lines,
+        [
+            "unhandled: (error not-a-pair 5)",
+            "in third (t:7)",
+            "in second (t:5)",
+            "in first (t:3)",
+            "in outer (t:8)",
+        ]
+    );
+}
