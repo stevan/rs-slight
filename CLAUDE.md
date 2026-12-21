@@ -85,7 +85,6 @@ Keep clippy at zero warnings.
 - An empty list given to a widget as text is no text, not `"()"`.
 - `let` at top level lasts for its own form only. A script that needs a
   value in a later form uses `define`.
-- `filter` removes what matches; `grep` keeps it.
 - The reader has no dotted pairs. `(cons 1 2)` makes one.
 - An effect handled in `lib/Process.slight` costs about 110 machine steps
   and one handled in `src/sched.rs` about 3. Measure before putting

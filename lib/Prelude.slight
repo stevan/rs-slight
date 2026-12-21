@@ -101,24 +101,27 @@
                        (list/cons y (list/map f rest)))
         (other (ctl/perform (list/list :error :not-a-list other)))))
 
-;; (list/grep f lst) keeps the items for which (f x) is #true. f is called
-;; on the items in order.
-(defun list/grep (f lst)
-    (match lst
-        (()            ())
-        ((x ...rest)   (if (type/true? (f x))
-                           (list/cons x (list/grep f rest))
-                           (list/grep f rest)))
-        (other (ctl/perform (list/list :error :not-a-list other)))))
-
-;; (list/filter f lst) drops the items for which (f x) is #true. f is
-;; called on the items in order.
+;; (list/filter f lst) keeps the items for which (f x) is true, as `if`
+;; counts true. f is called on the items in order. grep is another name
+;; for it.
 (defun list/filter (f lst)
     (match lst
         (()            ())
-        ((x ...rest)   (if (type/false? (f x))
+        ((x ...rest)   (if (f x)
                            (list/cons x (list/filter f rest))
                            (list/filter f rest)))
+        (other (ctl/perform (list/list :error :not-a-list other)))))
+
+(alias list/grep list/filter)
+
+;; (list/remove f lst) drops the items for which (f x) is true, and keeps
+;; the rest: the opposite of list/filter.
+(defun list/remove (f lst)
+    (match lst
+        (()            ())
+        ((x ...rest)   (if (f x)
+                           (list/remove f rest)
+                           (list/cons x (list/remove f rest))))
         (other (ctl/perform (list/list :error :not-a-list other)))))
 
 ;; (list/skip n lst) is the list without its first n items. A list with
@@ -227,7 +230,8 @@
 (alias foldl list/foldl)       (alias foldr list/foldr)
 (alias length list/length)     (alias reverse list/reverse)   (alias append list/append)
 (alias sum list/sum)           (alias product list/product)
-(alias map list/map)           (alias grep list/grep)         (alias filter list/filter)
+(alias map list/map)           (alias filter list/filter)     (alias remove list/remove)
+(alias grep list/filter)
 (alias skip list/skip)         (alias take list/take)         (alias nth list/nth)
 (alias find list/find)         (alias member? list/member?)   (alias range list/range)
 (alias assoc list/assoc)       (alias lookup list/lookup)

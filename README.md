@@ -93,7 +93,7 @@ the slash, and the Prelude gives the most used ones a short name too:
 | `math/` | arithmetic and numeric functions; `math/PI` |
 | `cmp/` | `== != < <= > >=`, `eq?`, `ne?`, `not` |
 | `type/` | `type/of` and the predicates `nil? cons? str? num?` ... |
-| `list/` | pairs, and `map grep filter foldl foldr length reverse append take skip nth find range` ... |
+| `list/` | pairs, and `map filter remove grep foldl foldr length reverse append take skip nth find range` ... |
 | `str/` | `len sub split join concat repeat index-of starts-with pad-start uc lc repr to-sym` ... |
 | `dict/` | immutable maps: `get put del has? keys` |
 | `io/` | `print pprint now localtime`, and `sleep slurp spew read-line` inside a process |

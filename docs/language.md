@@ -468,8 +468,8 @@ The standard library, written in Slight (`lib/Prelude.slight`):
 
 ```lisp
 (map inc (list 1 2 3))                           ; => (2 3 4)
-(grep (lambda (x) (> x 1)) (list 1 2 3))         ; => (2 3)
-(filter (lambda (x) (> x 1)) (list 1 2 3))       ; => (1)
+(filter (lambda (x) (> x 1)) (list 1 2 3))       ; => (2 3)
+(remove (lambda (x) (> x 1)) (list 1 2 3))       ; => (1)
 (foldl 0 + (list 1 2 3))                        ; => 6
 (foldr () cons (list 1 2 3))                    ; => (1 2 3)
 (length (list :a :b))                            ; => 2
@@ -484,7 +484,9 @@ The standard library, written in Slight (`lib/Prelude.slight`):
 (sum (list 1 2 3))                               ; => 6
 ```
 
-Note that `grep` keeps what matches and `filter` drops it. `foldl` calls
+`filter` keeps what its function says yes to and `remove` drops it; `grep`
+is another name for `filter`. `map`, `filter` and `remove` call their
+function on the items in order. `foldl` calls
 `(f acc x)` from the left and runs in constant space; `foldr` calls
 `(f x acc)` from the right.
 
@@ -1423,7 +1425,6 @@ took. `--profile` shows which functions the machine's steps were spent in.
 - **Process and I/O calls need `proc/run`.** `(io/sleep 100)` at top level is an
   unhandled effect.
 - **`0` and `""` are true.** Only `#false` and `()` are false.
-- **`filter` removes** what matches; `grep` keeps it.
 - **A bare name in a pattern always binds.** `(match x (limit ...))` fits
   anything and calls it `limit`. To compare with a variable write
   `^limit`.
