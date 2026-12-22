@@ -178,7 +178,7 @@ builtins! {
     Apply "ctl/apply" 2, "(ctl/apply f arguments)", "Call f with the items of a list as its arguments.";
 
     // sched/: the host half of the process scheduler. See lib/Process.slight.
-    SchedNew "sched/new" 0, "(sched/new)", "A new scheduler. Internal to the process library.";
+    SchedNew "sched/new" 1, "(sched/new share)", "A new scheduler. Its processes may each take share steps before the others have a turn, or with () run until they perform an effect. Internal to the process library.";
     SchedFree "sched/free" 1, "(sched/free s)", "Discard a scheduler. Internal to the process library.";
     SchedRun "sched/run" 1, "(sched/run s)", "Run processes until one performs an effect the host does not handle. Gives (pid effect k), or poll when I/O should be checked, or () when nothing can run. Internal to the process library.";
     SchedSpawn "sched/spawn" 3, "(sched/spawn s pid thunk)", "Register a process and queue it. Internal to the process library.";
@@ -880,7 +880,7 @@ impl Vm {
                 return Err(Fault::Raise(payload));
             }
 
-            B::SchedNew => self.sched_new(),
+            B::SchedNew => self.sched_new(x)?,
             B::SchedFree => self.sched_free(x)?,
             B::SchedRun => return self.sched_run(x),
             B::SchedSpawn => self.sched_spawn(x, y, z)?,

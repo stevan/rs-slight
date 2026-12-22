@@ -80,7 +80,8 @@ sends it a message.
 
 That is why the browser stays alive while an expression typed at the input
 line runs, or never finishes. It is also why a loop that never performs an
-effect freezes it: scheduling is cooperative, and there is no preemption.
+effect freezes it: scheduling is cooperative unless `proc/run` is
+given a share of steps, and the browser does not give one yet.
 
 Two exceptions run in the browser's own process, because they are quick:
 accepting an edit (`sys/edit-source`, `code/reload`), and saving the file

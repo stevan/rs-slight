@@ -100,6 +100,9 @@ pub struct Special {
     pub error: u32,
 }
 
+/// How often, in steps, the run loop looks for an interrupt.
+const TICK: u64 = 4096;
+
 pub struct Vm {
     pub heap: Heap,
     pub(crate) symbols: Vec<String>,
@@ -149,6 +152,10 @@ pub struct Vm {
     /// each size of step may do that only once.
     pub reserve: usize,
     pub steps: u64,
+    /// The step at which to look up from the program: to see whether it has
+    /// been interrupted, and whether a process has had its share. Never
+    /// more than TICK away.
+    pub(crate) next_tick: u64,
     /// When set, counts machine steps by the function whose code is being
     /// evaluated. Slow; for finding out where a program spends its steps.
     pub profile: Option<HashMap<String, u64>>,
@@ -272,6 +279,7 @@ impl Vm {
             gc_stress: false,
             reserve: RESERVE,
             steps: 0,
+            next_tick: 0,
             profile: None,
             out: Box::new(std::io::stdout()),
             rng: std::time::SystemTime::now()
@@ -642,19 +650,32 @@ impl Vm {
             }
             free_before = self.heap.free_count();
             self.steps += 1;
-            if self.steps & 0xfff == 0 && self.io.interrupted() {
-                self.fault_site = Word::NIL;
-                let trace = self.trace(Word::NIL, self.k, self.m);
-                self.io.clear_interrupt();
-                self.k = Word::NIL;
-                self.m = Word::NIL;
-                self.ret(Word::NIL);
-                return Err(format!("interrupted{}", trace.join("")));
+            let mut overrun = None;
+            if self.steps >= self.next_tick {
+                if self.io.interrupted() {
+                    self.fault_site = Word::NIL;
+                    let trace = self.trace(Word::NIL, self.k, self.m);
+                    self.io.clear_interrupt();
+                    self.k = Word::NIL;
+                    self.m = Word::NIL;
+                    self.ret(Word::NIL);
+                    return Err(format!("interrupted{}", trace.join("")));
+                }
+                self.next_tick = self.steps + TICK;
+                overrun = self.overrun();
             }
             if self.profile.is_some() {
                 self.profile_step();
             }
-            let result = if self.returning { self.step_return() } else { self.step_eval() };
+            let result = if let Some(scheduler) = overrun {
+                // This step goes on stopping the process, and not on what
+                // it was about to do.
+                self.preempt_under(scheduler, self.c).map(|()| None)
+            } else if self.returning {
+                self.step_return()
+            } else {
+                self.step_eval()
+            };
             match result {
                 Ok(None) => {}
                 Ok(Some(value)) => return Ok(value),
@@ -1143,11 +1164,62 @@ impl Vm {
         Ok(())
     }
 
-    /// Take the running process off its scheduler, wherever it is: detach
-    /// everything above the nearest live one as one continuation, however
+    /// The scheduler whose process is running, if a handler is one that is
+    /// still there.
+    pub(crate) fn live_scheduler(&self, handler: Word) -> Option<&crate::sched::Sched> {
+        self.scheds.get(handler.as_imm(SUB_SCHED)? as usize)?.as_ref()
+    }
+
+    /// The nearest scheduler running this, as the cell of m it is in.
+    pub(crate) fn nearest_scheduler(&self) -> Option<Word> {
+        let mut cell = self.m;
+        while cell != Word::NIL {
+            if self.live_scheduler(self.heap.get(self.heap.get(cell, 0), 0)).is_some() {
+                return Some(cell);
+            }
+            cell = self.heap.get(cell, 1);
+        }
+        None
+    }
+
+    /// A tick: whether some scheduler running this gives its processes a
+    /// share of steps, and this one has had more. Gives the cell of m it is
+    /// in: the outermost, when one runs inside another, since stopping that
+    /// one's process stops everything inside it.
+    ///
+    /// A process is only stopped as it returns a value, when its frames are
+    /// all there is to keep. That is never many steps off, so if this is
+    /// not such a moment the next step is looked at instead. Otherwise the
+    /// next tick is moved up to when the first share runs out.
+    #[cold]
+    fn overrun(&mut self) -> Option<Word> {
+        if !self.scheds.iter().flatten().any(|sched| sched.share.is_some()) {
+            return None;
+        }
+        if !self.returning {
+            self.next_tick = self.steps + 1;
+            return None;
+        }
+        let (mut found, mut cell, mut next) = (None, self.m, self.next_tick);
+        while cell != Word::NIL {
+            let handler = self.heap.get(self.heap.get(cell, 0), 0);
+            if let Some(end) = self.live_scheduler(handler).and_then(|sched| sched.share_ends()) {
+                if self.steps >= end {
+                    found = Some(cell);
+                } else {
+                    next = next.min(end);
+                }
+            }
+            cell = self.heap.get(cell, 1);
+        }
+        self.next_tick = next;
+        found
+    }
+
+    /// Take the running process off a scheduler, given as the cell of m it
+    /// is in: detach everything above that as one continuation, however
     /// many handlers the process is inside, and be left where the scheduler
-    /// was called from. Gives the scheduler and the continuation; or
-    /// nothing, with nothing changed, if no scheduler is running this.
+    /// was called from. Gives the scheduler and the continuation.
     ///
     /// Nothing is performed, so the handlers in between do not hear of it.
     ///
@@ -1161,23 +1233,16 @@ impl Vm {
     ///
     /// Only sched.rs holds a continuation of several segments. None is
     /// given to a program, so `resume` and ctl/trace do not know of them.
-    pub(crate) fn detach_process(&mut self) -> Option<(Word, Word)> {
-        let (mut last, mut cell) = (Word::NIL, self.m);
-        let (scheduler, entry) = loop {
-            if cell == Word::NIL {
-                return None;
-            }
-            let entry = self.heap.get(cell, 0);
-            let handler = self.heap.get(entry, 0);
-            if handler.as_imm(SUB_SCHED).is_some_and(|slot| matches!(self.scheds.get(slot as usize), Some(Some(_)))) {
-                break (handler, entry);
-            }
-            last = cell;
-            cell = self.heap.get(cell, 1);
-        };
-        let handler = if last == Word::NIL {
+    pub(crate) fn detach_process(&mut self, cell: Word) -> (Word, Word) {
+        let entry = self.heap.get(cell, 0);
+        let scheduler = self.heap.get(entry, 0);
+        let handler = if cell == self.m {
             scheduler
         } else {
+            let mut last = self.m;
+            while self.heap.get(last, 1) != cell {
+                last = self.heap.get(last, 1);
+            }
             self.heap.set(last, 1, Word::NIL);
             self.heap.alloc(EXT, scheduler, self.m)
         };
@@ -1186,7 +1251,7 @@ impl Vm {
         self.m = self.heap.get(cell, 1);
         self.heap.free(entry);
         self.heap.free(cell);
-        Some((scheduler, continuation))
+        (scheduler, continuation)
     }
 
     /// Put back what `detach_process` cut off, if there is any, on top of
@@ -1204,6 +1269,11 @@ impl Vm {
         }
         self.heap.set(last, 1, self.m);
         self.m = segments;
+        // One of the segments may be a scheduler inside this one, whose
+        // process had also had its share. Look at the next step. Left until
+        // this scheduler's own share ended, the outer would be stopped
+        // again then, and the inner one never.
+        self.next_tick = self.steps + 1;
     }
 }
 

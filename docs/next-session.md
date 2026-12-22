@@ -6,13 +6,10 @@ test, and lists the mistakes already made.
 
 **Next, in order.**
 
-1. [Preemption](#preemption): a choice for each program. **Started:** a
-   process can be stopped inside handlers; what is left is the step budget
-   and the switch
-2. [Typed arrays](#typed-arrays): immutable, bytes first
-3. [Process-owned handles](#process-owned-handles): closed when their
+1. [Typed arrays](#typed-arrays): immutable, bytes first
+2. [Process-owned handles](#process-owned-handles): closed when their
    process ends
-4. [Networking](#networking): needs 2 and 3
+3. [Networking](#networking): needs 1 and 2
 
 **Deferred**
 
@@ -23,58 +20,6 @@ test, and lists the mistakes already made.
 
 - [What is built](#what-is-built), and where each part is described
 - [Decisions already made](#decisions-already-made)
-
-## Preemption
-
-**Decided:** it should be a choice. A program picks whether its processes
-are preempted, per `proc/run` or per scheduler. Not on by default without
-being asked for, and not absent.
-
-**Why it is cheap.** The machine's whole state between steps is in four
-registers. A process stopped at a moment when it is returning a value
-needs nothing new to describe it: what is left is its frames, resumed with
-that value, which is what a continuation already is. So preempting is
-doing what `(proc/yield)` does, after a budget of steps, at the next
-return. The run loop in `src/machine.rs` already checks a counter every
-4,096 steps for the interrupt flag; `sched_dispatch` in `src/sched.rs`
-already has the yield path.
-
-**Why it is safe.** No mutation and no shared state: a process cannot
-observe being interrupted. Erlang preempts on the same grounds.
-
-**Done: stopping a process inside handlers.** A process in a `try` is
-more than one segment above its scheduler. `Vm::preempt` in `src/sched.rs`
-detaches them all as one continuation and puts the process at the back of
-the queue. `(sched/preempt)` calls it, for the tests; nothing else does
-yet. How it works is in
-[scheduler-design.md](scheduler-design.md#stopping-a-process-inside-handlers).
-
-**What is left:** calling `preempt` from the run loop, at a return, when a
-process has used up its steps; the switch that asks for it; and tests that
-a process that never performs an effect no longer stops the others. It is
-also half of what tagged effects need, which would remove the extra hop a
-`try` adds to every `proc/send`: `perform` would find a handler further
-down, and `resume` and `ctl/trace` would have to take a continuation of
-several segments, which they do not now.
-
-Do not do it by injecting a yield effect into the process. An inner
-handler would receive it: a generator using `list` as its handler would be
-handed a `(proc/yield)` it never asked for.
-
-**Where it is not safe: host state.** The screen buffer and its view
-(`tty/view`) are shared and mutable. A process preempted between setting a
-view and drawing lets another draw in the wrong place. The convention that
-one process owns the screen covers it, but with preemption it becomes a
-rule that matters. A way to mark a stretch as not to be interrupted may be
-wanted.
-
-**What it would allow.** The browser's keyboard process would keep getting
-turns during a runaway evaluation, so the browser could offer a key that
-kills it. A server would stay fair under one busy connection.
-
-**Open:** the size of the quantum, and what the switch looks like. The
-suggestion is 4,096 steps, which the run loop counts already, and an
-argument to `proc/run` with the same one to `sched/new` underneath.
 
 ## Typed arrays
 
@@ -170,8 +115,6 @@ files, the terminal and the scheduler.
   free; or data is delivered to its mailbox, as with Erlang's active
   sockets. Pull first was the suggestion; the event streams built for
   keys would support push later.
-- Whether a server is where the lack of preemption bites, and so whether
-  preemption should come first.
 
 ## Deferred: the browser
 
@@ -187,6 +130,10 @@ this up without asking.
   keep their state in small dictionaries with fixed keys and dispatch by
   hand. They are the obvious first users of records: a record of five
   slots takes 6 cells where the dictionary takes 91.
+- **A share of steps for the browser.** It calls `proc/run` without one, so
+  a typed expression that loops still freezes it. With one, its keyboard
+  process would keep getting turns, and a key could kill the evaluation.
+  Drawing must stay with one process.
 - Ask how editing in the browser has felt before building more on it.
 
 ## What is built
@@ -194,7 +141,7 @@ this up without asking.
 | | What | Described in |
 |---|---|---|
 | The core | The reader, resolver, machine, collector and one-shot continuations; `match` | [interpreter-design.md](interpreter-design.md) |
-| Processes | The scheduler, addresses, monitors, timers, `proc/ask`, joining several, detached children | [scheduler-design.md](scheduler-design.md) |
+| Processes | The scheduler, addresses, monitors, timers, `proc/ask`, joining several, detached children, a share of steps for each turn | [scheduler-design.md](scheduler-design.md) |
 | Records | Records with one parent, generic functions on up to four arguments, the next method, records in `match` | [records-design.md](records-design.md) |
 | The browser | Namespaces, names, users and source; a transcript, an input line, an editor | [browser-design.md](browser-design.md) |
 | Highlighting | A Sublime Text package | [its README](../editors/sublime/README.md) |
@@ -221,6 +168,8 @@ The design documents have the reasoning for most of these.
   afterwards raises `no-process`. Whoever was joining at the time, and any
   monitor, still hears `killed`.
 - `proc/join-race` takes the winner's result.
+- Preemption is a choice, made for each `proc/run` with a number of steps,
+  and off without one.
 
 **`match`**
 
@@ -249,6 +198,15 @@ None of these is the next task, but each came up and was set aside:
   passing since the scheduler's hot path moved to Rust; a program with a
   lot of long-lived data would still want one.
 - Tagged effects, so that a `try` does not add a hop to every `proc/send`.
+  Half of what they need is there: a continuation of several segments,
+  which preemption uses. `perform` would look further down for its
+  handler, and `resume` and `ctl/trace` would have to take such a
+  continuation, which they do not now.
+- A way to say that a stretch of a process is not to be interrupted. The
+  screen and its view (`tty/view`) are shared and mutable, so a process
+  stopped between setting a view and drawing lets another draw in the
+  wrong place. One process owning the screen, as the convention is, avoids
+  it.
 - A WebAssembly build of the core, and a browser host for it.
 - Porting ts-slight's remaining examples (the game of life, the window
   managers as a tiling workspace).

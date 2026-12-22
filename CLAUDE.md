@@ -78,6 +78,9 @@ Keep clippy at zero warnings.
 
 - **Do not run `git checkout -- .`, `git reset --hard` or `git clean`** to
   tidy up. A stray one nearly discarded uncommitted work.
+- A process given a share of steps (`(proc/run thunk 4096)`) can be stopped
+  between any two steps. A test or a program that takes `(proc/yield)` to
+  mean "the child has finished" is wrong there; wait for a message.
 - Arithmetic is binary: `(- a b c)` is an arity error.
 - `(proc/self)` inside `(fork ...)` is the child. Bind the parent's pid
   first.

@@ -277,22 +277,37 @@ fn children_nobody_joins_leave_nothing_behind() {
 }
 
 #[test]
+fn it_does_not_matter_where_a_process_is_stopped() {
+    // Every share from the least up, so that each step of the program that
+    // can be the last of a turn is.
+    let source = include_str!("slight/process.slight");
+    let definitions = &source[..source.find("(run-tests").unwrap()];
+    let mut vm = Vm::with_prelude();
+    vm.eval_str(definitions).unwrap();
+    let v = vm.eval_str("(let want (proc/run mixed)) (filter (lambda (share) (ne? (proc/run mixed share) want)) (range 16 80 1))");
+    let v = v.unwrap();
+    assert_eq!(vm.show(v), "()", "the shares that gave another answer");
+}
+
+#[test]
 fn stopping_a_process_leaves_nothing_behind() {
     // Stopped 20,000 times inside three handlers, with another process to
     // go first each time.
-    let run = |n: u32| {
+    let run = |n: u32, share: &str| {
         let mut vm = Vm::with_prelude();
         let v = vm
             .eval_str(&format!(
                 "(defun churn (n) (when (> n 0) (sched/preempt) (churn (dec n))))
                  (defun within (n) (try (lambda () (try (lambda () (try (lambda () (churn n) :done) list)) list)) list))
-                 (proc/run (lambda () (let p (fork (within {n}))) (within {n}) (proc/join p)))"
+                 (proc/run (lambda () (let p (fork (within {n}))) (within {n}) (proc/join p)){share})"
             ))
             .unwrap();
         assert_eq!(vm.show(v), "done");
         cells(&vm)
     };
-    assert_bounded("stops", run(2000), run(20000));
+    assert_bounded("stops", run(2000, ""), run(20000, ""));
+    // and again, stopped by the machine as well
+    assert_bounded("stops with a share", run(2000, " 50"), run(20000, " 50"));
 }
 
 #[test]

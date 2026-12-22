@@ -912,6 +912,7 @@ share nothing and communicate by sending each other messages.
 | Call | Meaning |
 |---|---|
 | `(proc/run thunk)` | run `thunk` as process 1 with everything it starts; gives its value |
+| `(proc/run thunk share)` | the same, stopping any process that takes more than `share` steps in one turn |
 | `(proc/spawn thunk)` | start a process; gives its pid |
 | `(fork body ...)` | the same, for a body written in place |
 | `(proc/self)`, `(proc/parent)` | this process's pid, and its parent's |
@@ -980,7 +981,8 @@ How processes behave:
 
 - **Scheduling is cooperative.** A process runs until it calls `proc/send`,
   `proc/recv`, `proc/yield`, `proc/join`, or an I/O function. A process that loops without
-  doing any of these stops everything else.
+  doing any of these stops everything else, unless `proc/run` is given a
+  share: see [A share of steps](#a-share-of-steps).
 - **Messages arrive in order** from any one sender. `proc/recv` takes the oldest
   message; there is no way to pick one out of the middle.
 - **Sending to a process that has finished** is not an error; the message
@@ -1010,7 +1012,8 @@ How processes behave:
   `(error unhandled effect)`, unless a handler is installed around
   `proc/run`: then the effect is passed out to it.
 - **A process may call `proc/run`.** The inner run has its own processes,
-  pids and timers, and while it runs nothing else of the outer one does.
+  pids and timers, and while it runs nothing else of the outer one does,
+  unless the outer one was given a share.
 
 ```lisp
 (proc/run (lambda ()
@@ -1038,6 +1041,38 @@ How processes behave:
           (try (lambda () (proc/join dropped)) cadr))))
 ; => (working wanted no-process)
 ```
+
+### A share of steps
+
+A number after the thunk is how many machine steps a process may take
+before the others have a turn. One that has taken them is stopped,
+wherever it is, put at the back of the queue, and later carries on as if
+nothing had happened.
+
+```lisp
+(defun forever () (forever))
+(proc/run (lambda ()
+    (let stuck (fork (forever)))
+    (io/sleep 5)
+    (proc/kill stuck)
+    :stopped) 4096)                   ; => stopped
+```
+
+- **It is off unless asked for.** Without a share that program never ends.
+- **4,096 is a good share.** It costs a busy program about a third of a
+  percent. A smaller one gives quicker turns and costs more.
+- **A process cannot tell.** No handler hears of it, and as nothing can be
+  changed there is nothing for another process to disturb. What can differ
+  is the order in which messages from different processes arrive.
+- **Do not count on turns.** Without a share, everything between two
+  effects happens before anyone else moves, and a program can come to lean
+  on that. With one it does not. Wait for a message or a `proc/join`, and
+  not for a `proc/yield` to have been long enough.
+- **The screen is the exception**, being shared and changed in place. Leave
+  drawing to one process.
+- **One call of a builtin is one step**, however long it takes.
+- A share under 16 is taken as 16. Anything but a whole number above nought
+  is `(error not-a-share value)`.
 
 ### Receiving by pattern
 

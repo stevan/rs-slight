@@ -44,6 +44,27 @@
         (:stop  n)
         (_      (sink (inc n)))))
 
+(defun spin () (spin))
+(defun spin-asking (ask) (ask) (spin-asking ask))
+(defun count-down (n) (if (== n 0) :done (count-down (dec n))))
+
+;; A bit of everything, with an answer that does not depend on who runs
+;; when: errors caught at two depths, a generator, a run inside, asks,
+;; joins, a dictionary, strings and floats.
+(defun mixed ()
+    (let server (proc/detach (fork (oracle 10))))
+    (let kids (map (lambda (i) (fork
+                      (try (lambda () (+ i (try (lambda () (car i)) (lambda (e) (raise (caddr e))))))
+                           (lambda (e) (list i (caddr e))))))
+                   '(1 2 3)))
+    (let values (match (handle (lambda () (perform :one) (perform :two) :end) list)
+                    ((a k) (match (resume k ()) ((b k) (list a b (resume k ())))))))
+    (let inner (proc/run (lambda () (sum (map proc/join (map (lambda (i) (fork (* i i))) '(1 2 3)))))))
+    (let asked (list (proc/ask server '(get)) (proc/ask server '(get))))
+    (list (proc/join-all kids) values inner asked
+          (dict/get (foldl () (lambda (d i) (dict/put d i (str/repeat "x" i))) '(1 2 3)) 3 ())
+          (* 1.5 (/ 1 4))))
+
 ;; Two processes that each note a step, stop, and note another, inside
 ;; whatever `within` puts round a body: what they noted, in order.
 (defun interleaved (within)
@@ -568,9 +589,9 @@
         42 "an unknown effect passes out through both")
 
     (diag "the scheduler value")
-    (is (type-of (sched/new)) :scheduler "has a type")
+    (is (type-of (sched/new ())) :scheduler "has a type")
     (is (try (lambda () (sched/run :not-one)) cadr) :not-a-scheduler "is checked")
-    (is (try (lambda () (let s (sched/new)) (sched/free s) (sched/run s)) cadr)
+    (is (try (lambda () (let s (sched/new ())) (sched/free s) (sched/run s)) cadr)
         :not-a-scheduler "cannot be used once freed")
     (is (try (lambda () (proc/run (lambda () (proc/join (fork (proc/send :nobody 1)))))) cadr)
         :not-a-pid "send to something that is not a pid kills the sender")
@@ -615,7 +636,7 @@
                   (proc/join (fork (perform (list :proc/demonitor)))))))
         (list #false #false)
         "cancelling or stopping nothing is not a mistake")
-    (is (try (lambda () (let s (sched/new)) (s (list :proc/recv) 5)) cadr)
+    (is (try (lambda () (let s (sched/new ())) (s (list :proc/recv) 5)) cadr)
         :no-process "the scheduler called by hand, with no process running, is an error")
 
     (diag "stopped from outside")
@@ -670,6 +691,47 @@
                   (proc/join outer))))
         '(inner outer)
         "in a run inside a run, the nearest scheduler takes the next turn")
+
+    (diag "a share of steps")
+    (is (proc/run (lambda () (let p (fork (spin))) (io/sleep 1) (proc/kill p) :stopped) 200)
+        :stopped "a process that never performs an effect does not stop the others")
+    (is (proc/run (lambda () (let p (fork (try (lambda () (try spin list)) list))) (io/sleep 1) (proc/kill p) :stopped) 200)
+        :stopped "nor inside handlers")
+    (is (proc/run (lambda () (let p (fork (spin-asking proc/self))) (io/sleep 1) (proc/kill p) :stopped) 200)
+        :stopped "nor one whose effects are answered at once, by the host")
+    (is (proc/run (lambda () (let p (fork (spin-asking proc/parent))) (io/sleep 1) (proc/kill p) :stopped) 200)
+        :stopped "or by the loop")
+    (is (proc/run (lambda () (let p (fork (proc/run spin))) (io/sleep 1) (proc/kill p) :stopped) 200)
+        :stopped "nor a run inside it that gives no share itself")
+    (is (proc/run (lambda ()
+            (let p (fork (proc/run (lambda () (let q (fork (spin))) (io/sleep 1) (proc/kill q) :inner) 100)))
+            (list (proc/join p) :outer)) 300)
+        '(inner outer) "a share inside a share")
+    (is (proc/run (lambda () (let p (fork (spin)))
+                             (let got (try (lambda () (proc/ask-within 1 p '(get))) cadr))
+                             (proc/kill p)
+                             got) 200)
+        :timeout "a time limit works on a process that is busy")
+    (is (proc/run (lambda () (count-down 3000)) 100) :done "alone, a process is stopped and carries on")
+    (is (proc/run (lambda ()
+            (let me (proc/self))
+            (fork (count-down 400) (proc/send me :long))
+            (fork (proc/send me :short))
+            (list (proc/recv) (proc/recv))) 100)
+        '(short long) "a short job does not wait for a long one")
+    (is (proc/run (lambda ()
+            (let me (proc/self))
+            (fork (count-down 400) (proc/send me :long))
+            (fork (proc/send me :short))
+            (list (proc/recv) (proc/recv))))
+        '(long short) "and does when no share is given")
+    (is (filter (lambda (share) (ne? (proc/run mixed share) (proc/run mixed))) '(16 17 19 23 40)) ()
+        "where it is stopped makes no difference to what a program works out")
+    (is (proc/run (lambda () (count-down 10) (proc/join (fork 5))) 1) 5 "a tiny share still gets things done")
+    (is (map (lambda (share) (try (lambda () (proc/run (lambda () 1) share)) cdr)) (list 0 -5 1.5 :lots))
+        '((not-a-share 0) (not-a-share -5) (not-a-share 1.5) (not-a-share lots))
+        "a share that is not one")
+    (is (proc/run (lambda () 1) ()) 1 "() is no share")
 
     (diag "a run inside a run")
     ;; Both loops poll one queue of finished I/O. The inner one used to be

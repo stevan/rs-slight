@@ -1,6 +1,8 @@
 ;; Processes, written on top of ctl/handle, ctl/perform and ctl/resume.
 ;;
 ;;   (proc/run thunk)      run thunk as process 1, and everything it spawns
+;;   (proc/run thunk share)   the same, stopping a process that takes more
+;;                         than share steps so that others have a turn
 ;;   (proc/spawn thunk)    start a process; gives its pid
 ;;   (fork body ...)       sugar for (proc/spawn (lambda () body ...))
 ;;   (proc/detach pid)     say that nobody will join a child; gives its pid
@@ -50,8 +52,9 @@
 ;; host does not handle, and returns it as (pid effect k); this file is a
 ;; loop around that call.
 ;;
-;; Scheduling is cooperative. A process runs until it performs an effect;
-;; send, recv and yield all let other processes take a turn.
+;; Scheduling is cooperative unless proc/run is given a share of steps. A
+;; process runs until it performs an effect; send, recv and yield all let
+;; other processes take a turn.
 
 ;; (proc/spawn thunk) starts a new process running thunk, and gives its pid.
 (defun proc/spawn (thunk) (perform (list :proc/spawn thunk)))
@@ -425,8 +428,15 @@
 ;; it starts, and gives thunk's value when nothing is left to run. An error
 ;; in process 1 is raised by proc/run; if process 1 can never finish,
 ;; (error deadlock pids) is.
-(defun proc/run (main)
-    (let s (sched/new))
+;;
+;; A process keeps the machine until it performs an effect. With a number
+;; of steps after the thunk, as in (proc/run thunk 4096), one that has taken
+;; that many is stopped, wherever it is, and goes to the back of the queue.
+;; So one that never performs an effect no longer stops the rest. A share
+;; of less than 16 is taken as 16, and anything but a whole number above
+;; nought is (error not-a-share value).
+(defun proc/run (main ...share)
+    (let s (sched/new (match share (() ()) ((steps) steps) (other other))))
     (sched/spawn s 1 (proc/body main))
     (proc/loop s (dict/put () 1 (list 0 () () () #false)) 2 () ()))
 
