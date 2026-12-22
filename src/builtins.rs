@@ -189,6 +189,7 @@ builtins! {
     SchedSubmit "sched/submit" 2, "(sched/submit s request)", "As io/submit, for a scheduler's loop: the operation is that scheduler's, and only its sched/poll is given the result. Internal to the process library.";
     SchedPoll "sched/poll" 2, "(sched/poll s ms)", "As io/poll, for a scheduler's loop: the next finished operation of this scheduler's own, and with () for ms it waits only while one of its own is outstanding. Another scheduler's results are left for it. Gives #true when what finished was a timer set with proc/after, which has been dealt with. Internal to the process library.";
     SchedIsPid "sched/pid?" 1, "(sched/pid? value)", "Whether a value could be a pid: a whole number that is not negative. Internal to the process library.";
+    SchedPreempt "sched/preempt" 0, "(sched/preempt)", "Stop the running process here, as if its time were up, and let the others go first. Unlike proc/yield it performs nothing, so handlers inside the process do not see it. Internal to the process library.";
     SchedTimers "sched/timers" 1, "(sched/timers s)", "How many timers are waiting to send, not counting those with nobody left to tell. Internal to the process library.";
 }
 
@@ -886,6 +887,7 @@ impl Vm {
             B::SchedWake => self.sched_enqueue(x, y, z, w, false)?,
             B::SchedResume => self.sched_enqueue(x, y, z, w, true)?,
             B::SchedKill => self.sched_kill(x, y, z)?,
+            B::SchedPreempt => return self.preempt(Word::NIL),
             B::SchedTimers => self.sched_timers(x)?,
             B::SchedIsPid => self.sched_is_pid(x),
             B::Handled => Word::bool(self.m != Word::NIL),

@@ -277,6 +277,25 @@ fn children_nobody_joins_leave_nothing_behind() {
 }
 
 #[test]
+fn stopping_a_process_leaves_nothing_behind() {
+    // Stopped 20,000 times inside three handlers, with another process to
+    // go first each time.
+    let run = |n: u32| {
+        let mut vm = Vm::with_prelude();
+        let v = vm
+            .eval_str(&format!(
+                "(defun churn (n) (when (> n 0) (sched/preempt) (churn (dec n))))
+                 (defun within (n) (try (lambda () (try (lambda () (try (lambda () (churn n) :done) list)) list)) list))
+                 (proc/run (lambda () (let p (fork (within {n}))) (within {n}) (proc/join p)))"
+            ))
+            .unwrap();
+        assert_eq!(vm.show(v), "done");
+        cells(&vm)
+    };
+    assert_bounded("stops", run(2000), run(20000));
+}
+
+#[test]
 fn prelude() {
     check("prelude", false);
 }

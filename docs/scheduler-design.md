@@ -151,6 +151,7 @@ Slight reaches the Rust half through these builtins:
 | `(sched/resume s pid k value)` | queue a continuation at the front, so it goes next |
 | `(sched/wake s pid k value)` | queue it at the back |
 | `(sched/kill s pid result)` | forget a process, and tell its monitors `(exit pid result)` |
+| `(sched/preempt)` | stop the running process here and put it at the back of the queue, performing nothing |
 | `(sched/joined? s pid)` | whether one of the join-several functions is waiting for a process |
 | `(sched/timers s)` | how many timers are waiting to send, after dropping those with nobody to tell |
 | `(sched/free s)` | discard the scheduler |
@@ -175,6 +176,37 @@ have an empty one most of the time.
 Killing a process removes it from `procs`. Entries of its still in the
 queue are not searched for; they are skipped when their turn comes, because
 their pid is no longer alive. Pids are never reused.
+
+### Stopping a process inside handlers
+
+A process that performs an effect is cut off from the scheduler at one
+place: `perform` detaches the segment on top, and the nearest handler gets
+it. A process in a `try` is two segments or more above the scheduler, so
+that is not a way to stop it from outside: the `try` would be handed an
+effect it never asked for.
+
+`detach_process` in `src/machine.rs` takes everything above the nearest
+scheduler at once, as one continuation:
+
+```
+ k:  the frames running now
+ m:  (try's handler . k1) → (scheduler . k2) → below
+
+ becomes   CONT (k . EXT (scheduler . segments))     segments: (try's handler . k1)
+ and leaves   k: k2    m: below
+```
+
+The cells of `m` have one owner, so they are cut off and later joined on
+again as they are; nothing is copied, and no handler hears of it. Both
+walk the segments in between, so it costs by how many handlers the process
+is inside (about 10 ns for each), and not by how deep its calls are. A process directly under its
+scheduler gives the one-cell continuation it always did.
+
+Only the queue ever holds a continuation of several segments. Every effect
+still gives the Slight loop one of a single segment.
+
+`(sched/preempt)` is the only thing that uses this so far. It is what a
+limit on a process's steps would call.
 
 ### The Slight half
 

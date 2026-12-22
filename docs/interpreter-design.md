@@ -323,6 +323,10 @@ Three properties:
   no effect tags; a handler that wants only some payloads performs the rest
   again to pass them outward.
 
+One thing detaches more than a segment: the scheduler stopping a process
+that is inside handlers of its own. See
+[scheduler-design.md](scheduler-design.md#stopping-a-process-inside-handlers).
+
 Errors use the same route. When the machine detects one, it builds
 `(error kind detail)` and performs it. If `m` is empty the run ends with a
 trace; otherwise the nearest handler receives it like any other payload,

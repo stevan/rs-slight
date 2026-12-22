@@ -528,7 +528,9 @@ impl Vm {
                         return self.raise("dead-continuation", k);
                     }
                     if owned {
+                        let handler = self.heap.get(k, 1);
                         self.heap.free(k);
+                        self.reattach_segments(handler);
                     } else {
                         self.heap.set(k, 0, Word::UNBOUND);
                     }
@@ -561,6 +563,22 @@ impl Vm {
         let event = self.list(PAIR, &[Word::int(pid as i32).unwrap(), error, k]);
         self.ret(event);
         Ok(())
+    }
+
+    /// Stop the running process where it is, about to be given `value`, and
+    /// put it at the back of the queue. The next one runs. With no process
+    /// running, just carry on with the value.
+    ///
+    /// This is what (proc/yield) does, except that nothing is performed: a
+    /// process inside handlers of its own stops too, and they see nothing.
+    pub(crate) fn preempt(&mut self, value: Word) -> Step<()> {
+        let Some((s, k)) = self.detach_process() else {
+            self.ret(value);
+            return Ok(());
+        };
+        let sched = self.sched(s)?;
+        sched.queue.push_back((sched.current, Entry::Resume { k, value, owned: true }));
+        self.sched_run(s)
     }
 
     /// (sched/pid? value): whether a value could be a pid.

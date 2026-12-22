@@ -16,7 +16,8 @@ use crate::word::Word;
 pub const FREE: u8 = 0;
 pub const PAIR: u8 = 1; // (first . rest); also one environment link
 pub const CLOSURE: u8 = 2; // (lambda-code . env)
-pub const CONT: u8 = 3; // (frames . handler); frames = UNBOUND once resumed
+pub const CONT: u8 = 3; // (frames . handler); frames = UNBOUND once resumed. The second is an EXT
+                         // (handler . segments) for one of several segments: see Vm::detach_process
 pub const EXT: u8 = 4; // second and later cells of a frame
 pub const K_IF: u8 = 5; // fields: branches, env
 pub const K_SEQ: u8 = 6; // fields: remaining exprs, env

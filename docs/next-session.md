@@ -4,10 +4,11 @@ Where the work stands, what to build next, and what is already known about
 each piece. `README.md` says what exists; `CLAUDE.md` says how to build and
 test, and lists the mistakes already made.
 
-**Next, in order.** None is started.
+**Next, in order.**
 
-1. [Preemption](#preemption): a choice for each program, with
-   multi-segment continuations
+1. [Preemption](#preemption): a choice for each program. **Started:** a
+   process can be stopped inside handlers; what is left is the step budget
+   and the switch
 2. [Typed arrays](#typed-arrays): immutable, bytes first
 3. [Process-owned handles](#process-owned-handles): closed when their
    process ends
@@ -41,22 +42,22 @@ already has the yield path.
 **Why it is safe.** No mutation and no shared state: a process cannot
 observe being interrupted. Erlang preempts on the same grounds.
 
-**The catch: nested handlers.** A process inside a `try`, or any
-`ctl/handle`, runs in an inner segment, and a continuation is one segment.
-Two ways to go:
+**Done: stopping a process inside handlers.** A process in a `try` is
+more than one segment above its scheduler. `Vm::preempt` in `src/sched.rs`
+detaches them all as one continuation and puts the process at the back of
+the queue. `(sched/preempt)` calls it, for the tests; nothing else does
+yet. How it works is in
+[scheduler-design.md](scheduler-design.md#stopping-a-process-inside-handlers).
 
-- Preempt only when the process is directly under the scheduler (the top
-  of `m` is the scheduler value). About 30 lines. But a process whose body
-  is wrapped in a `try` is never preempted, and the browser evaluates
-  typed code inside a `handle` (`browser/evaluate`), so this alone does
-  not fix the freeze that most wants fixing.
-- Multi-segment continuations: a continuation holds its frames plus the
-  `m` entries stacked above the scheduler's. Perhaps 100 lines. This was
-  the recommendation, because it is also the foundation for tagged
-  effects, which would remove the extra hop a `try` adds to every
-  `proc/send`.
+**What is left:** calling `preempt` from the run loop, at a return, when a
+process has used up its steps; the switch that asks for it; and tests that
+a process that never performs an effect no longer stops the others. It is
+also half of what tagged effects need, which would remove the extra hop a
+`try` adds to every `proc/send`: `perform` would find a handler further
+down, and `resume` and `ctl/trace` would have to take a continuation of
+several segments, which they do not now.
 
-Do not get round it by injecting a yield effect into the process. An inner
+Do not do it by injecting a yield effect into the process. An inner
 handler would receive it: a generator using `list` as its handler would be
 handed a `(proc/yield)` it never asked for.
 
@@ -71,9 +72,9 @@ wanted.
 turns during a runaway evaluation, so the browser could offer a key that
 kills it. A server would stay fair under one busy connection.
 
-**Open:** the size of the quantum (a few thousand steps was suggested),
-and what the switch looks like: an argument to `proc/run`, or to
-`sched/new`.
+**Open:** the size of the quantum, and what the switch looks like. The
+suggestion is 4,096 steps, which the run loop counts already, and an
+argument to `proc/run` with the same one to `sched/new` underneath.
 
 ## Typed arrays
 

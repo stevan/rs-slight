@@ -1142,6 +1142,69 @@ impl Vm {
         self.ret(value);
         Ok(())
     }
+
+    /// Take the running process off its scheduler, wherever it is: detach
+    /// everything above the nearest live one as one continuation, however
+    /// many handlers the process is inside, and be left where the scheduler
+    /// was called from. Gives the scheduler and the continuation; or
+    /// nothing, with nothing changed, if no scheduler is running this.
+    ///
+    /// Nothing is performed, so the handlers in between do not hear of it.
+    ///
+    ///   m:  (h1 . k1) → (h2 . k2) → (scheduler . k3) → below
+    ///       └───── segments ─────┘
+    ///
+    /// becomes CONT (k . EXT (scheduler . segments)), with k3 and `below`
+    /// for the registers. The cells of m have one owner, so they are cut
+    /// off and joined on again as they are. With no segments in between it
+    /// is the continuation `perform` would have made.
+    ///
+    /// Only sched.rs holds a continuation of several segments. None is
+    /// given to a program, so `resume` and ctl/trace do not know of them.
+    pub(crate) fn detach_process(&mut self) -> Option<(Word, Word)> {
+        let (mut last, mut cell) = (Word::NIL, self.m);
+        let (scheduler, entry) = loop {
+            if cell == Word::NIL {
+                return None;
+            }
+            let entry = self.heap.get(cell, 0);
+            let handler = self.heap.get(entry, 0);
+            if handler.as_imm(SUB_SCHED).is_some_and(|slot| matches!(self.scheds.get(slot as usize), Some(Some(_)))) {
+                break (handler, entry);
+            }
+            last = cell;
+            cell = self.heap.get(cell, 1);
+        };
+        let handler = if last == Word::NIL {
+            scheduler
+        } else {
+            self.heap.set(last, 1, Word::NIL);
+            self.heap.alloc(EXT, scheduler, self.m)
+        };
+        let continuation = self.heap.alloc(CONT, self.k, handler);
+        self.k = self.heap.get(entry, 1);
+        self.m = self.heap.get(cell, 1);
+        self.heap.free(entry);
+        self.heap.free(cell);
+        Some((scheduler, continuation))
+    }
+
+    /// Put back what `detach_process` cut off, if there is any, on top of
+    /// the scheduler's own segment, which is the top of m. `handler` is the
+    /// second half of the continuation, and is used up.
+    pub(crate) fn reattach_segments(&mut self, handler: Word) {
+        if !self.heap.is(handler, EXT) {
+            return;
+        }
+        let segments = self.heap.get(handler, 1);
+        self.heap.free(handler);
+        let mut last = segments;
+        while self.heap.get(last, 1) != Word::NIL {
+            last = self.heap.get(last, 1);
+        }
+        self.heap.set(last, 1, self.m);
+        self.m = segments;
+    }
 }
 
 impl Default for Vm {
