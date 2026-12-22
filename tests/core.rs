@@ -255,6 +255,10 @@ fn match_patterns_that_make_no_sense_are_refused() {
     refused("(match 1 ((^a a) 1))", "both binds a and asks for ^a");
     refused("(match 1 (^ 1))", "must be followed by a variable's name");
     refused("(match)", "match expects");
+    refused("(match 1 ((a/b x x) 1))", "binds x twice");
+    refused("(match 1 ((a/b ...) 1))", "must be named");
+    refused("(match 1 ((a/b ...r x) 1))", "must come last");
+    refused("(lambda () (defun f () (match 1 ((a/b x) x))) (defun a/b () 1) (f))", "must be a class");
 }
 
 #[test]

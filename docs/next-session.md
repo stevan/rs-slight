@@ -6,13 +6,12 @@ test, and lists the mistakes already made.
 
 **Next, in order.** None is started.
 
-1. [Records in `match`](#records-in-match): small
-2. [Preemption](#preemption): a choice for each program, with
+1. [Preemption](#preemption): a choice for each program, with
    multi-segment continuations
-3. [Typed arrays](#typed-arrays): immutable, bytes first
-4. [Process-owned handles](#process-owned-handles): closed when their
+2. [Typed arrays](#typed-arrays): immutable, bytes first
+3. [Process-owned handles](#process-owned-handles): closed when their
    process ends
-5. [Networking](#networking): needs 3 and 4
+4. [Networking](#networking): needs 2 and 3
 
 **Deferred**
 
@@ -23,13 +22,6 @@ test, and lists the mistakes already made.
 
 - [What is built](#what-is-built), and where each part is described
 - [Decisions already made](#decisions-already-made)
-
-## Records in `match`
-
-A pattern such as `(shape/rect _ w h)` would be the class and a pattern
-for the list of values. It is small because a record's values are already
-a list. See "Left out, and what each would take" in
-[records-design.md](records-design.md#left-out-and-what-each-would-take).
 
 ## Preemption
 
@@ -202,7 +194,7 @@ this up without asking.
 |---|---|---|
 | The core | The reader, resolver, machine, collector and one-shot continuations; `match` | [interpreter-design.md](interpreter-design.md) |
 | Processes | The scheduler, addresses, monitors, timers, `proc/ask`, joining several, detached children | [scheduler-design.md](scheduler-design.md) |
-| Records | Records with one parent, generic functions on up to four arguments, the next method | [records-design.md](records-design.md) |
+| Records | Records with one parent, generic functions on up to four arguments, the next method, records in `match` | [records-design.md](records-design.md) |
 | The browser | Namespaces, names, users and source; a transcript, an input line, an editor | [browser-design.md](browser-design.md) |
 | Highlighting | A Sublime Text package | [its README](../editors/sublime/README.md) |
 

@@ -226,6 +226,10 @@ step whatever its pattern, the same loop is 17 steps an item, and the
 scheduler's own loop, which matches every effect, went from 911 steps for
 a spawn, join and exit to 704.
 
+A pattern for a record is stored as a cell of the kind a record is, so a
+list pattern is never asked whether it might be one. See
+[records-design.md](records-design.md#records-in-match).
+
 ### Frames
 
 | Frame | Fields | On receiving a value |

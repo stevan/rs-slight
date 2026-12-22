@@ -609,7 +609,7 @@ written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 ## Not here yet
 
 - Macros.
-- The source of methods in the browser, and records in `match`. See
+- The source of methods in the browser. See
   [docs/records-design.md](docs/records-design.md).
 - Reclaiming code. What `code/eval` compiles is permanent, like all code, so a
   program that evaluates fresh text forever grows.

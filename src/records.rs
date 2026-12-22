@@ -279,6 +279,21 @@ impl Vm {
         Ok(self.heap.alloc(RECORD, Word::int(version as i32).unwrap(), values))
     }
 
+    pub(crate) fn slot_count(&self, version: u32) -> usize {
+        self.classes[version as usize].slots.len()
+    }
+
+    /// Whether a record of the class version `have` begins with the slots
+    /// of the version `want`: it is of that class or inherits from it, and
+    /// neither has been defined again since with other slots there.
+    pub(crate) fn has_slots_of(&self, have: u32, want: u32) -> bool {
+        if have == want {
+            return true;
+        }
+        let (have, want) = (&self.classes[have as usize], &self.classes[want as usize]);
+        have.ancestors.contains(&want.name) && have.slots.starts_with(&want.slots)
+    }
+
     /// Where a slot is in a record.
     fn slot_index(&mut self, record: Word, slot: Word) -> Step<usize> {
         if !self.heap.is(record, RECORD) {
