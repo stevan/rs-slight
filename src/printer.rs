@@ -1,7 +1,7 @@
 //! Values back to text.
 
 use crate::builtins::BUILTINS;
-use crate::heap::{ADDR, CLOSURE, CONT, DICT, FLOAT, PAIR, STR};
+use crate::heap::{ADDR, CLOSURE, CONT, DICT, FLOAT, PAIR, RECORD, STR};
 use crate::machine::Vm;
 use crate::word::*;
 
@@ -21,30 +21,27 @@ impl Vm {
         }
     }
 
-    /// Writes a value. A list is written in a loop along its length. When
-    /// an item is itself a list, where to carry on afterwards is put on a
+    /// Writes a value. A list is written in a loop along its length, and a
+    /// record is written as one: its values are a list. When an item is
+    /// itself a list or a record, where to carry on afterwards is put on a
     /// list of its own and not in a call of this function, so that how
-    /// deeply lists are nested is not limited by the stack of the machine
+    /// deeply values are nested is not limited by the stack of the machine
     /// this runs on. A flat list puts nothing there.
     fn show_into(&self, w: Word, out: &mut String) {
-        if !self.heap.is(w, PAIR) {
-            return self.show_atom(w, out);
-        }
-        // the rest of each list we are inside, outermost first
-        let mut outer: Vec<Word> = Vec::new();
-        let mut p = w;
-        out.push('(');
-        loop {
+        let Some((mut p, mut close)) = self.open(w, out) else {
+            return;
+        };
+        // the rest of each list we are inside, and what closes it
+        let mut outer: Vec<(Word, char)> = Vec::new();
+        'items: loop {
             // p is a pair, and its first item is the next thing to write
             let first = self.heap.get(p, 0);
             let mut rest = self.heap.get(p, 1);
-            if self.heap.is(first, PAIR) {
-                outer.push(rest);
-                out.push('(');
-                p = first;
+            if let Some((inner, inner_close)) = self.open(first, out) {
+                outer.push((rest, close));
+                (p, close) = (inner, inner_close);
                 continue;
             }
-            self.show_atom(first, out);
             // then whatever follows it: more of this list, or its end,
             // which may be the end of several
             loop {
@@ -55,18 +52,45 @@ impl Vm {
                 }
                 if rest != Word::NIL {
                     out.push_str(" . ");
-                    self.show_atom(rest, out);
+                    if let Some((inner, inner_close)) = self.open(rest, out) {
+                        outer.push((Word::NIL, close));
+                        (p, close) = (inner, inner_close);
+                        continue 'items;
+                    }
                 }
-                out.push(')');
+                out.push(close);
                 match outer.pop() {
-                    Some(after) => rest = after,
+                    Some((after, after_close)) => (rest, close) = (after, after_close),
                     None => return,
                 }
             }
         }
     }
 
-    /// Anything but a pair.
+    /// Begin writing a value. For a list, or a record with values, writes
+    /// what opens it and gives the list to write and what will close it.
+    /// Anything else is written whole.
+    fn open(&self, w: Word, out: &mut String) -> Option<(Word, char)> {
+        if self.heap.is(w, PAIR) {
+            out.push('(');
+            return Some((w, ')'));
+        }
+        if self.heap.is(w, RECORD) {
+            out.push_str("#<");
+            out.push_str(&self.symbols[self.class_name_of(w) as usize]);
+            let values = self.heap.get(w, 1);
+            if self.heap.is(values, PAIR) {
+                out.push(' ');
+                return Some((values, '>'));
+            }
+            out.push('>');
+            return None;
+        }
+        self.show_atom(w, out);
+        None
+    }
+
+    /// Anything but a pair or a record.
     fn show_atom(&self, w: Word, out: &mut String) {
         if w.is_int() {
             out.push_str(&w.as_int().to_string());
@@ -93,6 +117,10 @@ impl Vm {
             out.push_str(&format!("#op:{n}"));
         } else if let Some(n) = w.as_imm(SUB_SCHED) {
             out.push_str(&format!("#<scheduler {n}>"));
+        } else if let Some(n) = w.as_imm(SUB_GENERIC) {
+            out.push_str(&format!("#<generic {}>", self.symbols[self.generics[n as usize].name as usize]));
+        } else if let Some(n) = w.as_imm(SUB_CLASS) {
+            out.push_str(&format!("#<class {}>", self.symbols[self.classes[n as usize].name as usize]));
         } else if !w.is_cell() {
             out.push_str("#<unbound>");
         } else {

@@ -13,7 +13,7 @@ core of ts-slight and now does more than the original. Read these first:
 - `docs/language.md`: the language. Its `; =>` examples are run by
   `tests/docs.rs`.
 - `docs/interpreter-design.md`, `docs/scheduler-design.md`,
-  `docs/browser-design.md`: how it works.
+  `docs/browser-design.md`, `docs/records-design.md`: how it works.
 - `CLAUDE.md`: how to build, test and avoid the mistakes already made.
 
 The work before last was a documentation browser, `slight --browse`,
@@ -393,6 +393,34 @@ it. Left open:
 3. Typed arrays: bytes first.
 4. Process-owned handles.
 5. Networking.
+
+## Records and generic functions: what is done and what is next
+
+Done (`src/records.rs`, `docs/records-design.md`): records with one
+parent, generic functions that choose by up to four arguments, the next
+method, and the forms `defrecord`, `defgeneric`, `defmethod` and
+`next-method`, which the resolver rewrites into calls of `rec/define`,
+`gen/define`, `gen/add` and `gen/next`. The owner chose immutable records
+with multimethods over objects with state, and single inheritance.
+
+What was planned to follow, in this order:
+
+1. **Methods in the source tables and the browser.** `defs` maps a name
+   to one span of text, and `sys/source`, `sys/edit-source`, `sys/users`,
+   `code/reload` and the browser all rely on that. A generic function has
+   a definition for each method. This is the larger piece. Today the
+   browser says which classes a generic function has methods for and
+   cannot show them.
+2. **Records in `match`**, which is small because a record's values are
+   a list.
+
+Not planned: more than one parent, methods for one particular value,
+`:before` and `:after`, a metaobject protocol. The design document says
+why for each.
+
+The UI components (`cli/lib/Ui.slight`, `Edit.slight`) keep their state
+in small dictionaries with fixed keys and dispatch by hand. They are the
+obvious first users: a record is a fifteenth of the memory.
 
 ## Other things left open
 

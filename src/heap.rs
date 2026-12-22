@@ -28,6 +28,7 @@ pub const STR: u8 = 11; // (arena offset . byte length); not references
 pub const K_AT: u8 = 13; // fields: position. Marks where a builtin failed; passes a value through
 pub const DICT: u8 = 12; // (value-or-UNBOUND . kids); kids is () or an EXT (zero . one)
 pub const ADDR: u8 = 14; // (slot . scheduler serial): an inbox in a scheduler's table; not references
+pub const RECORD: u8 = 15; // (class version, a small integer . the values of its slots, a list)
 
 const KIND_MASK: u8 = 0x0f;
 const PERM: u8 = 0x40; // resolved code: never collected, never traversed

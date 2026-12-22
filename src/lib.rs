@@ -10,6 +10,7 @@
 //!   debug     source positions and stack traces
 //!   io        the host's completion queue: timers and file work
 //!   sched     the run queue, mailboxes and hot effects of the scheduler
+//!   records   classes, records and generic functions
 
 pub mod builtins;
 pub mod debug;
@@ -18,6 +19,7 @@ pub mod io;
 pub mod machine;
 pub mod printer;
 pub mod reader;
+pub mod records;
 pub mod resolver;
 pub mod sched;
 pub mod word;

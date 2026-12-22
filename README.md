@@ -24,6 +24,8 @@ Documentation:
   built
 - [docs/browser-design.md](docs/browser-design.md): how the browser is
   built
+- [docs/records-design.md](docs/records-design.md): how records and
+  generic functions are built
 - [docs/next-session.md](docs/next-session.md): where the work stands and
   what comes next
 
@@ -31,6 +33,8 @@ Documentation:
 cargo run --release -- examples/ping-pong.slight
 cargo run --release -- examples/ring.slight -- 1000 100
 cargo run --release -- examples/io.slight
+cargo run --release -- examples/shapes.slight
+cargo run --release -- examples/account.slight
 cargo run --release -- examples/keys.slight
 cargo run --release -- examples/widgets.slight
 cargo run --release -- examples/editor.slight -- some-file.txt
@@ -129,6 +133,34 @@ print. The documentation of a definition is the comment directly above it.
 The source can be edited in place. Accepting an edit replaces the
 definition in the running system, so that its callers use the new one from
 their next call, and writes its file back to disk.
+
+**Records and generic functions.** A record is a value with named slots,
+made from a class with at most one parent, and never changed. A generic
+function chooses a method by the classes of its arguments, more than one
+of them if it likes, and a method can call the next most specific.
+
+```lisp
+(defrecord shape/any () (name))
+(defrecord shape/circle (shape/any) (r))
+(defrecord shape/rect (shape/any) (w h))
+
+;; (shape/area s) is how much room a shape takes up.
+(defgeneric shape/area (s))
+(defmethod shape/area ((c shape/circle)) (* 3 (* (rec/get c :r) (rec/get c :r))))
+(defmethod shape/area ((b shape/rect))   (* (rec/get b :w) (rec/get b :h)))
+
+(shape/area (shape/rect "box" 2 3))          ; 6
+(rec/with (shape/rect "box" 2 3) :w 10)      ; #<shape/rect "box" 10 3>
+```
+
+Four examples use them, and the tests check what each prints:
+
+| | |
+|---|---|
+| `examples/shapes.slight` | classes, inheritance, methods, the next method, and a record that is never changed |
+| `examples/collide.slight` | a method chosen by two arguments |
+| `examples/expr.slight` | arithmetic as data: a new operation added without touching the classes, and a new class without touching the operations |
+| `examples/account.slight` | something with state is a process, and what it knows is a record |
 
 Differences from ts-slight worth knowing:
 
@@ -469,7 +501,7 @@ immediate (symbol, boolean, `()`, builtin), or the index of a heap cell.
 
 **Cells.** The heap is an array of two-word cells plus one metadata byte
 each, nine bytes per cell. Pairs, environment links, closures, continuations,
-frames, boxed floats, dictionaries and addresses are all built from them. One size means a free list
+frames, boxed floats, dictionaries, records and addresses are all built from them. One size means a free list
 with no fragmentation and no compaction.
 
 **Text.** Strings are the one variable-size value. Their bytes live in a
@@ -544,6 +576,8 @@ Release build on x86-64 Linux, one run each:
 | The libraries, browser and editor included | about 7,700 cells (69 KB) of permanent code, 12 KB of debug tables |
 | `fib 25` (5.6M steps) | 0.06 s; the heap does not grow beyond the libraries |
 | 100,000 parked continuations | 10 cells (90 bytes) each |
+| A record of five slots | 6 cells (54 bytes), asserted in the tests; the same five keys in a dictionary, 91 cells |
+| A call of a generic function | the machine steps of a call of a plain one (asserted in the tests) |
 | 1,000,000-iteration tail loop | the heap is no larger than after 1,000 iterations (asserted in the tests) |
 | 16,000 turns of a loop that allocates a different amount each time, with the same data live throughout | the heap is within 512 cells of an idle machine's (asserted in the tests) |
 | `proc/ask`, against a send and a `proc/recv` to the same process | 275 machine steps against 131 |
@@ -573,6 +607,8 @@ written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 ## Not here yet
 
 - Macros.
+- The source of methods in the browser, and records in `match`. See
+  [docs/records-design.md](docs/records-design.md).
 - Reclaiming code. What `code/eval` compiles is permanent, like all code, so a
   program that evaluates fresh text forever grows.
 - A tests column in the browser, and adding, renaming or deleting a

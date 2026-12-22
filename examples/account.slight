@@ -1,0 +1,87 @@
+;; Something with state is a process; what it knows is a record.
+;;
+;;   slight examples/account.slight
+;;
+;; A record is never changed, so a bank account, whose balance changes, is
+;; not a record. It is a process that holds one, and at each message takes
+;; the record it has and carries on with another. Messages are records
+;; too, and one generic function, chosen by the kind of account and the
+;; kind of message, says what each message does.
+
+(defrecord account/any () (owner balance))
+;; A savings account pays interest and cannot be overdrawn at all.
+(defrecord account/savings (account/any) (rate))
+;; A current account may go overdrawn, as far as its limit.
+(defrecord account/current (account/any) (limit))
+
+(defrecord msg/deposit () (amount))
+(defrecord msg/withdraw () (amount))
+(defrecord msg/balance () ())
+(defrecord msg/interest () ())
+
+;; (account/handle account msg) is (account reply): the account as it is
+;; after the message, and what to answer.
+(defgeneric account/handle (account msg))
+
+(defmethod account/handle (account msg)
+    (list account (list :not-understood (type/class msg))))
+
+(defmethod account/handle ((a account/any) (m msg/balance))
+    (list a (rec/get a :balance)))
+
+(defmethod account/handle ((a account/any) (m msg/deposit))
+    (let balance (+ (rec/get a :balance) (rec/get m :amount)))
+    (list (rec/with a :balance balance) (list :ok balance)))
+
+;; Any account: refuse what it does not have.
+(defmethod account/handle ((a account/any) (m msg/withdraw))
+    (let balance (- (rec/get a :balance) (rec/get m :amount)))
+    (if (< balance 0)
+        (list a (list :refused (rec/get a :balance)))
+        (list (rec/with a :balance balance) (list :ok balance))))
+
+;; A current account: as any account, but counted from its limit. It
+;; lends itself the limit, asks the method for any account, and takes the
+;; limit back.
+(defmethod account/handle ((a account/current) (m msg/withdraw))
+    (let limit (rec/get a :limit))
+    (match (next-method (rec/with a :balance (+ (rec/get a :balance) limit)) m)
+        ((after (:ok balance))  (list (rec/with after :balance (- balance limit)) (list :ok (- balance limit))))
+        (_                      (list a (list :refused (rec/get a :balance))))))
+
+(defmethod account/handle ((a account/savings) (m msg/interest))
+    (let balance (math/round (* (rec/get a :balance) (+ 1 (rec/get a :rate)))))
+    (list (rec/with a :balance balance) (list :ok balance)))
+
+;; The process: wait for a message, answer it, and carry on as the account
+;; it has become. Its state is this function's argument.
+(defun account/serve (account)
+    (recv
+        ((msg to)
+            (match (account/handle account msg)
+                ((after reply)
+                    (proc/reply to reply)
+                    (account/serve after))))))
+
+;; (account/open account) starts an account and gives its pid.
+(defun account/open (account) (proc/detach (fork (account/serve account))))
+
+;; (account/tell pid msg) sends a message and waits for the answer.
+(defun account/tell (pid msg) (proc/ask pid (list msg)))
+
+(proc/run (lambda ()
+    (let savings (account/open (account/savings "Ada" 100 0.05)))
+    (let current (account/open (account/current "Bo" 20 50)))
+    (print "Ada pays in 50:        " (account/tell savings (msg/deposit 50)))
+    (print "Ada takes out 500:     " (account/tell savings (msg/withdraw 500)))
+    (print "Ada is paid interest:  " (account/tell savings (msg/interest)))
+    (print "Bo takes out 60:       " (account/tell current (msg/withdraw 60)))
+    (print "Bo takes out 60 more:  " (account/tell current (msg/withdraw 60)))
+    (print "Bo is paid interest:   " (account/tell current (msg/interest)))
+    (print "Bo pays in 100:        " (account/tell current (msg/deposit 100)))
+    (print "balances:              " (list (account/tell savings (msg/balance)) (account/tell current (msg/balance))))
+    ;; many at once: each deposit is one message, and the account takes
+    ;; them one at a time, so none is lost
+    (let payers (map (lambda (n) (fork (account/tell savings (msg/deposit n)))) (range 1 20 1)))
+    (map proc/join payers)
+    (print "after twenty more:     " (account/tell savings (msg/balance)))))

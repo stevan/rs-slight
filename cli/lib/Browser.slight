@@ -104,6 +104,10 @@
     (cond
         ((builtin? value) "a builtin function")
         ((lambda? value)  "a function")
+        ((eq? (type-of value) :generic)
+            (str/concat "a generic function, with methods for " (str/join ", " (map str/repr (gen/methods value)))))
+        ((eq? (type-of value) :class)
+            (str/concat "a class of records: " (str/join " < " (map str/concat (rec/ancestors value)))))
         (#true            (str/concat "a value: " (type-of value)))))
 
 ;; The last part of a path.

@@ -277,3 +277,37 @@ fn only_what_was_read_from_a_file_has_a_path() {
     );
 }
 
+#[test]
+fn a_class_and_a_generic_function_are_definitions_like_any_other() {
+    // defrecord and defgeneric define a name, so its text is remembered,
+    // with the comment above it, and can be put back changed.
+    let mut vm = Vm::with_prelude();
+    vm.out = Box::new(std::io::sink());
+    vm.eval_named(
+        "r.slight",
+        ";; A point on a plane.\n(defrecord point () (x y))\n\n;; (norm p) is how far a point is from the middle.\n(defgeneric norm (p))\n(defmethod norm ((p point)) (+ (rec/get p :x) (rec/get p :y)))\n\n(define p (point 3 4))\n",
+    )
+    .unwrap();
+    assert_eq!(
+        show(&mut vm, "(list (sys/doc :point) (sys/source-text :point) (sys/doc :norm) (cadr (sys/source :norm)) (norm p))"),
+        r#"("A point on a plane." ";; A point on a plane.\n(defrecord point () (x y))" "(norm p) is how far a point is from the middle." 5 7)"#
+    );
+    // A slot more: a new version of the class. The record made before is
+    // of the old one, and the method is for both.
+    show(&mut vm, r#"(sys/edit-source :point ";; A point in space.\n(defrecord point () (x y z))")"#);
+    show(&mut vm, "(code/reload :point)");
+    assert_eq!(
+        show(&mut vm, "(list (sys/doc :point) p (point 1 2 3) (norm p) (norm (point 1 2 3)) (cadr (sys/source :norm)))"),
+        r#"("A point in space." #<point 3 4> #<point 1 2 3> 7 3 5)"#
+    );
+    // the generic function put back as it was keeps its method
+    show(&mut vm, r#"(sys/edit-source :norm ";; (norm p) is a number.\n(defgeneric norm (p))")"#);
+    show(&mut vm, "(code/reload :norm)");
+    assert_eq!(show(&mut vm, "(list (sys/doc :norm) (norm p))"), r#"("(norm p) is a number." 7)"#);
+    // and neither can be turned into a definition of something else
+    assert_eq!(
+        show(&mut vm, r#"(try (lambda () (sys/edit-source :point "(defrecord other () (x))")) cadr)"#),
+        "not-a-definition-of"
+    );
+}
+
