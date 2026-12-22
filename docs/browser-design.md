@@ -210,7 +210,6 @@ pictures for the documentation.
 
 ## Limits
 
-- No tests column yet; see [next-session.md](next-session.md).
 - A definition cannot be added, renamed or deleted from the browser.
 - The file on disk is overwritten with the browser's copy; changes made to
   it elsewhere meanwhile are lost.

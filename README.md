@@ -613,8 +613,8 @@ written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
   [docs/records-design.md](docs/records-design.md).
 - Reclaiming code. What `code/eval` compiles is permanent, like all code, so a
   program that evaluates fresh text forever grows.
-- A tests column in the browser, and adding, renaming or deleting a
-  definition from it. See [docs/next-session.md](docs/next-session.md).
+- Adding, renaming or deleting a definition from the browser. See
+  [docs/next-session.md](docs/next-session.md).
 - Styled runs of text within a line, charts, scrollbars.
 - Mouse events. Sockets. Reading a file in pieces.
 - I/O outside `proc/run`: top-level code is not a process, so it cannot `io/sleep`.

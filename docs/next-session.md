@@ -1,167 +1,37 @@
-# Next session: the tests column
+# What comes next
 
-This is a prompt for picking the work up. It says where things stand, what
-to build next, and what to watch for.
+Where the work stands, what to build next, and what is already known about
+each piece. `README.md` says what exists; `CLAUDE.md` says how to build and
+test, and lists the mistakes already made.
 
-## Where things stand
+**Next, in order.** None is started.
 
-rs-slight is a small Lisp built around one-shot continuations, in Rust,
-with a memory-tight cell heap. It began as a rebuild of the continuation
-core of ts-slight and now does more than the original. Read these first:
+1. [Records in `match`](#records-in-match): small
+2. [Preemption](#preemption): a choice for each program, with
+   multi-segment continuations
+3. [Typed arrays](#typed-arrays): immutable, bytes first
+4. [Process-owned handles](#process-owned-handles): closed when their
+   process ends
+5. [Networking](#networking): needs 3 and 4
 
-- `README.md`: what exists, in brief.
-- `docs/language.md`: the language. Its `; =>` examples are run by
-  `tests/docs.rs`.
-- `docs/interpreter-design.md`, `docs/scheduler-design.md`,
-  `docs/browser-design.md`, `docs/records-design.md`: how it works.
-- `CLAUDE.md`: how to build, test and avoid the mistakes already made.
+**Deferred**
 
-The work before last was a documentation browser, `slight --browse`,
-written in Slight. It has four of its five planned stages:
+- [Browser work](#deferred-the-browser), until the language has settled
+- [Other things left open](#other-things-left-open)
 
-1. Namespaces for every global, aliases, private names, kept source text,
-   introspection (`sys/*`). Done.
-2. A read-only browser: namespaces, names, source. Done.
-3. A third column of users, a transcript, an input line. Done.
-4. The editor as a pane: edit a definition, reload it, save its file. Done.
-5. **A tests column. Not started. This is the next piece of work.**
+**Done**
 
-The most recent work came from reading a64-slight, the compiler that
-followed ts-slight, for what would carry over. It did not touch the
-browser's plan. What it added, all of it in `README.md` and
-`docs/language.md`:
+- [What is built](#what-is-built), and where each part is described
+- [Decisions already made](#decisions-already-made)
 
-- Children nobody joins no longer pile up in their parent: detached
-  children, and a parent's kill keeps nothing.
-- Addresses, `proc/ask`, monitors, timers, and `proc/join-race`,
-  `proc/join-any` and `proc/join-all`.
-- `match`, `recv` with patterns, and `^name`. The scheduler, the Prelude,
-  the browser, the editor and the examples are written with them.
-- A sweep that steps over code.
+## Records in `match`
 
-"Addresses, timers and monitors" below has what was decided along the way,
-all of it since confirmed by the owner.
+A pattern such as `(shape/rect _ w h)` would be the class and a pattern
+for the list of values. It is small because a record's values are already
+a list. See "Left out, and what each would take" in
+[records-design.md](records-design.md#left-out-and-what-each-would-take).
 
-## What to build
-
-The owner's words, from the discussion that started the browser:
-
-> Eventually I would want this browser to be able to help with writing and
-> managing unit tests as well. The idea I had was that the tests associated
-> with a function would be a third browser column, and the browser would be
-> able to run these tests.
-
-And later, about the third pane, which then showed bare facts:
-
-> I think this will be a good place to show the associated tests and/or
-> examples where a function is used.
-
-That pane now lists the definitions that use the chosen name. So the goal
-is for it to show, for the chosen function, its tests and examples as well
-as its users, and to let the browser run them.
-
-### The proposal already on the table
-
-The owner agreed in principle to this, but the details are not settled, so
-confirm before building much:
-
-- **Examples in a comment are tests.** The language guide already checks
-  every `; => value` comment in its code blocks. The same convention
-  inside the comment block above a definition would make documentation
-  and tests one thing:
-
-  ```
-  ;; (list/take n lst) is the first n items.
-  ;;
-  ;;   (list/take 2 (list 1 2 3))   ; => (1 2)
-  ;;   (list/take 0 (list 1 2 3))   ; => ()
-  (defun list/take (n lst) ...)
-  ```
-
-- **The third column fills itself** from those, with a mark for pass or
-  fail, and the browser runs them when the definition is accepted and on
-  demand.
-- **Hand-written tests** in `lib/Test.slight` style could be associated
-  with a function by some convention, later.
-
-### Questions to put to the owner first
-
-1. Is the `; =>` convention inside doc comments the right first step, or
-   do they want tests kept apart from documentation?
-2. How should the third column show three kinds of thing (users, examples,
-   tests)? One list with sections, or a way to switch what it shows?
-3. Should tests run automatically when an edit is accepted?
-4. Where do hand-written tests live, and how is one tied to a function?
-   A naming convention, a file convention, or a `deftest` form?
-
-### A sketch of how it could go
-
-- A host function, perhaps `(sys/examples name)`, that reads the comment
-  block above a definition and gives a list of `(expression expected)`
-  pairs as strings. `Vm::definition` in `src/debug.rs` already finds the
-  comment block; `tests/docs.rs` already has the `; =>` splitting logic,
-  in Rust, to copy.
-- Running one: evaluate the expression in a process of its own, as the
-  input line does (`browser/evaluate`), and compare `(str/repr value)`
-  with the expected text. An error is a failure with its message.
-- In the browser: the third pane becomes a list of entries of different
-  kinds. Each entry would be a small list such as `(user name)`,
-  `(example expression expected outcome)`. `browser/enter` already acts on
-  the selected entry; it would run an example where it now follows a user.
-- Results arrive as messages, like evaluation results, so the browser
-  never blocks.
-
-### What would make it more than a toy
-
-- Running every example in the system from one key, with a summary in the
-  transcript.
-- Adding an example from the input line: evaluate something, like the
-  answer, and have it written into the comment as an example. That needs
-  `sys/edit-source`, which exists.
-- The Prelude's functions have no examples yet. Adding some would be the
-  first real use, and would test the feature on itself.
-
-## Things to know before changing anything
-
-- **Run `cargo test --workspace` before and after.** 143 tests pass. The
-  core tests take about 20 seconds because they run each program a second
-  time collecting before every step.
-- **Use what is there now.** `match` and `recv` for taking things apart,
-  `proc/ask` for a request and its reply, `proc/after` for anything
-  later, a monitor to hear that a process has ended. `CLAUDE.md` has the
-  conventions. Results arriving as messages, as this document suggests
-  for the tests column, is a `recv` with a clause for each.
-- **Everything is in a namespace.** New functions go in one, and get a
-  comment above them, which is their documentation. Internal ones use
-  `defun-`.
-- **The browser's tests queue their keys in advance** and read the final
-  screen. Read "Testing it" in `docs/browser-design.md` before adding any;
-  the first two harnesses written for it were wrong in instructive ways.
-- **An evaluation can be watched and timed.** The browser forks one for
-  each line typed and detaches it. A monitor would tell the browser when
-  one dies, and `proc/after` could give one a time limit, though only
-  between its effects.
-- **There is no preemption.** Code that loops without performing an effect
-  freezes everything, the browser included. The owner knows, and chose to
-  build on and see when it hurts. Running tests from the browser is a
-  place it might.
-- **Arithmetic takes two arguments.** `(- a b c)` is an arity error.
-- **Code is permanent.** Every `code/eval`, `code/load` and `code/reload`
-  leaks what it compiles. Running the same examples repeatedly through
-  `code/load` will grow the heap; parse once and keep the data, or accept
-  it and say so.
-
-## Three designs discussed and decided in outline
-
-These came up at the end of the last session. None is started. The owner's
-decisions are recorded with each; the rest is the reasoning behind them,
-so that it does not have to be worked out again.
-
-The tests column is still the next task. These are what follows it, and
-preemption may be worth doing first if running tests from the browser
-turns out to freeze it.
-
-### Preemption
+## Preemption
 
 **Decided:** it should be a choice. A program picks whether its processes
 are preempted, per `proc/run` or per scheduler. Not on by default without
@@ -213,7 +83,7 @@ kills it. A server would stay fair under one busy connection.
 and what the switch looks like: an argument to `proc/run`, or to
 `sched/new`.
 
-### Typed arrays
+## Typed arrays
 
 **Decided:** immutable arrays with whole-array operations first. Mutable
 buffers later, possibly as a different datatype altogether.
@@ -256,7 +126,14 @@ and not a flag on this one.
 **Open:** namespaces and names (`bytes/`, `f64s/`, or one `arr/` with an
 element type), and whether there is a literal syntax.
 
-### Networking
+## Process-owned handles
+
+A socket would be a handle into a host table, and leaks if its process
+dies without closing it. The Erlang answer fits: the scheduler records
+each process's handles and closes them when it reaps the process
+(`proc/reap` in `lib/Process.slight`).
+
+## Networking
 
 **The line:** the interpreter moves bytes and waits on sockets; Slight
 does everything that involves deciding. It is the line already drawn for
@@ -285,13 +162,10 @@ files, the terminal and the scheduler.
 **What has to exist first:**
 
 - A bytes type. This is why typed arrays come before networking.
-- Ownership of connections. A socket would be a handle into a host table,
-  and leaks if its process dies without closing it. The Erlang answer
-  fits: the scheduler records each process's handles and closes them when
-  it reaps the process (`proc/reap` in `lib/Process.slight`).
+- [Process-owned handles](#process-owned-handles).
 - Waiting with a time limit. Built, though not as `proc/recv` with a
   timeout: `proc/after` sends a message later, and `proc/ask-within`
-  gives up on a reply (Addresses, below).
+  gives up on a reply.
 - Readiness polling. Files use worker threads because they cannot be
   polled; sockets can, and a thread per waiting connection would not
   scale. This is where `mio` goes in behind `io/submit`. It belongs in
@@ -306,121 +180,71 @@ files, the terminal and the scheduler.
 - Whether a server is where the lack of preemption bites, and so whether
   preemption should come first.
 
-### Addresses, timers and monitors
+## Deferred: the browser
 
-These came from a look at a64-slight, the compiler that followed
-ts-slight, which had arrived at them by a long road (its D243, D277).
+The owner has put browser work off to let the language settle. Do not pick
+this up without asking.
 
-**Built:** addresses (`proc/address`, `proc/read`), timers (`proc/after`,
-`proc/cancel`), monitors (`proc/monitor`, `proc/demonitor`), and on top
-of them `proc/ask`, `proc/ask-within`, `proc/reply`, `proc/join-race`,
-`proc/join-any` and `proc/join-all`.
-`docs/scheduler-design.md` has how, and what each costs.
+- **Methods in the source tables.** `defs` maps a name to one span of
+  text, and `sys/source`, `sys/edit-source`, `sys/users`, `code/reload`
+  and the browser all rely on that. A generic function has a definition
+  for each method. Today the browser says which classes a generic function
+  has methods for, and cannot show or edit them.
+- **Records in the UI components.** `cli/lib/Ui.slight` and `Edit.slight`
+  keep their state in small dictionaries with fixed keys and dispatch by
+  hand. They are the obvious first users of records: a record of five
+  slots takes 6 cells where the dictionary takes 91.
+- Ask how editing in the browser has felt before building more on it.
 
-**Decided.** Each of these was first a choice made while building. The
-owner confirmed them all on 21 December 2026, after merging the work:
+## What is built
 
-- An address is a type of its own and is closed by the collector, where
-  a64-slight's needed `disconnect`.
-- `proc/recv` has no time limit.
+| | What | Described in |
+|---|---|---|
+| The core | The reader, resolver, machine, collector and one-shot continuations; `match` | [interpreter-design.md](interpreter-design.md) |
+| Processes | The scheduler, addresses, monitors, timers, `proc/ask`, joining several, detached children | [scheduler-design.md](scheduler-design.md) |
+| Records | Records with one parent, generic functions on up to four arguments, the next method | [records-design.md](records-design.md) |
+| The browser | Namespaces, names, users and source; a transcript, an input line, an editor | [browser-design.md](browser-design.md) |
+| Highlighting | A Sublime Text package | [its README](../editors/sublime/README.md) |
+
+The language as a whole is in [language.md](language.md).
+
+## Decisions already made
+
+The design documents have the reasoning for most of these.
+
+**Processes** (all confirmed by the owner)
+
+- An address is a type of its own and is closed by the collector.
+- `proc/recv` has no time limit; `proc/after` and `proc/ask-within` do
+  that job.
 - Anyone holding a timer's or a monitor's number may stop it.
-- Monitors and timers are in the Rust half of the scheduler. The first
-  design had both in the Slight loop; `scheduler-design.md` says why that
-  changed. The Rust half now handles ten effects where it handled four.
-- `proc/ask` is the safe one: it monitors the process it asks and raises
-  `(error ended pid)`. a64-slight made the same choice.
-- A failing process still prints its error when it is monitored but not
-  joined. A supervisor would find that noisy.
+- Monitors and timers are in the Rust half of the scheduler.
+- `proc/ask` monitors the process it asks and raises `(error ended pid)`.
+- A failing process prints its error when it is monitored but not joined.
+  A supervisor would find that noisy.
 - Monitoring a process that has already ended reports `no-process`, even
-  to its parent, who could still join it for the real result. The
-  join-several functions work round it by joining on that notice.
-- A parent that kills its child keeps no result for it, so joining it
-  afterwards raises `no-process`, not `killed`.
-  Whoever was joining at the time, and any monitor, still hears `killed`.
-- The join-several functions are `proc/join-race` and so on, not
-  a64-slight's `join/race`, to stay in the `proc/` namespace. And
-  `proc/join-race` takes the winner's result, where a64-slight's left it
-  to be joined again.
-- `match` is an operation of the machine's, so the machine does now see
-  one piece of sugar.
-- `^name` is how a pattern asks for the value of a variable.
+  to its parent, who could still join it for the real result.
+- A parent that kills its child keeps no result for it: joining it
+  afterwards raises `no-process`. Whoever was joining at the time, and any
+  monitor, still hears `killed`.
+- `proc/join-race` takes the winner's result.
 
-**`match`** came from the same look at a64-slight, and is built:
-`(match topic (pattern body ...) ...)`, in `docs/language.md`. The
-scheduler's own effect dispatch in `lib/Process.slight` is written with
-it. Left open:
+**`match`**
 
-- `(recv (pattern body ...) ...)` is a match on the next message that
-  drops what fits nothing, as a64-slight's does. It reads the mailbox
-  only; there is no such form for an address.
-- `^name` in a pattern compares with a variable, which was added after
-  the count below showed that half of what guards would be used for is
-  that.
-- No guards, and a name cannot appear twice in a pattern. How much
-  guards would be used was counted, in a64-slight's examples and
-  libraries, which are written with `match` and have none either, and
-  in this repository once the Prelude, the browser and the editor were
-  written with it:
+- It is an operation of the machine's, and `^name` in a pattern is the
+  value of a variable.
+- `(recv (pattern body ...) ...)` drops a message that fits nothing. It
+  reads the mailbox only. A form for an address is still open.
+- No guards so far, and a name cannot appear twice in a pattern. This was
+  counted: of 1,265 clauses in a64-slight and 117 here, 8 and 2 would have
+  used a guard for something an `if` in the body cannot do.
 
-  | | Clauses | Body opens with a test of a name the pattern bound | ...and its else repeats a later clause |
-  |---|---|---|---|
-  | a64-slight | 1,265 | 51 (4%) | 8 (0.6%) |
-  | rs-slight | 117 | 7 (6%) | 2 |
+**Records**
 
-  The last column is where a guard would do something an `if` in the
-  body cannot: let the value fall through to a later clause. Half the
-  51 tests are `eq?` or `==` against another value, which a pattern
-  that could name an existing variable would cover without guards. The
-  count misses code that was shaped to avoid wanting one. There are two
-  such places here: `browser/loop`, where what a key means depends on
-  who has the keys, is a `match` for the events that always mean one
-  thing with a `cond` inside its last clause; and the ring example's
-  actor tests whether it is the last in the ring between two patterns.
-- The examples are written with `match` and `recv` where they choose
-  by the shape of a message or an event. None of them wanted a guard:
-  the ring's actor, which looked as if it would, is an `if` inside its
-  ping clause.
-
-**What would follow:**
-
-- `io/sleep` still goes through the Slight loop each way. It could be
-  made of a timer and an address, which might be cheaper; not measured.
-
-### A sensible order
-
-1. The tests column.
-2. Preemption, as a choice, with multi-segment continuations.
-3. Typed arrays: bytes first.
-4. Process-owned handles.
-5. Networking.
-
-## Records and generic functions: what is done and what is next
-
-Done (`src/records.rs`, `docs/records-design.md`): records with one
-parent, generic functions that choose by up to four arguments, the next
-method, and the forms `defrecord`, `defgeneric`, `defmethod` and
-`next-method`, which the resolver rewrites into calls of `rec/define`,
-`gen/define`, `gen/add` and `gen/next`. The owner chose immutable records
-with multimethods over objects with state, and single inheritance.
-
-What was planned to follow, in this order:
-
-1. **Methods in the source tables and the browser.** `defs` maps a name
-   to one span of text, and `sys/source`, `sys/edit-source`, `sys/users`,
-   `code/reload` and the browser all rely on that. A generic function has
-   a definition for each method. This is the larger piece. Today the
-   browser says which classes a generic function has methods for and
-   cannot show them.
-2. **Records in `match`**, which is small because a record's values are
-   a list.
-
-Not planned: more than one parent, methods for one particular value,
-`:before` and `:after`, a metaobject protocol. The design document says
-why for each.
-
-The UI components (`cli/lib/Ui.slight`, `Edit.slight`) keep their state
-in small dictionaries with fixed keys and dispatch by hand. They are the
-obvious first users: a record is a fifteenth of the memory.
+- Immutable records with multimethods, not objects with state, and single
+  inheritance: the owner's choice.
+- Not planned: more than one parent, methods for one particular value,
+  `:before` and `:after`, a metaobject protocol.
 
 ## Other things left open
 
@@ -455,7 +279,3 @@ None of these is the next task, but each came up and was set aside:
   - Its array builtins, as a ready list of names for typed arrays.
 - `io/sleep` still makes a trip through the Slight loop each way. Made
   of a timer and an address it might be cheaper; not measured.
-
-The owner has used the browser at each stage, and was about to try the
-editor as the last session ended. Ask how editing felt before building
-more on it.
