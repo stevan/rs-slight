@@ -48,6 +48,11 @@ use crate::word::*;
 /// often (counted in process switches) so that it can poll.
 const POLL_EVERY: u32 = 64;
 
+/// The smallest share of steps a process can be given. Stopping one costs a
+/// step, and so does each scheduler run inside another; a share must leave
+/// room to get something done.
+const LEAST_SHARE: u64 = 16;
+
 enum Entry {
     /// A new process: call the thunk.
     Start(Word),
@@ -112,6 +117,11 @@ pub struct Sched {
     procs: HashMap<u32, Proc>,
     current: u32,
     until_poll: u32,
+    /// How many steps a process may take before others have a turn; or None,
+    /// when it runs until it performs an effect.
+    pub(crate) share: Option<u64>,
+    /// The step at which the current process began its share.
+    began: u64,
     /// Which scheduler this is, of all the machine has made.
     pub(crate) serial: u32,
     addrs: Vec<Option<Addr>>,
@@ -131,6 +141,11 @@ pub struct Sched {
 }
 
 impl Sched {
+    /// The step at which the running process has had its share.
+    pub(crate) fn share_ends(&self) -> Option<u64> {
+        self.share.map(|share| self.began + share + 1)
+    }
+
     /// Everything the collector must keep alive.
     pub(crate) fn roots(&self) -> impl Iterator<Item = Word> + '_ {
         let queued = self.queue.iter().flat_map(|(_, entry)| match entry {
@@ -347,8 +362,15 @@ impl Vm {
         self.scheds.iter().flatten().map(|s| s.monitors.len()).sum()
     }
 
-    /// (sched/new)
-    pub(crate) fn sched_new(&mut self) -> Word {
+    /// (sched/new share): `share` is a number of steps, or () for none.
+    pub(crate) fn sched_new(&mut self, share: Word) -> Step<Word> {
+        let share = if share == Word::NIL {
+            None
+        } else if share.is_int() && share.as_int() > 0 {
+            Some((share.as_int() as u64).max(LEAST_SHARE))
+        } else {
+            return self.raise("not-a-share", share);
+        };
         let slot = match self.scheds.iter().position(Option::is_none) {
             Some(i) => i,
             None => {
@@ -357,8 +379,8 @@ impl Vm {
             }
         };
         self.sched_serial += 1;
-        self.scheds[slot] = Some(Sched { until_poll: POLL_EVERY, serial: self.sched_serial, ..Sched::default() });
-        Word::imm(SUB_SCHED, slot as u32)
+        self.scheds[slot] = Some(Sched { until_poll: POLL_EVERY, share, serial: self.sched_serial, ..Sched::default() });
+        Ok(Word::imm(SUB_SCHED, slot as u32))
     }
 
     /// (sched/free s)
@@ -489,6 +511,7 @@ impl Vm {
     pub(crate) fn sched_run(&mut self, s: Word) -> Step<()> {
         let serial = self.sched(s)?.serial;
         let io_pending = self.io.pending_for(serial) > 0;
+        let (steps, mut next_tick) = (self.steps, self.next_tick);
         loop {
             let sched = self.sched(s)?;
             if io_pending {
@@ -506,7 +529,17 @@ impl Vm {
             if !sched.procs.contains_key(&pid) {
                 continue; // killed while it waited its turn
             }
+            if sched.share.is_some() {
+                // A process that goes on by itself, as after (proc/self),
+                // goes on with the share it had. One that got a new one
+                // each time could keep the others out for ever.
+                if sched.current != pid {
+                    sched.began = steps;
+                }
+                next_tick = next_tick.min(sched.share_ends().unwrap());
+            }
             sched.current = pid;
+            self.next_tick = next_tick;
             // As `handle` and `resume` do: the process runs in a segment of
             // its own, with this scheduler as its handler.
             let below = self.cons(s, self.k);
@@ -528,7 +561,9 @@ impl Vm {
                         return self.raise("dead-continuation", k);
                     }
                     if owned {
+                        let handler = self.heap.get(k, 1);
                         self.heap.free(k);
+                        self.reattach_segments(handler);
                     } else {
                         self.heap.set(k, 0, Word::UNBOUND);
                     }
@@ -561,6 +596,36 @@ impl Vm {
         let event = self.list(PAIR, &[Word::int(pid as i32).unwrap(), error, k]);
         self.ret(event);
         Ok(())
+    }
+
+    /// Stop the running process where it is, about to be given `value`, and
+    /// put it at the back of the queue. The next one runs. With no process
+    /// running, just carry on with the value.
+    ///
+    /// This is what (proc/yield) does, except that nothing is performed: a
+    /// process inside handlers of its own stops too, and they see nothing.
+    pub(crate) fn preempt(&mut self, value: Word) -> Step<()> {
+        match self.nearest_scheduler() {
+            Some(cell) => self.preempt_under(cell, value),
+            None => {
+                self.ret(value);
+                Ok(())
+            }
+        }
+    }
+
+    /// The same, for the process of the scheduler in this cell of m.
+    pub(crate) fn preempt_under(&mut self, cell: Word, value: Word) -> Step<()> {
+        let (s, k) = self.detach_process(cell);
+        let sched = self.sched(s)?;
+        sched.queue.push_back((sched.current, Entry::Resume { k, value, owned: true }));
+        // its next turn is a new share, even if nobody else wants one
+        sched.current = NOBODY;
+        // Look at I/O now, if there is any. Processes that have to be
+        // stopped take long turns, and a timer or a key should not wait for
+        // POLL_EVERY of them.
+        sched.until_poll = 1;
+        self.sched_run(s)
     }
 
     /// (sched/pid? value): whether a value could be a pid.

@@ -109,6 +109,7 @@ const EXPR: &str = concat!(
     "g(x)   = (-x * x + 1)\n",
     "g(5)   = -24\n",
     "g'(x)  = -(x + x)\n",
+    "g''(x) = -2\n",
     "g has 3 nodes, counting what is under the minus as none\n",
 );
 

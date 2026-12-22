@@ -55,7 +55,7 @@
 //! The resolver also fills in the debug tables (see debug.rs): which source
 //! line each stretch of code came from, and which function it belongs to.
 
-use crate::heap::{FLOAT, PAIR, STR};
+use crate::heap::{FLOAT, PAIR, RECORD, STR};
 use crate::machine::Vm;
 use crate::word::*;
 
@@ -79,6 +79,15 @@ pub const LAMBDA_REST: i32 = 2;
 
 /// A scope entry no source symbol can match: a temporary made by sugar.
 const HIDDEN: u32 = u32::MAX;
+
+/// Whether the first name in a list pattern makes it a pattern for a
+/// record: it has a namespace, and is not one of the other things a name in
+/// a pattern can be.
+fn names_a_class(name: &str) -> bool {
+    !name.starts_with('^')
+        && !name.starts_with("...")
+        && name.split_once('/').is_some_and(|(space, rest)| !space.is_empty() && !rest.is_empty())
+}
 
 /// What a binding form binds its name to.
 enum Bound {
@@ -565,6 +574,14 @@ impl Vm {
     //   (p ...)        a list of exactly that many items, each fitting its
     //                  pattern
     //   (p ... ...r)   a list of at least that many; r is bound to the rest
+    //   (ns/class p ...)  a record of that class, or of one that inherits
+    //                  from it, each slot fitting its pattern. ...r works
+    //                  here too
+    //
+    // A list pattern is told from a record pattern by how the first name is
+    // spelt: one with a namespace is a class. Whether a class of that name
+    // exists yet is not asked, since then the meaning of a pattern would
+    // depend on what had been loaded before it.
     //
     // match is the one piece of sugar the machine does see. A clause is
     //
@@ -588,6 +605,13 @@ impl Vm {
     // VAR or GLOBAL that name would be as an expression there: a variable
     // outside the match, never a name the same pattern binds, since those
     // are not in the environment until the whole pattern has fitted.
+    //
+    // A record pattern is a RECORD cell, (class . (count . patterns)), so
+    // that list patterns pay nothing for there being such a thing. The
+    // class is a VAR or GLOBAL too, where a record has a number. `count` is
+    // how many slots there are patterns for, or -1 less that when a rest
+    // pattern follows. The patterns end in PAT_ANY and not in (), because a
+    // record of an inheriting class has more slots after these.
 
     /// (recv (pattern body ...) ...) takes the next message and matches it.
     /// A message nothing fits is handed to proc/dead-letter, and the next is
@@ -756,6 +780,18 @@ impl Vm {
             },
             None => None,
         };
+        let class = match items.first().and_then(|first| first.as_imm(SUB_SYM)) {
+            Some(s) if names_a_class(&self.symbols[s as usize]) => {
+                items.remove(0);
+                let class = self.variable(s, scope)?;
+                if class.is_cell() {
+                    let name = &self.symbols[s as usize];
+                    return Err(format!("{name} in a pattern must be a class, and is a function here: {}", self.show(p)));
+                }
+                Some(class)
+            }
+            _ => None,
+        };
         let mut patterns = Vec::new();
         for &item in &items {
             patterns.push(self.pattern(item, names, scope)?);
@@ -774,13 +810,18 @@ impl Vm {
                 };
                 name(self, rest)?
             }
+            None if class.is_some() => Word::op(PAT_ANY),
             None => Word::NIL,
         };
         self.note_line(self.cur_line);
         for &item in patterns.iter().rev() {
             pattern = self.heap.alloc(PAIR, item, pattern);
         }
-        Ok(pattern)
+        let Some(class) = class else { return Ok(pattern) };
+        let given = patterns.len() as i32;
+        let count = Word::int(if rest.is_some() { -1 - given } else { given }).unwrap();
+        let slots = self.heap.alloc(PAIR, count, pattern);
+        Ok(self.heap.alloc(RECORD, class, slots))
     }
 
     /// (and a b c) -> (LET a (IF v (and b c) v)); `or` swaps the branches.

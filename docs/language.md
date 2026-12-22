@@ -454,6 +454,7 @@ A pattern is one of:
 | `^name` | whatever the variable `name` holds, compared with `eq?` |
 | `(p1 p2 ...)` | a list of exactly that many items, each fitting its pattern |
 | `(p1 p2 ...rest)` | a list of at least that many; `rest` is bound to what is left |
+| `(space/class p1 p2 ...)` | a record of that class, each slot fitting its pattern: see [Records](#records-and-generic-functions) |
 
 ```lisp
 (defun sum (numbers)
@@ -670,6 +671,42 @@ The classes of other values are the names `type/of` gives, with three
 over them: `list` over `cons` and `nil`; `function` over `lambda`,
 `builtin`, `generic` and `class`; and `any` over everything.
 
+`match` takes a record apart with a pattern that looks like the call that
+makes one: the class, and a pattern for each slot.
+
+```lisp
+(defrecord shape/any () (name))
+(defrecord shape/circle (shape/any) (r))
+(defrecord shape/rect (shape/any) (w h))
+
+(defun shape/size (s)
+    (match s
+        ((shape/circle _ r)   (* 2 r))
+        ((shape/rect _ w h)   (list w h))
+        ((shape/any name)     name)))
+(map shape/size (list (shape/circle "dot" 2) (shape/rect "box" 2 3) (shape/any "blob")))   ; => (4 (2 3) "blob")
+
+(match (shape/rect "box" 2 3) ((shape/any name) name))              ; => "box"
+(match (shape/rect "box" 2 3) ((shape/any name ...more) more))      ; => (2 3)
+(match '(shape/any "box") ((shape/any name) name) (_ :not-a-record))   ; => not-a-record
+(try (lambda () (match 5 ((shape/rect w h) w))) cadr)               ; => arity
+```
+
+- The class must have a namespace. A list pattern whose first name has a
+  `/` in it, `(shape/rect ...)`, is for a record; one whose first name has
+  none, `(point x y)`, is for a list and binds `point`. So a class to be
+  used in `match` needs a name like `geo/point`.
+- A pattern for a class fits a record of any class that inherits from it.
+  It has a pattern for each of its own class's slots, and the slots the
+  other adds are passed over. So put the more particular class first.
+- `(shape/rect ..._)` asks only what class it is. `...rest` is a list of
+  the slots left, those an inheriting class adds included.
+- The wrong number of patterns is the error `(error arity class)` when the
+  clause is tried, whatever the value. A name that is not defined is
+  `unbound`, and one that is not a class is `not-a-class`.
+- A record made before its class was defined again fits only if the slots
+  the class has now are the first ones the record has, in the same order.
+
 A generic function is one name for several functions, its methods, and
 chooses among them by the classes of its arguments.
 `(defgeneric name (parameter ...))` defines one, and the comment above it
@@ -757,8 +794,6 @@ the function's first parameter is the methods after it, and
   things, and a dictionary for a table.
 - A record is written `#<class value ...>`, and cannot be read back.
 - A record is not a dictionary key.
-- `match` does not take records apart yet. `rec/get`, or `rec/values`
-  and a pattern for the list, does.
 - The browser shows a class and a generic function with their comment
   and source, but not the methods' source yet.
 - [records-design.md](records-design.md) says how this is built.
@@ -877,6 +912,7 @@ share nothing and communicate by sending each other messages.
 | Call | Meaning |
 |---|---|
 | `(proc/run thunk)` | run `thunk` as process 1 with everything it starts; gives its value |
+| `(proc/run thunk share)` | the same, stopping any process that takes more than `share` steps in one turn |
 | `(proc/spawn thunk)` | start a process; gives its pid |
 | `(fork body ...)` | the same, for a body written in place |
 | `(proc/self)`, `(proc/parent)` | this process's pid, and its parent's |
@@ -945,7 +981,8 @@ How processes behave:
 
 - **Scheduling is cooperative.** A process runs until it calls `proc/send`,
   `proc/recv`, `proc/yield`, `proc/join`, or an I/O function. A process that loops without
-  doing any of these stops everything else.
+  doing any of these stops everything else, unless `proc/run` is given a
+  share: see [A share of steps](#a-share-of-steps).
 - **Messages arrive in order** from any one sender. `proc/recv` takes the oldest
   message; there is no way to pick one out of the middle.
 - **Sending to a process that has finished** is not an error; the message
@@ -975,7 +1012,8 @@ How processes behave:
   `(error unhandled effect)`, unless a handler is installed around
   `proc/run`: then the effect is passed out to it.
 - **A process may call `proc/run`.** The inner run has its own processes,
-  pids and timers, and while it runs nothing else of the outer one does.
+  pids and timers, and while it runs nothing else of the outer one does,
+  unless the outer one was given a share.
 
 ```lisp
 (proc/run (lambda ()
@@ -1003,6 +1041,38 @@ How processes behave:
           (try (lambda () (proc/join dropped)) cadr))))
 ; => (working wanted no-process)
 ```
+
+### A share of steps
+
+A number after the thunk is how many machine steps a process may take
+before the others have a turn. One that has taken them is stopped,
+wherever it is, put at the back of the queue, and later carries on as if
+nothing had happened.
+
+```lisp
+(defun forever () (forever))
+(proc/run (lambda ()
+    (let stuck (fork (forever)))
+    (io/sleep 5)
+    (proc/kill stuck)
+    :stopped) 4096)                   ; => stopped
+```
+
+- **It is off unless asked for.** Without a share that program never ends.
+- **4,096 is a good share.** It costs a busy program about a third of a
+  percent. A smaller one gives quicker turns and costs more.
+- **A process cannot tell.** No handler hears of it, and as nothing can be
+  changed there is nothing for another process to disturb. What can differ
+  is the order in which messages from different processes arrive.
+- **Do not count on turns.** Without a share, everything between two
+  effects happens before anyone else moves, and a program can come to lean
+  on that. With one it does not. Wait for a message or a `proc/join`, and
+  not for a `proc/yield` to have been long enough.
+- **The screen is the exception**, being shared and changed in place. Leave
+  drawing to one process.
+- **One call of a builtin is one step**, however long it takes.
+- A share under 16 is taken as 16. Anything but a whole number above nought
+  is `(error not-a-share value)`.
 
 ### Receiving by pattern
 

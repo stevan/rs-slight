@@ -196,3 +196,23 @@ fn any_number_is_a_length_of_time() {
     assert!(start.elapsed().as_millis() < 5000, "something waited");
 }
 
+
+#[test]
+fn a_program_that_never_ends_can_be_interrupted() {
+    // With and without a share of steps: both are seen to at the same tick.
+    for share in ["", " 100", " 4096", " 1000000"] {
+        let mut vm = slight::Vm::with_prelude();
+        let flag = vm.io.interrupt_flag();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let program = format!("(defun spin () (spin)) (proc/run (lambda () (fork (spin)) (spin)){share})");
+        let error = vm.eval_str(&program).expect_err("only an interrupt ends it");
+        setter.join().unwrap();
+        assert!(error.starts_with("interrupted"), "{share}: {error}");
+        // and the machine can be used again
+        let v = vm.eval_str("(+ 1 2)").unwrap();
+        assert_eq!(vm.show(v), "3");
+    }
+}

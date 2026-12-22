@@ -100,6 +100,9 @@ pub struct Special {
     pub error: u32,
 }
 
+/// How often, in steps, the run loop looks for an interrupt.
+const TICK: u64 = 4096;
+
 pub struct Vm {
     pub heap: Heap,
     pub(crate) symbols: Vec<String>,
@@ -149,6 +152,10 @@ pub struct Vm {
     /// each size of step may do that only once.
     pub reserve: usize,
     pub steps: u64,
+    /// The step at which to look up from the program: to see whether it has
+    /// been interrupted, and whether a process has had its share. Never
+    /// more than TICK away.
+    pub(crate) next_tick: u64,
     /// When set, counts machine steps by the function whose code is being
     /// evaluated. Slow; for finding out where a program spends its steps.
     pub profile: Option<HashMap<String, u64>>,
@@ -272,6 +279,7 @@ impl Vm {
             gc_stress: false,
             reserve: RESERVE,
             steps: 0,
+            next_tick: 0,
             profile: None,
             out: Box::new(std::io::stdout()),
             rng: std::time::SystemTime::now()
@@ -642,19 +650,32 @@ impl Vm {
             }
             free_before = self.heap.free_count();
             self.steps += 1;
-            if self.steps & 0xfff == 0 && self.io.interrupted() {
-                self.fault_site = Word::NIL;
-                let trace = self.trace(Word::NIL, self.k, self.m);
-                self.io.clear_interrupt();
-                self.k = Word::NIL;
-                self.m = Word::NIL;
-                self.ret(Word::NIL);
-                return Err(format!("interrupted{}", trace.join("")));
+            let mut overrun = None;
+            if self.steps >= self.next_tick {
+                if self.io.interrupted() {
+                    self.fault_site = Word::NIL;
+                    let trace = self.trace(Word::NIL, self.k, self.m);
+                    self.io.clear_interrupt();
+                    self.k = Word::NIL;
+                    self.m = Word::NIL;
+                    self.ret(Word::NIL);
+                    return Err(format!("interrupted{}", trace.join("")));
+                }
+                self.next_tick = self.steps + TICK;
+                overrun = self.overrun();
             }
             if self.profile.is_some() {
                 self.profile_step();
             }
-            let result = if self.returning { self.step_return() } else { self.step_eval() };
+            let result = if let Some(scheduler) = overrun {
+                // This step goes on stopping the process, and not on what
+                // it was about to do.
+                self.preempt_under(scheduler, self.c).map(|()| None)
+            } else if self.returning {
+                self.step_return()
+            } else {
+                self.step_eval()
+            };
             match result {
                 Ok(None) => {}
                 Ok(Some(value)) => return Ok(value),
@@ -780,8 +801,12 @@ impl Vm {
                     self.eval(self.nth(rest, 1), env);
                 }
                 self.match_parts = parts;
-                if let Err(global) = fitted {
-                    return self.raise("unbound", Word::sym(self.global_syms[global as usize]));
+                if let Err(wrong) = fitted {
+                    return match wrong.as_imm(SUB_GLOBAL) {
+                        Some(global) => self.raise("unbound", Word::sym(self.global_syms[global as usize])),
+                        None if wrong.as_imm(SUB_CLASS).is_some() => self.raise("arity", wrong),
+                        None => self.raise("not-a-class", wrong),
+                    };
                 }
             }
             Some(OP_LAMBDA) => {
@@ -825,9 +850,11 @@ impl Vm {
     /// parts of the value the pattern names, in order.
     ///
     /// `env` is where the match is: a pattern can hold a variable, to be
-    /// compared with the value. An unbound global there is the one way this
-    /// can fail, and it is given back by number.
-    fn fits(&self, mut pattern: Word, mut value: Word, env: Word, parts: &mut Vec<Word>) -> Result<bool, u32> {
+    /// compared with the value, or that holds the class of a record. What
+    /// is wrong with one is given back as a word: the GLOBAL that is
+    /// unbound, the class that has another number of slots than the pattern,
+    /// or the value that should have been a class and is not.
+    fn fits(&self, mut pattern: Word, mut value: Word, env: Word, parts: &mut Vec<Word>) -> Result<bool, Word> {
         loop {
             if let Some(op) = pattern.as_imm(SUB_OP) {
                 if op == PAT_BIND {
@@ -845,12 +872,24 @@ impl Vm {
                 }
                 if let Some(global) = pattern.as_imm(SUB_GLOBAL) {
                     let held = self.globals[global as usize];
-                    return if held == Word::UNBOUND { Err(global) } else { Ok(self.equal(held, value)) };
+                    return if held == Word::UNBOUND { Err(pattern) } else { Ok(self.equal(held, value)) };
                 }
                 return Ok(pattern == value); // (), a number, a symbol, a boolean
             }
             if self.heap.kind(pattern) != PAIR {
-                return Ok(self.equal(pattern, value)); // a string or a float
+                // A record's class is a number. In a pattern for a record
+                // it is a variable.
+                if self.heap.kind(pattern) != RECORD || self.heap.get(pattern, 0).is_int() {
+                    return Ok(self.equal(pattern, value)); // a string or a float
+                }
+                let slots = self.heap.get(pattern, 1);
+                let count = self.heap.get(slots, 0).as_int();
+                if !self.fits_class(self.heap.get(pattern, 0), count, value, env)? {
+                    return Ok(false);
+                }
+                pattern = self.heap.get(slots, 1);
+                value = self.heap.get(value, 1);
+                continue;
             }
             let first = self.heap.get(pattern, 0);
             if first == Word::op(OP_QUOTE) {
@@ -862,6 +901,28 @@ impl Vm {
             pattern = self.heap.get(pattern, 1);
             value = self.heap.get(value, 1);
         }
+    }
+
+    /// Whether a value is a record that a pattern for the class in the
+    /// variable `class` can take apart. The pattern is checked against the
+    /// class whatever the value is, so that a mistake in a clause is found
+    /// the first time it is tried.
+    fn fits_class(&self, class: Word, count: i32, value: Word, env: Word) -> Result<bool, Word> {
+        let held = if let Some(global) = class.as_imm(SUB_GLOBAL) {
+            match self.globals[global as usize] {
+                Word::UNBOUND => return Err(class),
+                held => held,
+            }
+        } else {
+            self.nth(env, class.as_imm(SUB_VAR).unwrap() as usize)
+        };
+        let version = held.as_imm(SUB_CLASS).ok_or(held)?;
+        let slots = self.slot_count(version) as i32;
+        let right_number = if count < 0 { -1 - count <= slots } else { count == slots };
+        if !right_number {
+            return Err(held);
+        }
+        Ok(self.heap.is(value, RECORD) && self.has_slots_of(self.class_of(value), version))
     }
 
     fn step_return(&mut self) -> Step<Option<Word>> {
@@ -1101,6 +1162,118 @@ impl Vm {
         self.k = frames;
         self.ret(value);
         Ok(())
+    }
+
+    /// The scheduler whose process is running, if a handler is one that is
+    /// still there.
+    pub(crate) fn live_scheduler(&self, handler: Word) -> Option<&crate::sched::Sched> {
+        self.scheds.get(handler.as_imm(SUB_SCHED)? as usize)?.as_ref()
+    }
+
+    /// The nearest scheduler running this, as the cell of m it is in.
+    pub(crate) fn nearest_scheduler(&self) -> Option<Word> {
+        let mut cell = self.m;
+        while cell != Word::NIL {
+            if self.live_scheduler(self.heap.get(self.heap.get(cell, 0), 0)).is_some() {
+                return Some(cell);
+            }
+            cell = self.heap.get(cell, 1);
+        }
+        None
+    }
+
+    /// A tick: whether some scheduler running this gives its processes a
+    /// share of steps, and this one has had more. Gives the cell of m it is
+    /// in: the outermost, when one runs inside another, since stopping that
+    /// one's process stops everything inside it.
+    ///
+    /// A process is only stopped as it returns a value, when its frames are
+    /// all there is to keep. That is never many steps off, so if this is
+    /// not such a moment the next step is looked at instead. Otherwise the
+    /// next tick is moved up to when the first share runs out.
+    #[cold]
+    fn overrun(&mut self) -> Option<Word> {
+        if !self.scheds.iter().flatten().any(|sched| sched.share.is_some()) {
+            return None;
+        }
+        if !self.returning {
+            self.next_tick = self.steps + 1;
+            return None;
+        }
+        let (mut found, mut cell, mut next) = (None, self.m, self.next_tick);
+        while cell != Word::NIL {
+            let handler = self.heap.get(self.heap.get(cell, 0), 0);
+            if let Some(end) = self.live_scheduler(handler).and_then(|sched| sched.share_ends()) {
+                if self.steps >= end {
+                    found = Some(cell);
+                } else {
+                    next = next.min(end);
+                }
+            }
+            cell = self.heap.get(cell, 1);
+        }
+        self.next_tick = next;
+        found
+    }
+
+    /// Take the running process off a scheduler, given as the cell of m it
+    /// is in: detach everything above that as one continuation, however
+    /// many handlers the process is inside, and be left where the scheduler
+    /// was called from. Gives the scheduler and the continuation.
+    ///
+    /// Nothing is performed, so the handlers in between do not hear of it.
+    ///
+    ///   m:  (h1 . k1) → (h2 . k2) → (scheduler . k3) → below
+    ///       └───── segments ─────┘
+    ///
+    /// becomes CONT (k . EXT (scheduler . segments)), with k3 and `below`
+    /// for the registers. The cells of m have one owner, so they are cut
+    /// off and joined on again as they are. With no segments in between it
+    /// is the continuation `perform` would have made.
+    ///
+    /// Only sched.rs holds a continuation of several segments. None is
+    /// given to a program, so `resume` and ctl/trace do not know of them.
+    pub(crate) fn detach_process(&mut self, cell: Word) -> (Word, Word) {
+        let entry = self.heap.get(cell, 0);
+        let scheduler = self.heap.get(entry, 0);
+        let handler = if cell == self.m {
+            scheduler
+        } else {
+            let mut last = self.m;
+            while self.heap.get(last, 1) != cell {
+                last = self.heap.get(last, 1);
+            }
+            self.heap.set(last, 1, Word::NIL);
+            self.heap.alloc(EXT, scheduler, self.m)
+        };
+        let continuation = self.heap.alloc(CONT, self.k, handler);
+        self.k = self.heap.get(entry, 1);
+        self.m = self.heap.get(cell, 1);
+        self.heap.free(entry);
+        self.heap.free(cell);
+        (scheduler, continuation)
+    }
+
+    /// Put back what `detach_process` cut off, if there is any, on top of
+    /// the scheduler's own segment, which is the top of m. `handler` is the
+    /// second half of the continuation, and is used up.
+    pub(crate) fn reattach_segments(&mut self, handler: Word) {
+        if !self.heap.is(handler, EXT) {
+            return;
+        }
+        let segments = self.heap.get(handler, 1);
+        self.heap.free(handler);
+        let mut last = segments;
+        while self.heap.get(last, 1) != Word::NIL {
+            last = self.heap.get(last, 1);
+        }
+        self.heap.set(last, 1, self.m);
+        self.m = segments;
+        // One of the segments may be a scheduler inside this one, whose
+        // process had also had its share. Look at the next step. Left until
+        // this scheduler's own share ended, the outer would be stopped
+        // again then, and the inner one never.
+        self.next_tick = self.steps + 1;
     }
 }
 

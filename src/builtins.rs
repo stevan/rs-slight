@@ -178,7 +178,7 @@ builtins! {
     Apply "ctl/apply" 2, "(ctl/apply f arguments)", "Call f with the items of a list as its arguments.";
 
     // sched/: the host half of the process scheduler. See lib/Process.slight.
-    SchedNew "sched/new" 0, "(sched/new)", "A new scheduler. Internal to the process library.";
+    SchedNew "sched/new" 1, "(sched/new share)", "A new scheduler. Its processes may each take share steps before the others have a turn, or with () run until they perform an effect. Internal to the process library.";
     SchedFree "sched/free" 1, "(sched/free s)", "Discard a scheduler. Internal to the process library.";
     SchedRun "sched/run" 1, "(sched/run s)", "Run processes until one performs an effect the host does not handle. Gives (pid effect k), or poll when I/O should be checked, or () when nothing can run. Internal to the process library.";
     SchedSpawn "sched/spawn" 3, "(sched/spawn s pid thunk)", "Register a process and queue it. Internal to the process library.";
@@ -189,6 +189,7 @@ builtins! {
     SchedSubmit "sched/submit" 2, "(sched/submit s request)", "As io/submit, for a scheduler's loop: the operation is that scheduler's, and only its sched/poll is given the result. Internal to the process library.";
     SchedPoll "sched/poll" 2, "(sched/poll s ms)", "As io/poll, for a scheduler's loop: the next finished operation of this scheduler's own, and with () for ms it waits only while one of its own is outstanding. Another scheduler's results are left for it. Gives #true when what finished was a timer set with proc/after, which has been dealt with. Internal to the process library.";
     SchedIsPid "sched/pid?" 1, "(sched/pid? value)", "Whether a value could be a pid: a whole number that is not negative. Internal to the process library.";
+    SchedPreempt "sched/preempt" 0, "(sched/preempt)", "Stop the running process here, as if its time were up, and let the others go first. Unlike proc/yield it performs nothing, so handlers inside the process do not see it. Internal to the process library.";
     SchedTimers "sched/timers" 1, "(sched/timers s)", "How many timers are waiting to send, not counting those with nobody left to tell. Internal to the process library.";
 }
 
@@ -879,13 +880,14 @@ impl Vm {
                 return Err(Fault::Raise(payload));
             }
 
-            B::SchedNew => self.sched_new(),
+            B::SchedNew => self.sched_new(x)?,
             B::SchedFree => self.sched_free(x)?,
             B::SchedRun => return self.sched_run(x),
             B::SchedSpawn => self.sched_spawn(x, y, z)?,
             B::SchedWake => self.sched_enqueue(x, y, z, w, false)?,
             B::SchedResume => self.sched_enqueue(x, y, z, w, true)?,
             B::SchedKill => self.sched_kill(x, y, z)?,
+            B::SchedPreempt => return self.preempt(Word::NIL),
             B::SchedTimers => self.sched_timers(x)?,
             B::SchedIsPid => self.sched_is_pid(x),
             B::Handled => Word::bool(self.m != Word::NIL),

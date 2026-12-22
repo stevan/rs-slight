@@ -82,14 +82,25 @@
 ;; A new kind of expression, long after the operations were written:
 ;; negation, with a method for each operation it should take part in.
 (defrecord expr/neg (expr/any) (of))
+
+;; (expr/minus e) makes a negation, tidied. It looks at what e is made of
+;; and is about these few classes only, so it is a match and not a generic
+;; function: nobody could add to it, and nobody needs to.
+(defun expr/minus (e)
+    (match e
+        ((expr/neg of)  of)
+        ((expr/num n)   (expr/num (- 0 n)))
+        (_              (expr/neg e))))
+
 (defmethod expr/value ((e expr/neg) env) (- 0 (expr/value (rec/get e :of) env)))
 (defmethod expr/show ((e expr/neg)) (str/concat "-" (expr/show (rec/get e :of))))
-(defmethod expr/d ((e expr/neg) by) (expr/neg (expr/d (rec/get e :of) by)))
+(defmethod expr/d ((e expr/neg) by) (expr/minus (expr/d (rec/get e :of) by)))
 
 (define g (expr/add (expr/neg (expr/mul x x)) (expr/num 1)))
 (print "g(x)   = " (expr/show g))
 (print "g(5)   = " (expr/value g at))
 (print "g'(x)  = " (expr/show (expr/d g :x)))
+(print "g''(x) = " (expr/show (expr/d (expr/d g :x) :x)))
 ;; expr/size has no method for a negation, and falls back to the one for
 ;; any expression.
 (print "g has " (expr/size g) " nodes, counting what is under the minus as none")

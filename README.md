@@ -240,10 +240,11 @@ control primitives.
 
 How it behaves:
 
-- **Scheduling is cooperative.** A process runs until it performs an
+- **Scheduling is cooperative, unless asked.** A process runs until it performs an
   effect. `proc/send`, `proc/recv` and `proc/yield` each give the other processes a turn,
   so processes that communicate share time fairly; one that loops without
-  doing any of these holds everything up.
+  doing any of these holds everything up. `(proc/run thunk 4096)` stops a
+  process that has taken 4,096 machine steps so that others get a turn.
 - **State lives in the loop.** There is no mutation, so a process keeps its
   state in the arguments of its own recursion, as `counter` does.
 - **Errors.** An uncaught error ends the process. Whoever joins it has the
@@ -609,20 +610,18 @@ written wholly in Slight the same three runs took 1.6, 17 and 30 seconds.
 ## Not here yet
 
 - Macros.
-- The source of methods in the browser, and records in `match`. See
+- The source of methods in the browser. See
   [docs/records-design.md](docs/records-design.md).
 - Reclaiming code. What `code/eval` compiles is permanent, like all code, so a
   program that evaluates fresh text forever grows.
-- A tests column in the browser, and adding, renaming or deleting a
-  definition from it. See [docs/next-session.md](docs/next-session.md).
+- Adding, renaming or deleting a definition from the browser. See
+  [docs/next-session.md](docs/next-session.md).
 - Styled runs of text within a line, charts, scrollbars.
 - Mouse events. Sockets. Reading a file in pieces.
 - I/O outside `proc/run`: top-level code is not a process, so it cannot `io/sleep`.
 - Links. Selective receive is not planned: addresses do its job.
 - Small strings stored inside the cell. A one-character string currently
   costs 14 bytes.
-- Preemption. A scheduler written in the language is cooperative; preempting
-  would mean the host forcing a `perform` after a step budget.
 - Tagged effects. `perform` goes to the nearest handler, so a handler that
   only wants some effects must pass the rest on by hand, as `try` does. Each
   such handler between a process and the scheduler adds a hop to every

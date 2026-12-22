@@ -145,12 +145,13 @@ Slight reaches the Rust half through these builtins:
 
 | | |
 |---|---|
-| `(sched/new)` | make a scheduler |
+| `(sched/new share)` | make a scheduler; `share` is the steps a process may take in a turn, or `()` |
 | `(sched/run s)` | run until a cold effect, as above |
 | `(sched/spawn s pid thunk)` | register a process and queue it |
 | `(sched/resume s pid k value)` | queue a continuation at the front, so it goes next |
 | `(sched/wake s pid k value)` | queue it at the back |
 | `(sched/kill s pid result)` | forget a process, and tell its monitors `(exit pid result)` |
+| `(sched/preempt)` | stop the running process here and put it at the back of the queue, performing nothing |
 | `(sched/joined? s pid)` | whether one of the join-several functions is waiting for a process |
 | `(sched/timers s)` | how many timers are waiting to send, after dropping those with nobody to tell |
 | `(sched/free s)` | discard the scheduler |
@@ -162,6 +163,8 @@ Sched
   queue     entries of (pid, start thunk) or (pid, continuation, value)
   procs     pid → { mailbox, receiver }
   current   the pid running now
+  share     how many steps a turn may take, if there is a limit
+  began     the step at which this turn began
   serial    which scheduler this is, of all the machine has made
   addrs     slot → { owner, mailbox, receiver, made }
   monitors  monitor → (the pid watched, where to tell)
@@ -175,6 +178,70 @@ have an empty one most of the time.
 Killing a process removes it from `procs`. Entries of its still in the
 queue are not searched for; they are skipped when their turn comes, because
 their pid is no longer alive. Pids are never reused.
+
+### Stopping a process inside handlers
+
+A process that performs an effect is cut off from the scheduler at one
+place: `perform` detaches the segment on top, and the nearest handler gets
+it. A process in a `try` is two segments or more above the scheduler, so
+that is not a way to stop it from outside: the `try` would be handed an
+effect it never asked for.
+
+`detach_process` in `src/machine.rs` takes everything above the nearest
+scheduler at once, as one continuation:
+
+```
+ k:  the frames running now
+ m:  (try's handler . k1) → (scheduler . k2) → below
+
+ becomes   CONT (k . EXT (scheduler . segments))     segments: (try's handler . k1)
+ and leaves   k: k2    m: below
+```
+
+The cells of `m` have one owner, so they are cut off and later joined on
+again as they are; nothing is copied, and no handler hears of it. Both
+walk the segments in between, so it costs by how many handlers the process
+is inside (about 10 ns for each), and not by how deep its calls are. A
+process directly under its scheduler gives the one-cell continuation it
+always did.
+
+Only the queue ever holds a continuation of several segments. Every effect
+still gives the Slight loop one of a single segment.
+
+### A share of steps
+
+`(proc/run thunk 4096)` gives each process a share of 4,096 machine steps
+for a turn. The machine's run loop compares its count of steps with
+`next_tick` before each one, which is how it notices ctrl-c, and does
+nothing else for a program that asked for no share. At a tick it looks
+down `m` for schedulers whose process has had its share, and stops that
+process as above. `(sched/preempt)` does the same on request, for tests.
+
+- **Only as a value is returned.** Then the frames are all there is to
+  keep. In the middle of evaluating there would be an expression and its
+  environment too. The moment is never more than a few steps away, so the
+  tick is put off by one until it comes.
+- **A share goes with a turn, not with a dispatch.** `(proc/self)` and
+  others like it put the process back at the front of the queue. If that
+  began a new share, a loop around it could never be stopped. So a share
+  begins when the process is not the one that ran last.
+- **One scheduler inside another.** The outermost whose share is over is
+  the one obeyed, and what it stops includes the whole of the inner one,
+  its loop and all. The inner's own share is looked at again on the first
+  step after that is put back. If it waited for the next tick, which is
+  the end of the outer share, the outer would win every time and the inner
+  process would never be stopped.
+- **I/O is looked at after each stop**, and not after 64 turns as
+  otherwise. Processes that have to be stopped take long turns.
+- **The least share is 16.** Stopping costs a step for each scheduler, so
+  with a share of one or two everything could go on that.
+
+| | |
+|---|---|
+| Not asked for | 0.2% to 0.3% more instructions, on `fib` and the ring benchmark |
+| 4,096, on the ring benchmark | 0.3% more again |
+| 4,096, twenty processes counting inside a `try` | 0.3% |
+| A 5 ms sleep beside three processes that never stop | wakes about 0.3 ms late |
 
 ### The Slight half
 
@@ -520,8 +587,8 @@ What was given up:
 
 ## Limits
 
-- **Cooperative only.** Nothing interrupts a process that does not perform
-  an effect.
+- **Cooperative unless given a share.** Then nothing interrupts a process
+  that does not perform an effect. Nothing interrupts a builtin at all.
 - **No selective receive.** `proc/recv` takes the oldest message; a reply
   is read at an address instead.
 - **A timer for an address nobody holds** is only dropped once the
@@ -529,8 +596,8 @@ What was given up:
   program waits for such a timer to end.
 - **No links.** A process can be told of another's end with a monitor,
   but nothing ends one process because another did.
-- **An inner scheduler blocks the outer one**, while it runs and while it
-  waits for I/O: its loop waits in `sched/poll`, which stops the whole
+- **An inner scheduler blocks the outer one** while it runs, unless the
+  outer gives a share, and always while it waits for I/O: its loop waits in `sched/poll`, which stops the whole
   machine. What the outer one was waiting for is kept for it, not lost.
 - **An unknown effect is contained only when nothing is outside.** With a
   handler around `proc/run`, such as a `try`, the loop cannot tell whether
