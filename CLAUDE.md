@@ -10,6 +10,9 @@
   `crossterm`, `ratatui-widgets`) and the Slight libraries built on it in
   `cli/lib/`: `Tty`, `Ui`, `Edit`, `Browser`.
 - `docs/`: start with `next-session.md` if you are picking work up.
+- `editors/sublime/`: a Sublime Text package that highlights `.slight`
+  files. A new special form goes in its syntax and its syntax test too;
+  its README says how to run the test.
 - `examples/`, `tests/`, `cli/tests/`, `tools/`.
 
 ## Commands

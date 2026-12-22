@@ -1,0 +1,167 @@
+; SYNTAX TEST "Packages/Slight/Slight.sublime-syntax"
+
+; A comment.
+; <- comment.line.semicolon punctuation.definition.comment
+
+;; (table/get key table) is the value kept under a key.
+(defun table/get (key table ...more)
+; <- punctuation.section.parens.begin
+;^^^^^ keyword.declaration.function
+;      ^^^^^^^^^ entity.name.function
+;                ^ punctuation.section.parameters.begin
+;                 ^^^ variable.parameter
+;                     ^^^^^ variable.parameter
+;                           ^^^ keyword.operator.spread
+;                              ^^^^ variable.parameter
+;                                  ^ punctuation.section.parameters.end
+    (match table
+;   ^ punctuation.section.parens.begin
+;    ^^^^^ keyword.control.conditional
+;          ^^^^^ variable.other
+        (()                  :not-found)
+;                            ^^^^^^^^^^ constant.other.symbol
+;                            ^ punctuation.definition.symbol
+        (((^key v) ...rest)  v)
+;          ^ keyword.operator.value
+;           ^^^ variable.other
+;                  ^^^ keyword.operator.spread
+;                     ^^^^ variable.other
+        ((_ ...rest)         (table/get key rest))
+;         ^ variable.language.anonymous
+;                             ^^^^^^^^^ variable.function
+        (_                   (if (eq? key 1) #true #f))))
+;        ^ variable.language.anonymous
+;                             ^^ keyword.control.conditional
+;                                 ^^^ variable.function
+;                                            ^^^^^ constant.language.boolean
+;                                                  ^^ constant.language.boolean
+
+(defun- helper (x) x)
+;^^^^^^ keyword.declaration.function
+;       ^^^^^^ entity.name.function
+;               ^ variable.parameter
+;                  ^ variable.other
+(define limit 10)
+;^^^^^^ keyword.declaration.variable
+;       ^^^^^ entity.name.constant
+;             ^^ constant.numeric
+(define- hidden "x")
+;^^^^^^^ keyword.declaration.variable
+;        ^^^^^^ entity.name.constant
+;               ^^^ string.quoted.double
+(alias first car)
+;^^^^^ keyword.declaration.alias
+;      ^^^^^ entity.name.function
+;            ^^^ variable.other
+
+; A number is -?digits[.digits]; anything else that starts like one is a name.
+(let n (+ (- 0 (* 3 4)) (% 10 4) -7 1.5 1e3 1.5e3 "x\n\q"))
+;^^^ keyword.declaration.variable
+;    ^ variable.other
+;       ^ variable.function
+;          ^ variable.function
+;               ^ variable.function
+;                 ^ constant.numeric
+;                                ^^ constant.numeric
+;                                   ^^^ constant.numeric
+;                                       ^^^ variable.other
+;                                           ^^^^^ variable.other
+;                                                 ^^^^^^^ string.quoted.double
+;                                                   ^^ constant.character.escape
+;                                                     ^^ invalid.deprecated.escape
+(lambda (x) (str/len x))
+;^^^^^^ keyword.declaration.function.anonymous
+;        ^ variable.parameter
+;            ^^^^^^^ variable.function
+(lambda again (k) (again k))
+;^^^^^^ keyword.declaration.function.anonymous
+;       ^^^^^ entity.name.function
+;              ^ variable.parameter
+;                  ^^^^^ variable.function
+;                        ^ variable.other
+
+; A backquote and a comma are ordinary characters in a name.
+(pprint (list @ARGV sys/argv #t #false 'zebra '(1 2) math/PI a`b,c))
+;^^^^^^ support.function.builtin
+;        ^^^^ variable.function
+;             ^^^^^ variable.language
+;                   ^^^^^^^^ variable.language
+;                            ^^ constant.language.boolean
+;                               ^^^^^^ constant.language.boolean
+;                                      ^ keyword.operator.quote
+;                                       ^^^^^ constant.other.symbol
+;                                             ^ keyword.operator.quote
+;                                                    ^^^^^^^ support.constant
+;                                                            ^^^^^ variable.other
+
+; Processes, and the control functions they are made of.
+(let worker (fork (recv ((:put k v) v))))
+;    ^^^^^^ variable.other
+;            ^^^^ keyword.control.process
+;                  ^^^^ keyword.control.receive
+;                         ^^^^ constant.other.symbol
+(proc/send worker (list :put 1 2))
+;^^^^^^^^^ support.function.builtin
+;          ^^^^^^ variable.other
+(io/sleep 10)
+;^^^^^^^^ support.function.builtin
+(handle (lambda () (perform :ask)) (lambda (eff k) (resume k 41)))
+;^^^^^^ support.function.builtin
+;                   ^^^^^^^ support.function.builtin
+;                                           ^^^ variable.parameter
+;                                                   ^^^^^^ support.function.builtin
+;                                                            ^^ constant.numeric
+(try (lambda () (raise :oops 1)) cadr)
+;^^^ support.function.builtin
+;                ^^^^^ support.function.builtin
+;                                ^^^^ variable.other
+(case n (1 (quote one)) (#true (and n (or 2 (do 3 (when n (cond (n 4))))))))
+;^^^^ keyword.control.conditional
+;           ^^^^^ keyword.operator.quote
+;                               ^^^ keyword.control.conditional
+;                                      ^^ keyword.control.conditional
+;                                            ^^ keyword.control.conditional
+;                                                  ^^^^ keyword.control.conditional
+;                                                          ^^^^ keyword.control.conditional
+
+; Records and generic functions.
+(defrecord shape/rect (shape/any) (width height))
+;^^^^^^^^^ keyword.declaration.class
+;          ^^^^^^^^^^ entity.name.class
+;                      ^^^^^^^^^ entity.other.inherited-class
+;                                  ^^^^^ variable.other.member
+;                                        ^^^^^^ variable.other.member
+;                                              ^ punctuation.section.parens.end
+(defrecord- pet/secret () (code))
+;^^^^^^^^^^ keyword.declaration.class
+;           ^^^^^^^^^^ entity.name.class
+;                          ^^^^ variable.other.member
+(defgeneric shape/area (s ...more))
+;^^^^^^^^^^ keyword.declaration.function
+;           ^^^^^^^^^^ entity.name.function
+;                       ^ variable.parameter
+;                            ^^^^ variable.parameter
+(defmethod shape/area ((b shape/rect) by ...more)
+;^^^^^^^^^ keyword.declaration.function.method
+;          ^^^^^^^^^^ entity.name.function
+;                     ^ punctuation.section.parameters.begin
+;                       ^ variable.parameter
+;                         ^^^^^^^^^^ storage.type.class
+;                                     ^^ variable.parameter
+;                                        ^^^ keyword.operator.spread
+;                                           ^^^^ variable.parameter
+    (* by (next-method b)))
+;    ^ variable.function
+;      ^^ variable.other
+;          ^^^^^^^^^^^ variable.language.super
+;                      ^ variable.other
+(rec/with (shape/rect 2 3) :width 10)
+;^^^^^^^^ variable.function
+;          ^^^^^^^^^^ variable.function
+;                          ^^^^^^ constant.other.symbol
+
+; A definition with its name on the next line is still a definition.
+(defun
+;^^^^^ keyword.declaration
+    late (x) x)
+;   ^^^^ variable.other

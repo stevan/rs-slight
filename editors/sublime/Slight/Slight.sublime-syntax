@@ -1,0 +1,266 @@
+%YAML 1.2
+---
+# Slight (docs/language.md, "Syntax"), for Sublime Text. Scopes follow
+# Sublime's naming guidelines, so any colour scheme works.
+#
+# What the reader does is in src/reader.rs, and what is a form the
+# resolver knows is in `Special` in src/machine.rs. When either gains
+# something, this file and syntax_test_slight.slight should too.
+name: Slight
+scope: source.slight
+version: 2
+file_extensions:
+  - slight
+
+variables:
+  # A name is a run of anything but white space and these. A backquote and
+  # a comma are ordinary characters in a name.
+  delim: '[\s()''";]'
+  sym: '[^\s()''";]+'
+  notdelim: '[^\s()''";]'
+  ends: '(?={{delim}}|$)'
+  # -?digits[.digits] and nothing else: 1e3 is a name, and so is 1.5e3
+  number: '-?\d+(?:\.\d+)?{{ends}}'
+  # what can be at the head of a form and be a function: not a number, a
+  # :symbol, a # word, a ^variable in a pattern, or a ...rest
+  head: '(?!{{number}}|\.\.\.)[^\s()''";:#^][^\s()''";]*'
+  # Calls that stop here and go somewhere else, apart from other calls:
+  # the process and I/O functions, and the control functions they are
+  # made of, by their full names and by the Prelude's short ones.
+  builtin: '(?:(?:proc|io|ctl)/{{sym}}|err/(?:raise|try)|handle|perform|resume|apply|raise|try|print|pprint){{ends}}'
+
+contexts:
+  main:
+    - include: expressions
+
+  expressions:
+    - include: comments
+    - include: strings
+    - include: forms
+    - include: atoms
+
+  comments:
+    - match: ';'
+      scope: punctuation.definition.comment.slight
+      push:
+        - meta_scope: comment.line.semicolon.slight
+        - match: '$\n?'
+          pop: true
+
+  strings:
+    - match: '"'
+      scope: punctuation.definition.string.begin.slight
+      push:
+        - meta_scope: string.quoted.double.slight
+        - match: '"'
+          scope: punctuation.definition.string.end.slight
+          pop: true
+        - match: '\\["\\ntre]'
+          scope: constant.character.escape.slight
+        # The reader takes a backslash before anything else to be that
+        # character alone. Legal, and probably not what was meant.
+        - match: '\\.'
+          scope: invalid.deprecated.escape.slight
+
+  # A form's head says what it is: a definition, a special form, one of
+  # the calls shown apart, or a call.
+  forms:
+    # (defrecord name (parent) (slot ...))
+    - match: '(\()\s*(defrecord-?)\s+({{sym}})'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.declaration.class.slight
+        3: entity.name.class.slight
+      push: [record-slots, record-parent]
+    # (defmethod name ((parameter class) parameter ...) body ...)
+    - match: '(\()\s*(defmethod)\s+({{sym}})'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.declaration.function.method.slight
+        3: entity.name.function.slight
+      push: method-parameters
+    # (defun name (parameter ...) body ...), (defgeneric name (parameter ...))
+    - match: '(\()\s*(defun-?|defgeneric-?)\s+({{sym}})'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.declaration.function.slight
+        3: entity.name.function.slight
+      push: parameters
+    # (lambda name (parameter ...) body ...): a function that can call itself
+    - match: '(\()\s*(lambda)\s+({{sym}})(?=\s*\()'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.declaration.function.anonymous.slight
+        3: entity.name.function.slight
+      push: parameters
+    - match: '(\()\s*(lambda){{ends}}'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.declaration.function.anonymous.slight
+      push: parameters
+    # (define name value): a global at top level, a local anywhere else
+    - match: '(\()\s*(define-?)\s+({{sym}})'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.declaration.variable.slight
+        3: entity.name.constant.slight
+    # (alias new old)
+    - match: '(\()\s*(alias)\s+({{sym}})'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.declaration.alias.slight
+        3: entity.name.function.slight
+    # any of those with its name on another line
+    - match: '(\()\s*(defrecord-?|defmethod|defun-?|defgeneric-?|define-?|alias){{ends}}'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.declaration.slight
+    - match: '(\()\s*(let){{ends}}'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.declaration.variable.slight
+    - match: '(\()\s*(if|when|cond|case|match|and|or|do){{ends}}'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.control.conditional.slight
+    - match: '(\()\s*(recv){{ends}}'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.control.receive.slight
+    - match: '(\()\s*(fork){{ends}}'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.control.process.slight
+    - match: '(\()\s*(quote){{ends}}'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: keyword.operator.quote.slight
+    # (next-method argument ...), in a method: what super is elsewhere
+    - match: '(\()\s*(next-method){{ends}}'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: variable.language.super.slight
+    # (_ body ...), the clause of a match that takes anything
+    - match: '(\()\s*(_){{ends}}'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: variable.language.anonymous.slight
+    - match: '(\()\s*({{builtin}})'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: support.function.builtin.slight
+    - match: '(\()\s*({{head}})'
+      captures:
+        1: punctuation.section.parens.begin.slight
+        2: variable.function.slight
+    - match: '\('
+      scope: punctuation.section.parens.begin.slight
+    - match: '\)'
+      scope: punctuation.section.parens.end.slight
+
+  # (parameter ... ...rest) after defun, defgeneric or lambda
+  parameters:
+    - match: '\('
+      scope: punctuation.section.parameters.begin.slight
+      set:
+        - meta_scope: meta.function.parameters.slight
+        - match: '\)'
+          scope: punctuation.section.parameters.end.slight
+          pop: true
+        - include: parameter
+    - match: '(?=\S)'
+      pop: true
+
+  parameter:
+    - match: '(\.\.\.)({{sym}})'
+      captures:
+        1: keyword.operator.spread.slight
+        2: variable.parameter.slight
+    - match: '{{sym}}'
+      scope: variable.parameter.slight
+    - include: comments
+
+  # ((parameter class) parameter ... ...rest) after defmethod
+  method-parameters:
+    - match: '\('
+      scope: punctuation.section.parameters.begin.slight
+      set:
+        - meta_scope: meta.function.parameters.slight
+        - match: '\)'
+          scope: punctuation.section.parameters.end.slight
+          pop: true
+        - match: '(\()\s*({{sym}})\s+({{sym}})\s*(\))'
+          captures:
+            1: punctuation.section.group.begin.slight
+            2: variable.parameter.slight
+            3: storage.type.class.slight
+            4: punctuation.section.group.end.slight
+        - include: parameter
+    - match: '(?=\S)'
+      pop: true
+
+  # (parent) or (), after defrecord and its name
+  record-parent:
+    - match: '\('
+      scope: punctuation.section.parens.begin.slight
+      set:
+        - meta_scope: meta.class.inheritance.slight
+        - match: '\)'
+          scope: punctuation.section.parens.end.slight
+          pop: true
+        - match: '{{sym}}'
+          scope: entity.other.inherited-class.slight
+        - include: comments
+    - match: '(?=\S)'
+      pop: true
+
+  # (slot ...), after that
+  record-slots:
+    - match: '\('
+      scope: punctuation.section.parens.begin.slight
+      set:
+        - meta_scope: meta.class.slots.slight
+        - match: '\)'
+          scope: punctuation.section.parens.end.slight
+          pop: true
+        - match: '{{sym}}'
+          scope: variable.other.member.slight
+        - include: comments
+    - match: '(?=\S)'
+      pop: true
+
+  atoms:
+    - match: '(?<!{{notdelim}}){{number}}'
+      scope: constant.numeric.slight
+    # :name is 'name
+    - match: '(:)({{sym}})'
+      scope: constant.other.symbol.slight
+      captures:
+        1: punctuation.definition.symbol.slight
+    - match: '('')({{sym}})'
+      captures:
+        1: keyword.operator.quote.slight
+        2: constant.other.symbol.slight
+    - match: ''''
+      scope: keyword.operator.quote.slight
+    - match: '#(?:true|false|t|f){{ends}}'
+      scope: constant.language.boolean.slight
+    # ...rest in a pattern: the items that are left
+    - match: '(\.\.\.)({{sym}})'
+      captures:
+        1: keyword.operator.spread.slight
+        2: variable.other.slight
+    # ^name in a pattern: the value of a variable, not a new one
+    - match: '(\^)({{sym}})'
+      captures:
+        1: keyword.operator.value.slight
+        2: variable.other.slight
+    # _ in a pattern: anything
+    - match: '_{{ends}}'
+      scope: variable.language.anonymous.slight
+    - match: '(?:@ARGV|sys/argv){{ends}}'
+      scope: variable.language.slight
+    - match: '(?:math/PI|PI){{ends}}'
+      scope: support.constant.slight
+    - match: '{{sym}}'
+      scope: variable.other.slight

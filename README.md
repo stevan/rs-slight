@@ -28,6 +28,8 @@ Documentation:
   generic functions are built
 - [docs/next-session.md](docs/next-session.md): where the work stands and
   what comes next
+- [editors/sublime](editors/sublime/README.md): a Sublime Text package
+  that highlights `.slight` files
 
 ```
 cargo run --release -- examples/ping-pong.slight
