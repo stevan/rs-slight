@@ -1347,6 +1347,37 @@ A failure is raised in the calling process as `(error io "message")`.
 `(io/now)` gives milliseconds since 1970 and `(io/localtime)` a UTC date string;
 neither waits.
 
+The `slight` command can also fetch over HTTP and HTTPS, and this too
+waits without stopping other processes:
+
+| Call | Meaning |
+|---|---|
+| `(net/fetch url)` | `(status headers body)`: a number, a list of `(name value)`, and a string |
+| `(net/fetch url options)` | the same, with a dictionary of options |
+| `(net/header headers name)` | one header's value, or `()`; case in the name does not matter |
+
+The options are `:method` (`"GET"` unless given), `:headers` (a list of
+`(name value)`), `:body` (a string), `:timeout` (milliseconds for the
+whole exchange, 30000 unless given), `:limit` (the longest body to accept,
+in bytes; 10 MB unless given) and `:redirects` (how many to follow; 10
+unless given, and past that the redirect itself is the answer).
+
+```
+(proc/run (lambda ()
+    (match (net/fetch "https://example.com/missing")
+        ((404 _ _)            (print "not there"))
+        ((status headers body) (print status " " (net/header headers "content-type"))))
+    (net/fetch "https://example.com/items"
+        (dict/with () :method "POST"
+                      :headers '(("content-type" "application/json"))
+                      :body "{\"name\": \"one\"}"))))
+```
+
+Any status is an answer. What is raised, as `(error io "url: message")`, is
+failing to get one: no such host, a certificate the system does not trust,
+the time limit, a body longer than the limit, or a body that is not UTF-8
+text, since there is no type for bytes yet.
+
 ## The terminal
 
 The `slight` command can take over the screen. A program draws into a

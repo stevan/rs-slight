@@ -123,7 +123,7 @@ builtins! {
     Pprint "io/pprint" 1, "(io/pprint value)", "Write a value as it would appear in a program, then a newline.";
     Now "io/now" 0, "(io/now)", "Milliseconds since the start of 1970.";
     Localtime "io/localtime" 0, "(io/localtime)", "The date and time, in UTC, as a string.";
-    IoSubmit "io/submit" 1, "(io/submit request)", "Start an operation and give its ticket at once. Requests: (sleep ms) (slurp path) (spew path data) (read-line) (next stream). A request that makes no sense gives (error payload) instead of a ticket. Used by the scheduler; programs call io/sleep and the like.";
+    IoSubmit "io/submit" 1, "(io/submit request)", "Start an operation and give its ticket at once. Requests: (sleep ms) (slurp path) (spew path data) (read-line) (next stream), and any the host program has added. A request that makes no sense gives (error payload) instead of a ticket. Used by the scheduler; programs call io/sleep and the like.";
     IoPoll "io/poll" 1, "(io/poll ms)", "The next finished operation of those started with io/submit, as (ticket result), waiting at most ms milliseconds; () if there is none. With () for ms, waits as long as any of them is outstanding. What a scheduler started is its own, and is not given here.";
     IoCancel "io/cancel" 1, "(io/cancel ticket)", "Lose interest in an operation. Gives the ticket.";
     IoPending "io/pending" 0, "(io/pending)", "How many operations are outstanding.";
@@ -1081,7 +1081,11 @@ impl Vm {
                 let stream = &self.symbols[stream.as_imm(SUB_SYM)? as usize];
                 self.io.stream_id(stream).map(Request::Next)
             }
-            _ => None,
+            // one the host program added
+            (name, arguments) => {
+                let (_, read) = self.host_requests.iter().find(|(known, _)| known == name)?;
+                read(self, arguments)
+            }
         }
     }
 

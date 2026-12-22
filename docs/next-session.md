@@ -73,6 +73,18 @@ each process's handles and closes them when it reaps the process
 
 ## Networking
 
+**Built ahead of the rest: `net/fetch`.** A whole HTTP exchange as one
+request, done by `ureq` on a file worker (`cli/src/net.rs`). It is a
+shortcut past everything below, not a start on it: no sockets, no
+handles, no bytes. What it leaves open:
+
+- Bodies are UTF-8 text or an error, until there is a bytes type.
+- It shares the four file workers. A pool of its own, or sockets polled
+  with `mio`, is the fix if fetches are ever many or slow.
+- A cancelled fetch keeps its thread until it ends or times out.
+- Redirects and the time limit are decided in the host, which is over
+  the line drawn below. Acceptable for a client; a server would not be.
+
 **The line:** the interpreter moves bytes and waits on sockets; Slight
 does everything that involves deciding. It is the line already drawn for
 files, the terminal and the scheduler.

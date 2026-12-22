@@ -8,7 +8,8 @@
   library.
 - `cli/`: the `slight` command. Adds the terminal (`ratatui-core`,
   `crossterm`, `ratatui-widgets`) and the Slight libraries built on it in
-  `cli/lib/`: `Tty`, `Ui`, `Edit`, `Browser`.
+  `cli/lib/`: `Tty`, `Ui`, `Edit`, `Browser`. Adds `net/fetch` (`ureq`,
+  the `net` feature, `cli/lib/Net.slight`).
 - `docs/`: start with `next-session.md` if you are picking work up.
 - `editors/sublime/`: a Sublime Text package that highlights `.slight`
   files. A new special form goes in its syntax and its syntax test too;
@@ -64,6 +65,8 @@ Keep clippy at zero warnings.
   `tty::events(&mut vm)` before running, read with `tty::test_screen`. Do
   not feed keys from a thread or sleep: see "Testing it" in
   `docs/browser-design.md`.
+- `net/fetch` is tested against a server the test starts on 127.0.0.1
+  (`cli/tests/net.rs`). No test may reach the network.
 - Tests that use the temp directory must not depend on how long its path
   is. macOS paths are long, and one test failed there for that reason.
 - A test run collecting before every step costs by its steps times what

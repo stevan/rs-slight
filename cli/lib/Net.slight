@@ -1,0 +1,44 @@
+;; Fetching over HTTP and HTTPS.
+;;
+;;   (net/fetch url)             GET it; gives (status headers body)
+;;   (net/fetch url options)     the same, with a dictionary of options
+;;   (net/header headers name)   one header's value, or ()
+;;
+;; The host does the whole exchange: the connection, TLS against the
+;; system's certificates, redirects, gzip. Like io/slurp it stops only the
+;; process that asked, so it needs proc/run around it.
+
+;; (net/fetch url) fetches a URL and gives (status headers body): the status
+;; as a number, the headers as a list of (name value) with names in lower
+;; case, and the body as a string. Redirects are followed. Any status is an
+;; answer, 404 included; what is raised, as (error io message), is failing
+;; to get one: no such host, a certificate that does not check, the time
+;; limit, a body that is too long or is not UTF-8 text.
+;;
+;; (net/fetch url options) takes a dictionary:
+;;   :method     "GET" unless given
+;;   :headers    a list of (name value) to send
+;;   :body       a string to send
+;;   :timeout    milliseconds for the whole exchange; 30000 unless given
+;;   :limit      the longest body to accept, in bytes; 10 MB unless given
+;;   :redirects  how many to follow; 10 unless given. Past that, or with
+;;               0, the redirect itself is the answer
+(defun net/fetch (url ...options)
+    (let o (if (nil? options) () (car options)))
+    (proc/io (list :fetch
+        (dict/get o :method "GET")
+        url
+        (dict/get o :headers ())
+        (dict/get o :body ())
+        (dict/get o :timeout 30000)
+        (dict/get o :limit 10485760)
+        (dict/get o :redirects 10))))
+
+;; (net/header headers name) is the value of the first header of that name
+;; in the headers net/fetch gave, or () if there is none. Upper and lower
+;; case in the name are the same.
+(defun net/header (headers name)
+    (let want (str/lc name))
+    (match headers
+        (()                     ())
+        (((key value) ...rest)  (if (eq? key want) value (net/header rest name)))))

@@ -30,6 +30,8 @@ fn main() {
     let mut vm = if prelude { Vm::with_prelude() } else { Vm::new() };
     vm.gc_stress = stress;
     tty::install(&mut vm, tty::Mode::Real);
+    #[cfg(feature = "net")]
+    slight_cli::net::install(&mut vm);
     // Whatever goes wrong, give the terminal back before saying so.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

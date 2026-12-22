@@ -16,3 +16,12 @@ ratatui-core = "0.1.2"
 ratatui-crossterm = "0.1.2"
 ratatui-widgets = { version = "0.3.2", default-features = false }
 slight = { path = ".." }
+# HTTP and HTTPS for net/fetch. Rustls for TLS, checked against the
+# system's certificates and not a list compiled in.
+ureq = { version = "3.6", optional = true, default-features = false, features = ["rustls", "gzip", "platform-verifier"] }
+
+[features]
+default = ["net"]
+# net/fetch. It is two thirds of the program's size: leave it out with
+# --no-default-features.
+net = ["dep:ureq"]

@@ -336,6 +336,43 @@ interpreter thread turns it into heap values, so the heap is never locked.
 `(io/now)` gives milliseconds since 1970 and `(io/localtime)` a UTC date string;
 both answer immediately.
 
+## Fetching over HTTP
+
+The `slight` command adds one more request, for a whole HTTP exchange:
+
+```
+(proc/run (lambda ()
+    (match (net/fetch "https://example.com/")
+        ((status headers body)
+            (print status " " (net/header headers "content-type") " " (str/len body))))))
+```
+
+| Call | Meaning |
+|---|---|
+| `(net/fetch url)` | `(status headers body)`: a number, a list of `(name value)` with names in lower case, and a string |
+| `(net/fetch url options)` | the same, with a dictionary: `:method`, `:headers`, `:body`, `:timeout` (ms, 30000), `:limit` (bytes of body, 10 MB), `:redirects` (10) |
+| `(net/header headers name)` | one header's value, or `()` |
+
+- **The host does the exchange**, with [ureq](https://github.com/algesten/ureq):
+  the connection, TLS (rustls) checked against the system's certificates,
+  redirects, gzip, and `HTTPS_PROXY` and `NO_PROXY` from the environment.
+- **Any status is an answer**, 404 included. Failing to get one is raised
+  as `(error io "url: message")`: no such host, a certificate that does
+  not check, the time limit, a body over the limit.
+- **A body must be UTF-8 text**, because there is no type for bytes yet.
+  Anything else is raised as an error and not mangled.
+- **It runs on the file workers**, so at most four exchanges are in
+  flight, a fifth waits for one to end, and file reads queue behind them.
+  A killed process's request is forgotten at once, but its thread is busy
+  until the exchange ends or times out.
+- **It triples the program**: 1.1 MB without, 3.3 MB with. It is the
+  `net` feature of the `cli` package, on unless
+  `cargo build --release --no-default-features`.
+- **Adding a request of your own** is `vm.add_request(name, read)`: `read`
+  copies the arguments out of the heap and gives `Request::Host` holding
+  the work, which runs on a worker and answers in plain data.
+  `cli/src/net.rs` is the worked example.
+
 ## The terminal
 
 The `slight` command adds a screen a program can draw on. Drawing goes into

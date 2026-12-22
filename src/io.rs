@@ -44,6 +44,10 @@ pub enum Request {
     ReadLine,
     /// The next event of a stream.
     Next(usize),
+    /// Work the host program supplies, run on a worker thread like file
+    /// work. See `Vm::add_request`. It must end by itself: a cancelled
+    /// ticket discards the result, but nothing can stop the work.
+    Host(Box<dyn FnOnce() -> Result<Done, String> + Send>),
 }
 
 /// A result, as plain data that can cross threads.
@@ -419,6 +423,7 @@ fn perform(request: Request) -> Result<Done, String> {
         Request::Slurp(path) => std::fs::read_to_string(&path).map(Done::Text).map_err(|e| format!("{path}: {e}")),
         Request::Spew(path, data) => std::fs::write(&path, data).map(|_| Done::Unit).map_err(|e| format!("{path}: {e}")),
         Request::Next(_) => unreachable!("stream requests are answered by poll"),
+        Request::Host(work) => work(),
         Request::ReadLine => {
             let mut line = String::new();
             match std::io::stdin().lock().read_line(&mut line) {

@@ -44,6 +44,9 @@ pub type Step<T> = Result<T, Fault>;
 /// A builtin supplied by the program embedding the machine. It receives its
 /// arguments in order and gives a value, or `Err(vm.fail(kind, irritant))`.
 pub type HostFn = fn(&mut Vm, &[Word]) -> Step<Word>;
+/// Reads the arguments of an I/O request the host program has added into
+/// work for another thread, or gives `None` if they make no sense.
+pub type RequestFn = fn(&Vm, &[Word]) -> Option<crate::io::Request>;
 
 #[derive(Clone, Copy)]
 pub struct Special {
@@ -179,6 +182,7 @@ pub struct Vm {
 
     pub io: crate::io::Io,
     pub(crate) host_fns: Vec<(String, Option<usize>, HostFn, String, String)>,
+    pub(crate) host_requests: Vec<(String, RequestFn)>,
     pub(crate) scheds: Vec<Option<crate::sched::Sched>>,
     /// The parts a pattern names, while a MATCH is deciding. Kept so that a
     /// match allocates nothing but the environment it makes.
@@ -296,6 +300,7 @@ impl Vm {
             fault_site: Word::NIL,
             io: crate::io::Io::new(),
             host_fns: Vec::new(),
+            host_requests: Vec::new(),
             scheds: Vec::new(),
             match_parts: Vec::new(),
             pattern_held: Vec::new(),
@@ -386,6 +391,15 @@ impl Vm {
         let id = (BUILTINS.len() + self.host_fns.len()) as u32;
         self.host_fns.push((name.to_string(), arity, f, usage.to_string(), doc.to_string()));
         self.define_global(name, Word::builtin(id));
+    }
+
+    /// Add a kind of I/O request: `(name argument ...)` given to proc/io
+    /// or io/submit is read by `f`, on the interpreter's thread, into a
+    /// `Request::Host` whose work is done on an I/O thread. The work sees
+    /// only what `f` copied out of the heap, and its result comes back as
+    /// plain data.
+    pub fn add_request(&mut self, name: &str, f: RequestFn) {
+        self.host_requests.push((name.to_string(), f));
     }
 
     /// An error to return from a host builtin: (error kind irritant).
